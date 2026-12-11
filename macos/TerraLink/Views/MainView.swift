@@ -1,0 +1,286 @@
+import SwiftUI
+
+/// PRD §5.2 — Radar / Nearby Peers home screen with the chat detail pane.
+struct MainView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var showAddPeer = false
+
+    var body: some View {
+        NavigationView {
+            RadarSidebar(showAddPeer: $showAddPeer)
+                .frame(minWidth: 270)
+            detail
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                ConnectivityBadge(connectivity: model.connectivity)
+            }
+            ToolbarItem {
+                Picker("Beacons", selection: $model.beaconMode) {
+                    ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .help("Discovery beacon interval: Emergency for fastest discovery, Eco to save battery")
+            }
+        }
+        .sheet(isPresented: $showAddPeer) { AddPeerSheet() }
+        .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        if let sel = model.selection {
+            ChatView(channel: sel)
+        } else {
+            Text("Select a channel or a nearby peer")
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+struct ConnectivityBadge: View {
+    let connectivity: Connectivity
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(connectivity.address == nil ? Color.orange : Color.green)
+                .frame(width: 8, height: 8)
+            Text(connectivity.mode).font(.callout.weight(.semibold))
+            if let ip = connectivity.address {
+                Text(ip).font(.callout.monospacedDigit()).foregroundColor(.secondary)
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+}
+
+struct RadarSidebar: View {
+    @EnvironmentObject private var model: AppModel
+    @Binding var showAddPeer: Bool
+    @State private var showRename = false
+
+    var body: some View {
+        List(selection: $model.selection) {
+            Section("Pinned") {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Emergency Broadcast").font(.headline)
+                        Text("All reachable nodes").font(.caption).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    UnreadBadge(count: model.unread[Channel.emergency.key] ?? 0, color: .red, inverted: model.selection == .emergency)
+                }
+                .padding(.vertical, 3)
+                .tag(Channel.emergency)
+            }
+
+            Section("Nearby (\(model.peers.count))") {
+                if model.peers.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Scanning…").foregroundColor(.secondary)
+                        Text("Peers on the same Wi-Fi, hotspot or Wi-Fi Direct group appear automatically.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                ForEach(model.sortedPeers, id: \.peerId) { peer in
+                    PeerRow(peer: peer)
+                        .tag(Channel.peer(peer.peerId))
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Button {
+                            showRename = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(model.identity?.displayName ?? "").font(.caption.weight(.semibold))
+                                Image(systemName: "pencil").font(.caption2).foregroundColor(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("Change your display name")
+                        .popover(isPresented: $showRename, arrowEdge: .top) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Display name").font(.headline)
+                                Text("This is how you appear to nearby TerraLink devices.")
+                                    .font(.caption).foregroundColor(.secondary)
+                                RenameField(onDone: { showRename = false })
+                            }
+                            .padding(14)
+                            .frame(width: 300)
+                        }
+                        Text("ID \(String(model.identity?.peerId.prefix(12) ?? ""))… · port \(model.identity?.listenPort ?? 0)")
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        showAddPeer = true
+                    } label: {
+                        Image(systemName: "plus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Connect to a peer by IP address")
+                }
+                .padding(.horizontal, 12)
+                .frame(height: bottomBarHeight)
+            }
+        }
+    }
+}
+
+struct HopBadge: View {
+    let hops: UInt8
+    /// Solid style for rows drawn on a selection highlight, where the tinted style disappears.
+    var solid = false
+
+    var body: some View {
+        let color = hops <= 1 ? Color.green : Color.orange
+        Text(hops <= 1 ? "Direct" : "\(hops) Hops")
+            .modifier(BadgeText())
+            .background(solid ? color : color.opacity(0.2))
+            .foregroundColor(solid ? .white : color)
+            .clipShape(Capsule())
+    }
+}
+
+struct UnreadBadge: View {
+    let count: Int
+    var color: Color = .accentColor
+    /// Inverted (white capsule, coloured text) for rows on a selection highlight.
+    var inverted = false
+
+    var body: some View {
+        if count > 0 {
+            Text("\(count)")
+                .modifier(BadgeText())
+                .foregroundColor(inverted ? color : .white)
+                .background(inverted ? Color.white : color)
+                .clipShape(Capsule())
+        }
+    }
+}
+
+struct PeerRow: View {
+    @EnvironmentObject private var model: AppModel
+    let peer: PeerInfo
+
+    private var selected: Bool { model.selection == .peer(peer.peerId) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
+                // .primary follows the selection highlight (white on blue, dark on grey).
+                .foregroundColor(selected ? .primary : (peer.hopCount <= 1 ? .green : .orange))
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(peer.displayName).font(.headline).lineLimit(1)
+                    HopBadge(hops: peer.hopCount, solid: selected)
+                }
+                Text(peer.hopCount <= 1 ? "\(peer.ipAddress)" : "via mesh relay")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            UnreadBadge(count: model.unread[peer.peerId] ?? 0, inverted: selected)
+            Button {
+                model.selection = .peer(peer.peerId)
+            } label: {
+                Image(systemName: "bubble.left.fill")
+            }
+            .buttonStyle(.borderless)
+            .help("Message")
+            Menu {
+                Button("Voice Call (full duplex)") { model.placeCall(to: peer.peerId, mode: .fullDuplex) }
+                Button("Walkie-Talkie (push-to-talk)") { model.placeCall(to: peer.peerId, mode: .pushToTalk) }
+            } label: {
+                Image(systemName: "phone.fill")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(peer.hopCount > 1 || model.call != nil)
+            .help(peer.hopCount > 1 ? "Voice calls need a direct link" : "Call")
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+struct AddPeerSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var ip = ""
+    @State private var port = String(AppModel.listenPort)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Connect by IP address").font(.headline)
+            Text("Use this when multicast discovery is blocked, e.g. on some hotspots.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            HStack {
+                TextField("192.168.49.1", text: $ip).textFieldStyle(.roundedBorder)
+                TextField("Port", text: $port).textFieldStyle(.roundedBorder).frame(width: 80)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Connect") {
+                    model.addPeer(ip: ip, port: UInt16(port) ?? AppModel.listenPort)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(ip.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+}
+
+struct ErrorBanner: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        if let err = model.lastError {
+            HStack {
+                Image(systemName: "exclamationmark.circle.fill").foregroundColor(.orange)
+                Text(err).font(.callout)
+                Spacer()
+                Button {
+                    model.lastError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(10)
+            .background(.regularMaterial)
+            .cornerRadius(8)
+            .padding()
+        }
+    }
+}
+
+/// Shared pill-badge sizing (10 pt semibold, ~16 pt tall), matching the Android app's badges.
+struct BadgeText: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 10, weight: .semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .fixedSize()
+    }
+}

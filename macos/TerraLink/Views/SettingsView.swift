@@ -1,0 +1,100 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sectionTitle("Discovery")
+            row("Beacon interval") {
+                Picker("Beacon interval", selection: $model.beaconMode) {
+                    ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            note("Emergency mode finds peers fastest; Eco mode saves battery.")
+
+            Divider().padding(.vertical, 4)
+
+            sectionTitle("Identity")
+            row("Display name") { RenameField() }
+            note("Nearby devices see the new name within a few seconds.")
+            row("Peer ID") { mono(model.identity?.peerId ?? "—") }
+            row("Listen port") { mono("\(model.identity?.listenPort ?? AppModel.listenPort)") }
+            row("Network") {
+                Text([model.connectivity.mode, model.connectivity.address].compactMap { $0 }.joined(separator: " · "))
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(24)
+        .frame(width: 540, alignment: .leading)
+    }
+
+    private static let labelWidth: CGFloat = 120
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.headline)
+    }
+
+    /// Two-column settings row: right-aligned label, control on the right.
+    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label + ":")
+                .foregroundColor(.secondary)
+                .frame(width: Self.labelWidth, alignment: .trailing)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Caption aligned with the control column.
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .padding(.leading, Self.labelWidth + 12)
+            .padding(.top, -8)
+    }
+
+    private func mono(_ value: String) -> some View {
+        Text(value)
+            .font(.system(.body, design: .monospaced))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
+    }
+}
+
+/// Inline name editor: Return or Save applies, Esc reverts.
+struct RenameField: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var draft = ""
+    var onDone: (() -> Void)?
+
+    private var current: String { model.identity?.displayName ?? model.displayName }
+    private var canSave: Bool {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !t.isEmpty && t != current
+    }
+
+    var body: some View {
+        HStack {
+            TextField("Display name", text: $draft)
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 180)
+                .onSubmit(save)
+                .onExitCommand { draft = current; onDone?() }
+            Button("Save", action: save)
+                .disabled(!canSave)
+        }
+        .onAppear { draft = current }
+        .onChange(of: current) { draft = $0 }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        if model.rename(draft) { onDone?() }
+    }
+}

@@ -1,0 +1,448 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0CC1C5527D4FC3CD6AE518B6 /* Notifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = E325387BC1A043695C613549 /* Notifier.swift */; };
+		10D4C5F7D0C894126E3C1F0B /* terralink_core.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE5CC2B44F4033473AEFBF4 /* terralink_core.swift */; };
+		132D5E5DAC2B2609F781DAFE /* IncomingCallPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */; };
+		18658C48B18A41AB5A4B9F9A /* BleBeacon.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */; };
+		4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */; };
+		6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B77C24A9E07419B17F427520 /* MacAudioEngine.swift */; };
+		6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */; };
+		78EA6FDC2DAAE38BBBA6382C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */; };
+		8F19676EB599635DDCA9D4F9 /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE4F75610BE153C206DCA206 /* MainView.swift */; };
+		A0433D643AC53B0D7E603F47 /* TerraLinkApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */; };
+		B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */; };
+		C449861DAD5772CF412B2358 /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2DFE05B115FBDE8857BB5B6 /* CallView.swift */; };
+		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerraLinkApp.swift; sourceTree = "<group>"; };
+		0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
+		473B395765516A5F62EDED5E /* TerraLink.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TerraLink.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		59736C7F6D126AF15ABA6676 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		60A82E21D102B0DE85E77A72 /* TerraLink.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TerraLink.entitlements; sourceTree = "<group>"; };
+		62E811F95447D681DC819D39 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TerraLink-Bridging-Header.h"; sourceTree = "<group>"; };
+		ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingCallPanel.swift; sourceTree = "<group>"; };
+		B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BleBeacon.swift; sourceTree = "<group>"; };
+		B77C24A9E07419B17F427520 /* MacAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAudioEngine.swift; sourceTree = "<group>"; };
+		D2DFE05B115FBDE8857BB5B6 /* CallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallView.swift; sourceTree = "<group>"; };
+		DE4F75610BE153C206DCA206 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
+		E325387BC1A043695C613549 /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
+		FEE5CC2B44F4033473AEFBF4 /* terralink_core.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = terralink_core.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		05270815ECAF61C92C9692F0 /* TerraLink */ = {
+			isa = PBXGroup;
+			children = (
+				138BF90BD6D844E18EA9402A /* App */,
+				060C03B3DB52D88ABF41C1F9 /* Audio */,
+				BF1C25F4F43BE3F1D22E38B5 /* BLE */,
+				158371E9AB7523EB668460BD /* Generated */,
+				C0B20622471D6A2DDCE84C7C /* Resources */,
+				7F6AD3B3F877ADD140D1F77D /* Views */,
+			);
+			path = TerraLink;
+			sourceTree = "<group>";
+		};
+		060C03B3DB52D88ABF41C1F9 /* Audio */ = {
+			isa = PBXGroup;
+			children = (
+				B77C24A9E07419B17F427520 /* MacAudioEngine.swift */,
+			);
+			path = Audio;
+			sourceTree = "<group>";
+		};
+		138BF90BD6D844E18EA9402A /* App */ = {
+			isa = PBXGroup;
+			children = (
+				62E811F95447D681DC819D39 /* AppModel.swift */,
+				E325387BC1A043695C613549 /* Notifier.swift */,
+				783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */,
+				0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		158371E9AB7523EB668460BD /* Generated */ = {
+			isa = PBXGroup;
+			children = (
+				FEE5CC2B44F4033473AEFBF4 /* terralink_core.swift */,
+			);
+			path = Generated;
+			sourceTree = "<group>";
+		};
+		7F6AD3B3F877ADD140D1F77D /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				D2DFE05B115FBDE8857BB5B6 /* CallView.swift */,
+				6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */,
+				B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */,
+				DE4F75610BE153C206DCA206 /* MainView.swift */,
+				41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */,
+				0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		A678F20B41EBD5870E71E653 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				473B395765516A5F62EDED5E /* TerraLink.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		BF1C25F4F43BE3F1D22E38B5 /* BLE */ = {
+			isa = PBXGroup;
+			children = (
+				B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */,
+			);
+			path = BLE;
+			sourceTree = "<group>";
+		};
+		C0B20622471D6A2DDCE84C7C /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */,
+				59736C7F6D126AF15ABA6676 /* Info.plist */,
+				60A82E21D102B0DE85E77A72 /* TerraLink.entitlements */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		FC70FBE6008EB8100322781F = {
+			isa = PBXGroup;
+			children = (
+				05270815ECAF61C92C9692F0 /* TerraLink */,
+				A678F20B41EBD5870E71E653 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		F0A20B565EB165F1FE5ABD04 /* TerraLink */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 60D501925105A4C4A2CF7809 /* Build configuration list for PBXNativeTarget "TerraLink" */;
+			buildPhases = (
+				7251F56D089E9E4939C3758D /* Build Rust core (UniFFI) */,
+				A030DCD1098D730B46863710 /* Sources */,
+				3B53DC389273F11A83CC4BA4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TerraLink;
+			packageProductDependencies = (
+			);
+			productName = TerraLink;
+			productReference = 473B395765516A5F62EDED5E /* TerraLink.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		E7D689155433B544962A5EB9 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					F0A20B565EB165F1FE5ABD04 = {
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = 22A2C35FCC1086A67936A128 /* Build configuration list for PBXProject "TerraLink" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = FC70FBE6008EB8100322781F;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A678F20B41EBD5870E71E653 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				F0A20B565EB165F1FE5ABD04 /* TerraLink */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		3B53DC389273F11A83CC4BA4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				78EA6FDC2DAAE38BBBA6382C /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		7251F56D089E9E4939C3758D /* Build Rust core (UniFFI) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build Rust core (UniFFI)";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$PROJECT_DIR/build_rust.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A030DCD1098D730B46863710 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E97B9E0F56268124E7298144 /* AppModel.swift in Sources */,
+				18658C48B18A41AB5A4B9F9A /* BleBeacon.swift in Sources */,
+				C449861DAD5772CF412B2358 /* CallView.swift in Sources */,
+				B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */,
+				132D5E5DAC2B2609F781DAFE /* IncomingCallPanel.swift in Sources */,
+				6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */,
+				8F19676EB599635DDCA9D4F9 /* MainView.swift in Sources */,
+				0CC1C5527D4FC3CD6AE518B6 /* Notifier.swift in Sources */,
+				6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */,
+				4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */,
+				A0433D643AC53B0D7E603F47 /* TerraLinkApp.swift in Sources */,
+				10D4C5F7D0C894126E3C1F0B /* terralink_core.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		0FA6C6B858B92304FAD3229D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		279443458D6D517A7A2086B1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		3497CAF0A7600CFFFD7A8B1D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = TerraLink/Resources/TerraLink.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 2;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TerraLink/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
+				MARKETING_VERSION = 0.2.0;
+				OTHER_LDFLAGS = "-lterralink_core";
+				PRODUCT_BUNDLE_IDENTIFIER = com.terralink.mac;
+				PRODUCT_NAME = TerraLink;
+				SDKROOT = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "TerraLink/App/TerraLink-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		86B25BFDD8531C5EC3DB6A73 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = TerraLink/Resources/TerraLink.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 2;
+				DEAD_CODE_STRIPPING = YES;
+				DEPLOYMENT_POSTPROCESSING = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TerraLink/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
+				MARKETING_VERSION = 0.2.0;
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = "-lterralink_core";
+				PRODUCT_BUNDLE_IDENTIFIER = com.terralink.mac;
+				PRODUCT_NAME = TerraLink;
+				SDKROOT = macosx;
+				STRIP_INSTALLED_PRODUCT = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "TerraLink/App/TerraLink-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		22A2C35FCC1086A67936A128 /* Build configuration list for PBXProject "TerraLink" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0FA6C6B858B92304FAD3229D /* Debug */,
+				279443458D6D517A7A2086B1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		60D501925105A4C4A2CF7809 /* Build configuration list for PBXNativeTarget "TerraLink" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3497CAF0A7600CFFFD7A8B1D /* Debug */,
+				86B25BFDD8531C5EC3DB6A73 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = E7D689155433B544962A5EB9 /* Project object */;
+}

@@ -1,0 +1,94 @@
+# Project TerraLink — Off-Grid P2P Emergency & Local Communication
+
+Zero-internet peer-to-peer text messaging, multi-hop mesh relay, and full-duplex / push-to-talk voice over local
+wireless networks (shared Wi-Fi/LAN, mobile hotspot, Android Wi-Fi Direct group). See [PRD.md](PRD.md).
+
+```
+core-rust/   Rust engine shared by both apps (UniFFI bindings + real-time C audio ABI)
+android/     Kotlin + Jetpack Compose app, AAudio C++ bridge, foreground service
+macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
+```
+
+## What the core does
+
+| Area | Implementation |
+|---|---|
+| Identity | Ed25519 identity key + X25519 Noise static key in `identity.key` (0600). PeerID = BLAKE2s(ed25519 pub)[..16] |
+| E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
+| Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”), routed handshakes, encrypted delivery receipts, store-and-forward outbox with retry/back-off |
+| Emergency channel | Ed25519-signed broadcast flooded through the mesh |
+| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; raw UDP for voice |
+| Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast; BLE beacon for out-of-band IP/port exchange; manual “connect by address” |
+| Voice | Opus 16 kHz / 20 ms / ~16–20 kbps with in-band FEC; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
+| Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered / Failed) |
+
+## Prerequisites
+
+- Rust via rustup (`/opt/homebrew/opt/rustup/bin` is picked up automatically by the build scripts)
+  `rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-linux-android armv7-linux-androideabi`
+- `cargo install cargo-ndk`
+- Android SDK with NDK `28.2.13676358` and CMake `3.22.1`; JDK 17–21 (e.g. `brew install openjdk@21`)
+- Xcode + `brew install xcodegen`
+
+## Build & run
+
+### Rust core: tests and two-node CLI
+```bash
+cd core-rust
+cargo test                                  # unit tests + 3-node in-process mesh/voice test
+cargo run --release --bin cli_test -- --name Alpha --port 45101
+cargo run --release --bin cli_test -- --name Bravo --port 45102 --tone 440   # 2nd terminal
+# commands: /peers /all MSG /dm PEER MSG /call PEER [ptt] /accept /hangup /ptt on|off /stats /connect IP:PORT
+```
+
+### Android
+```bash
+cd android
+export JAVA_HOME=/opt/homebrew/opt/openjdk@21
+./gradlew installDebug          # builds Rust (cargo-ndk), UniFFI Kotlin bindings, AAudio bridge, app
+./gradlew assembleRelease       # per-ABI APKs in app/build/outputs/apk/release/
+```
+Gradle runs `cargoNdkBuild` and `uniffiKotlin` before `preBuild`; ABIs are set by `terralink.abis` in
+`gradle.properties`. The release build is signed with the debug key; replace it before distribution.
+
+### macOS
+```bash
+cd macos
+xcodegen generate               # regenerates TerraLink.xcodeproj from project.yml
+open TerraLink.xcodeproj        # Run; the pre-build phase calls build_rust.sh
+./package_dmg.sh                # universal Release app -> dist/TerraLink.dmg
+```
+
+## Using it off-grid
+
+- **Same Wi-Fi / hotspot:** devices find each other automatically within one beacon interval (5 s Emergency mode,
+  30 s Eco mode).
+- **No router at all (Android):** Nearby → Wi-Fi Direct → *Host group*. The phone shows a `DIRECT-TL-xxxx` network
+  and its password. Other phones and Macs join it from their normal Wi-Fi menu, and discovery then works as above.
+  Another Android phone can also use *Find hosts* to join over Wi-Fi Direct.
+- **Discovery blocked** (client isolation, filtered multicast): use **+ / Connect by address** with the peer’s IP
+  and port 45001.
+- Voice calls need a direct (1-hop) link. Text messages travel up to 5 hops.
+
+## Measured (Dec 2026, this repo)
+
+| Target (PRD) | Measured |
+|---|---|
+| APK < 8 MB | **4.03 MB** arm64-v8a, **3.53 MB** armeabi-v7a (release, R8) |
+| DMG < 8 MB | **2.1 MB** (universal arm64 + x86_64) |
+| Voice | LAN phone ↔ Mac: 0–0.2 % loss, ~7–20 kbps, 20–80 ms jitter buffer |
+| Android RAM idle < 25 MB | **~58 MB PSS** (release; Java heap 6 MB, native 23 MB, incl. ART + Compose/HWUI) |
+| Android RAM in call < 45 MB | **~61 MB PSS** |
+| Android CPU idle < 0.5 % | ~1.3 % of one core with the UI on screen (≈0.17 % of the 8-core device) |
+| macOS RAM | ~90 MB footprint (Debug, SwiftUI). The Rust core thread is parked in `kevent` when idle |
+
+The memory targets are not met. Most of the footprint is the platform UI runtime (ART + Compose, AppKit +
+SwiftUI), not the Rust core. The PRD's fallback (XML Views on Android) is the next lever if the targets are firm.
+
+## Differences from the PRD
+
+- **mDNS/DNS-SD deferred.** The custom multicast beacon, subnet broadcast and BLE exchange cover discovery.
+- **TCP instead of QUIC** for the reliable channel (the PRD allows either; TCP is lighter).
+- **BLE exchanges IP/port only.** There is no GATT text transport.
+- **Voice is direct-link only** (no multi-hop voice) and 1:1 (no group calls).
+- Android uses a Wi-Fi Direct **group** (legacy-client compatible) instead of `LocalOnlyHotspot`, so Macs can join.

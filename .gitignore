@@ -1,0 +1,24 @@
+# Rust
+core-rust/target/
+
+# Android
+android/.gradle/
+android/.idea/
+android/**/build/
+android/.cxx/
+android/app/.cxx/
+android/app/src/main/jniLibs/
+android/local.properties
+*.apk
+*.aab
+
+# macOS
+macos/TerraLink/Generated/
+macos/build/
+macos/DerivedData/
+*.dmg
+xcuserdata/
+*.xcuserstate
+
+.DS_Store
+macos/dist/

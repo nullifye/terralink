@@ -1,0 +1,433 @@
+import AppKit
+import AVFoundation
+import Foundation
+import SwiftUI
+
+enum Channel: Hashable {
+    case emergency
+    case peer(String)
+
+    var key: String {
+        switch self {
+        case .emergency: return "#emergency"
+        case .peer(let id): return id
+        }
+    }
+}
+
+enum BeaconMode: String, CaseIterable, Identifiable {
+    case emergency
+    case eco
+
+    var id: String { rawValue }
+    var seconds: UInt32 { self == .emergency ? 5 : 30 }
+    var label: String { self == .emergency ? "Emergency (5 s)" : "Eco (30 s)" }
+}
+
+struct ActiveCall: Equatable {
+    var peerId: String
+    var state: CallState
+    var mode: CallMode
+}
+
+/// Forwards core callbacks (delivered on the Rust network thread) to the main actor.
+final class CoreEventBridge: NodeEventHandler {
+    weak var model: AppModel?
+
+    init(model: AppModel) { self.model = model }
+
+    func onPeerUpserted(peer: PeerInfo) {
+        DispatchQueue.main.async { self.model?.peerUpserted(peer) }
+    }
+    func onPeerLost(peerId: String) {
+        DispatchQueue.main.async { self.model?.peerLost(peerId) }
+    }
+    func onMessageReceived(message: ChatMessage) {
+        DispatchQueue.main.async { self.model?.messageReceived(message) }
+    }
+    func onMessageStatus(messageId: String, status: DeliveryStatus) {
+        DispatchQueue.main.async { self.model?.messageStatus(messageId, status) }
+    }
+    func onCallStateChanged(peerId: String, state: CallState, mode: CallMode) {
+        DispatchQueue.main.async { self.model?.callStateChanged(peerId, state, mode) }
+    }
+    func onRemotePtt(peerId: String, talking: Bool) {
+        DispatchQueue.main.async { self.model?.remoteTalking = talking }
+    }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    nonisolated static let listenPort: UInt16 = 45001
+
+    @Published var displayName: String = UserDefaults.standard.string(forKey: "displayName") ?? ""
+    @Published private(set) var isRunning = false
+    @Published private(set) var identity: LocalIdentity?
+    @Published private(set) var peers: [String: PeerInfo] = [:]
+    @Published var selection: Channel? = .emergency {
+        didSet { selectionChanged() }
+    }
+    @Published private(set) var messages: [String: [ChatMessage]] = [:]
+    @Published private(set) var unread: [String: Int] = [:] {
+        didSet {
+            let total = unread.values.reduce(0, +)
+            NSApp.dockTile.badgeLabel = total > 0 ? String(total) : nil
+        }
+    }
+    @Published private(set) var call: ActiveCall?
+    @Published private(set) var stats: CallStats?
+    @Published fileprivate(set) var remoteTalking = false
+    @Published private(set) var pttActive = false
+    @Published var muted = false {
+        didSet { setMicMuted(muted: muted) }
+    }
+    @Published private(set) var connectivity = Connectivity.current()
+    @Published var beaconMode: BeaconMode = BeaconMode(rawValue: UserDefaults.standard.string(forKey: "beaconMode") ?? "") ?? .emergency {
+        didSet {
+            UserDefaults.standard.set(beaconMode.rawValue, forKey: "beaconMode")
+            setBeaconInterval(secs: beaconMode.seconds)
+        }
+    }
+    @Published var lastError: String?
+
+    private var bridge: CoreEventBridge?
+    private let audio = MacAudioEngine()
+    private let ble = BleBeacon()
+    private let notifier = Notifier()
+    private var statsTimer: Timer?
+    private var networkTimer: Timer?
+    private var didAutoStart = false
+
+    var sortedPeers: [PeerInfo] {
+        peers.values.sorted {
+            ($0.hopCount, $0.displayName.lowercased()) < ($1.hopCount, $1.displayName.lowercased())
+        }
+    }
+
+    func peerName(_ id: String) -> String {
+        peers[id]?.displayName ?? "Peer \(id.prefix(6))"
+    }
+
+    // MARK: - Lifecycle
+
+    func autoStartIfConfigured() {
+        guard !didAutoStart, !isRunning else { return }
+        didAutoStart = true
+        if !displayName.trimmingCharacters(in: .whitespaces).isEmpty {
+            start()
+        }
+    }
+
+    func start() {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !isRunning else { return }
+        do {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let dir = support.appendingPathComponent("TerraLink", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            notifier.model = self
+            notifier.setUp()
+            let bridge = CoreEventBridge(model: self)
+            self.bridge = bridge
+            try startNode(
+                config: NodeConfig(
+                    displayName: name,
+                    storageDir: dir.path,
+                    listenPort: Self.listenPort,
+                    beaconIntervalSecs: beaconMode.seconds,
+                    enableDiscovery: true
+                ),
+                handler: bridge
+            )
+            UserDefaults.standard.set(name, forKey: "displayName")
+            identity = localIdentity()
+            isRunning = true
+            lastError = nil
+            for p in listPeers() { peers[p.peerId] = p }
+            selectionChanged()
+            ble.onPeerAddress = { ip, port in
+                try? registerExternalPeer(ipAddress: ip, port: port)
+            }
+            refreshNetwork()
+            networkTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refreshNetwork() }
+            }
+        } catch {
+            lastError = "Could not start the radio node: \(describe(error))"
+        }
+    }
+
+    /// Renames this device while the radio runs; peers pick up the new name within a beacon.
+    @discardableResult
+    func rename(_ newName: String) -> Bool {
+        let name = String(newName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+        guard !name.isEmpty else { return false }
+        if isRunning {
+            do {
+                try setDisplayName(name: name)
+            } catch {
+                lastError = "Could not rename: \(describe(error))"
+                return false
+            }
+            identity = localIdentity()
+        }
+        displayName = name
+        UserDefaults.standard.set(name, forKey: "displayName")
+        return true
+    }
+
+    func shutdown() {
+        guard isRunning else { return }
+        statsTimer?.invalidate()
+        networkTimer?.invalidate()
+        audio.stop()
+        ble.stop()
+        stopNode()
+        isRunning = false
+    }
+
+    private func refreshNetwork() {
+        let c = Connectivity.current()
+        if c != connectivity { connectivity = c }
+        if let id = identity, let ip = c.address {
+            ble.start(advertising: BeaconCodec.encode(ip: ip, port: id.listenPort, peerId: id.peerId), ownPeerId: id.peerId)
+        } else {
+            ble.start(advertising: nil, ownPeerId: identity?.peerId ?? "")
+        }
+    }
+
+    // MARK: - Messaging
+
+    private func selectionChanged() {
+        guard isRunning, let sel = selection else { return }
+        let peerId: String? = {
+            if case .peer(let id) = sel { return id }
+            return nil
+        }()
+        messages[sel.key] = getMessageHistory(peerId: peerId, limit: 200)
+        unread[sel.key] = nil
+        notifier.clear(channelKey: sel.key)
+    }
+
+    /// Inline reply from a notification banner.
+    func reply(to channelKey: String, text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, channelKey != Channel.emergency.key else { return }
+        do {
+            _ = try sendDirectMessage(peerId: channelKey, text: t)
+            unread[channelKey] = nil
+            notifier.clear(channelKey: channelKey)
+        } catch {
+            lastError = "Reply not sent: \(describe(error))"
+        }
+    }
+
+    func send(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let sel = selection else { return }
+        do {
+            switch sel {
+            case .emergency: _ = try sendBroadcastMessage(text: t)
+            case .peer(let id): _ = try sendDirectMessage(peerId: id, text: t)
+            }
+        } catch {
+            lastError = "Message not sent: \(describe(error))"
+        }
+    }
+
+    func addPeer(ip: String, port: UInt16) {
+        do {
+            try registerExternalPeer(ipAddress: ip, port: port)
+        } catch {
+            lastError = "Invalid address: \(describe(error))"
+        }
+    }
+
+    private func channelKey(_ m: ChatMessage) -> String {
+        guard let recipient = m.recipientId else { return Channel.emergency.key }
+        return m.isOutgoing ? recipient : m.senderId
+    }
+
+    fileprivate func peerUpserted(_ p: PeerInfo) { peers[p.peerId] = p }
+    fileprivate func peerLost(_ id: String) { peers.removeValue(forKey: id) }
+
+    fileprivate func messageReceived(_ m: ChatMessage) {
+        let key = channelKey(m)
+        if var list = messages[key] {
+            if !list.contains(where: { $0.messageId == m.messageId }) {
+                list.append(m)
+                messages[key] = list
+            }
+        }
+        // Call-history entries only alert for calls the user missed.
+        let alerts = !m.isOutgoing && (m.call == nil || m.call?.outcome == .missed)
+        guard alerts, !isOnScreen(key) else { return }
+        unread[key, default: 0] += 1
+        notifier.showMessage(m, channelKey: key)
+        if !NSApp.isActive {
+            NSApp.requestUserAttention(m.recipientId == nil ? .criticalRequest : .informationalRequest)
+        }
+    }
+
+    /// True when the user is looking at this conversation right now (app frontmost, window up, channel open).
+    private func isOnScreen(_ key: String) -> Bool {
+        selection?.key == key && windowOnScreen()
+    }
+
+    /// True when TerraLink is frontmost with its main window showing (so in-app UI is enough).
+    private func windowOnScreen() -> Bool {
+        NSApp.isActive && NSApp.windows.contains { !($0 is NSPanel) && $0.isVisible && !$0.isMiniaturized }
+    }
+
+    /// Called when the user switches away: keep an unanswered call reachable via the floating panel.
+    func appResignedActive() {
+        if let c = call, c.state == .ringingIncoming {
+            notifier.showIncomingCall(from: peerName(c.peerId), mode: c.mode)
+        }
+    }
+
+    /// Called when the app comes to the front: the open conversation is now read.
+    func appBecameActive() {
+        // The in-app call sheet takes over from the floating panel once the window is up.
+        if call?.state == .ringingIncoming && windowOnScreen() {
+            notifier.cancelIncomingCall()
+        }
+        guard let key = selection?.key else { return }
+        unread[key] = nil
+        notifier.clear(channelKey: key)
+    }
+
+    fileprivate func messageStatus(_ id: String, _ status: DeliveryStatus) {
+        for (key, var list) in messages {
+            if let i = list.firstIndex(where: { $0.messageId == id }) {
+                list[i].status = status
+                messages[key] = list
+                return
+            }
+        }
+    }
+
+    // MARK: - Calls
+
+    func placeCall(to peerId: String, mode: CallMode) {
+        withMicrophone { [weak self] in
+            do {
+                try startCall(peerId: peerId, mode: mode)
+            } catch {
+                self?.lastError = "Call failed: \(describe(error))"
+            }
+        }
+    }
+
+    func acceptIncoming() {
+        withMicrophone { [weak self] in
+            do {
+                try acceptCall()
+            } catch {
+                self?.lastError = "Could not answer: \(describe(error))"
+            }
+        }
+    }
+
+    func declineIncoming() { rejectCall() }
+    func hangUp() { endCall() }
+
+    func setPtt(_ active: Bool) {
+        guard call?.mode == .pushToTalk, call?.state == .connected, pttActive != active else { return }
+        pttActive = active
+        setPttTransmitting(active: active)
+    }
+
+    fileprivate func callStateChanged(_ peerId: String, _ state: CallState, _ mode: CallMode) {
+        switch state {
+        case .ringingIncoming, .ringingOutgoing:
+            call = ActiveCall(peerId: peerId, state: state, mode: mode)
+            if state == .ringingIncoming {
+                notifier.startRinging()
+                if !windowOnScreen() {
+                    notifier.showIncomingCall(from: peerName(peerId), mode: mode)
+                }
+                NSApp.requestUserAttention(.criticalRequest)
+            }
+        case .connected:
+            notifier.stopRinging()
+            notifier.cancelIncomingCall()
+            call = ActiveCall(peerId: peerId, state: state, mode: mode)
+            muted = false
+            pttActive = false
+            do {
+                try audio.start()
+            } catch {
+                lastError = "Audio unavailable: \(error.localizedDescription)"
+            }
+            statsTimer?.invalidate()
+            statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.stats = getCallStats() }
+            }
+        case .ended, .rejected:
+            notifier.stopRinging()
+            notifier.cancelIncomingCall()
+            statsTimer?.invalidate()
+            statsTimer = nil
+            audio.stop()
+            call = nil
+            stats = nil
+            remoteTalking = false
+            pttActive = false
+        }
+    }
+
+    private func withMicrophone(_ action: @escaping () -> Void) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            action()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    if granted { action() } else { self.lastError = "Microphone access is required for calls." }
+                }
+            }
+        default:
+            lastError = "Microphone access is denied. Enable it in System Settings › Privacy & Security › Microphone."
+        }
+    }
+}
+
+func describe(_ error: Error) -> String {
+    if let e = error as? TerraLinkError {
+        switch e {
+        case .AlreadyRunning: return "the node is already running"
+        case .NotRunning: return "the node is not running"
+        case .NetworkFailure: return "network unavailable (is port \(AppModel.listenPort) busy?)"
+        case .CryptoFailure: return "secure session could not be established"
+        case .AudioCodecFailure: return "audio codec failure"
+        case .StorageFailure: return "storage failure"
+        case .PeerNotFound: return "peer not reachable"
+        case .PeerNotDirect: return "voice calls need a direct (1-hop) link"
+        case .CallInProgress: return "another call is in progress"
+        case .NoActiveCall: return "no active call"
+        case .InvalidInput: return "invalid input"
+        }
+    }
+    return error.localizedDescription
+}
+
+/// Connectivity mode shown on the Radar screen, inferred from local interfaces.
+struct Connectivity: Equatable {
+    var mode: String
+    var address: String?
+
+    static func current() -> Connectivity {
+        let ifs = networkInterfaces().filter { !$0.name.hasPrefix("utun") && !$0.name.hasPrefix("bridge") }
+        func prefixed(_ p: String) -> NetInterface? { ifs.first { $0.ipAddress.hasPrefix(p) } }
+        if let i = prefixed("192.168.49.") { return Connectivity(mode: "Wi-Fi Direct", address: i.ipAddress) }
+        if let i = prefixed("172.20.10.") ?? prefixed("192.168.43.") ?? prefixed("10.42.0.") {
+            return Connectivity(mode: "Hotspot", address: i.ipAddress)
+        }
+        if let i = ifs.first(where: { $0.name.hasPrefix("en") }) ?? ifs.first {
+            return Connectivity(mode: "Local LAN", address: i.ipAddress)
+        }
+        return Connectivity(mode: "Offline", address: nil)
+    }
+}

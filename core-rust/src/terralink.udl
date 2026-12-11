@@ -1,0 +1,156 @@
+namespace terralink_core {
+    // ---- Lifecycle --------------------------------------------------------
+    [Throws=TerraLinkError]
+    void start_node(NodeConfig config, NodeEventHandler handler);
+    void stop_node();
+    LocalIdentity? local_identity();
+
+    // 5 s = Emergency mode, 30 s = Eco mode (PRD §4 battery)
+    void set_beacon_interval(u32 secs);
+    [Throws=TerraLinkError]
+    void set_display_name(string name);
+
+    // Out-of-band peer address (BLE beacon or manual entry). The core sends a
+    // unicast hello to learn the peer's identity.
+    [Throws=TerraLinkError]
+    void register_external_peer(string ip_address, u16 port);
+
+    sequence<PeerInfo> list_peers();
+    sequence<NetInterface> network_interfaces();
+
+    // ---- Messaging (non-blocking; progress via on_message_status) ---------
+    [Throws=TerraLinkError]
+    string send_direct_message(string peer_id, string text);
+
+    [Throws=TerraLinkError]
+    string send_broadcast_message(string text);
+
+    sequence<ChatMessage> get_message_history(string? peer_id, u32 limit);
+
+    // ---- Voice calls & Push-To-Talk ----------------------------------------
+    [Throws=TerraLinkError]
+    void start_call(string peer_id, CallMode mode);
+    [Throws=TerraLinkError]
+    void accept_call();
+    void reject_call();
+    void end_call();
+    void set_ptt_transmitting(boolean active);
+    void set_mic_muted(boolean muted);
+    CallStats? get_call_stats();
+};
+
+dictionary NodeConfig {
+    string display_name;
+    string storage_dir;
+    u16 listen_port;
+    u32 beacon_interval_secs;
+    boolean enable_discovery = true;
+};
+
+dictionary LocalIdentity {
+    string peer_id;
+    string display_name;
+    u16 listen_port;
+};
+
+dictionary PeerInfo {
+    string peer_id;
+    string display_name;
+    string ip_address;   // empty for peers reached via relays
+    u16 port;
+    u8 hop_count;        // 1 = direct
+    u64 last_seen_epoch;
+};
+
+dictionary NetInterface {
+    string name;
+    string ip_address;
+    u8 prefix_len;
+};
+
+enum DeliveryStatus {
+    "Pending",
+    "Sent",
+    "Delivered",
+    "Failed",
+};
+
+dictionary ChatMessage {
+    string message_id;
+    string sender_id;
+    string sender_name;
+    string? recipient_id; // null = Community Emergency Channel
+    string text;
+    u64 timestamp_epoch;
+    u8 hops;
+    boolean is_outgoing;
+    DeliveryStatus status;
+    CallRecord? call; // set for call-history entries
+};
+
+enum CallOutcome {
+    "Completed",
+    "Declined",
+    "Missed",
+    "Cancelled",
+    "NoAnswer",
+    "Failed",
+};
+
+dictionary CallRecord {
+    CallMode mode;
+    CallOutcome outcome;
+    u32 duration_secs;
+};
+
+enum CallMode {
+    "FullDuplex",
+    "PushToTalk",
+};
+
+enum CallState {
+    "RingingIncoming",
+    "RingingOutgoing",
+    "Connected",
+    "Ended",
+    "Rejected",
+};
+
+dictionary CallStats {
+    string peer_id;
+    CallMode mode;
+    u32 duration_secs;
+    f32 packet_loss_pct;
+    f32 bitrate_kbps;
+    u32 buffer_ms;
+    u64 packets_sent;
+    u64 packets_received;
+    boolean transmitting;
+    boolean muted;
+};
+
+[Error]
+enum TerraLinkError {
+    "AlreadyRunning",
+    "NotRunning",
+    "NetworkFailure",
+    "CryptoFailure",
+    "AudioCodecFailure",
+    "StorageFailure",
+    "PeerNotFound",
+    "PeerNotDirect",
+    "CallInProgress",
+    "NoActiveCall",
+    "InvalidInput",
+};
+
+// Implemented in Kotlin (Android) and Swift (macOS). Invoked on the core's
+// network thread: implementations must hand off to their UI thread quickly.
+callback interface NodeEventHandler {
+    void on_peer_upserted(PeerInfo peer);
+    void on_peer_lost(string peer_id);
+    void on_message_received(ChatMessage message);
+    void on_message_status(string message_id, DeliveryStatus status);
+    void on_call_state_changed(string peer_id, CallState state, CallMode mode);
+    void on_remote_ptt(string peer_id, boolean talking);
+};

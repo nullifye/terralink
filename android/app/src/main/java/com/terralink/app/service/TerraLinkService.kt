@@ -1,0 +1,118 @@
+package com.terralink.app.service
+
+import android.Manifest
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.terralink.app.ble.BleBeacon
+import com.terralink.app.core.NodeRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import uniffi.terralink_core.CallState
+
+/**
+ * Keeps the radio node alive in the background (Foreground Service). Upgrades to the
+ * microphone service type while a call is connected so audio survives screen-off.
+ */
+class TerraLinkService : Service() {
+    companion object {
+        const val ACTION_STOP = "com.terralink.app.STOP"
+        const val ACTION_DECLINE = "com.terralink.app.DECLINE"
+
+        fun start(ctx: Context) {
+            ContextCompat.startForegroundService(ctx, Intent(ctx, TerraLinkService::class.java))
+        }
+    }
+
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var ble: BleBeacon? = null
+    private var jobs = mutableListOf<Job>()
+    private var micType = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        promote(withMic = false, text = "Starting…")
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        multicastLock = wifi.createMulticastLock("terralink-discovery").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        if (!NodeRepository.startNodeIfNeeded()) {
+            stopSelf()
+            return
+        }
+        ble = BleBeacon(this) { ip, port -> NodeRepository.addPeer(ip, port.toUShort()) }
+
+        val scope = NodeRepository.scope
+        jobs += scope.launch {
+            combine(NodeRepository.peers, NodeRepository.connectivity, NodeRepository.call) { p, c, call ->
+                Triple(p.size, c, call)
+            }.collectLatest { (count, conn, call) ->
+                val withMic = call?.state == CallState.CONNECTED
+                val text = when {
+                    call?.state == CallState.CONNECTED -> "In call with ${NodeRepository.peerName(call.peerId)}"
+                    else -> "${conn.mode} · $count peer${if (count == 1) "" else "s"} nearby"
+                }
+                promote(withMic, text)
+                val id = NodeRepository.identity.value
+                if (id != null) ble?.update(conn.address, id.listenPort.toInt(), id.peerId)
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_DECLINE -> NodeRepository.declineCall()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        jobs.forEach { it.cancel() }
+        ble?.stop()
+        NodeRepository.stopNode()
+        if (multicastLock?.isHeld == true) multicastLock?.release()
+        super.onDestroy()
+    }
+
+    private fun promote(withMic: Boolean, text: String) {
+        val notification = Notifications.radio(this, text)
+        val micAllowed = withMic && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        var type = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (micAllowed) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        try {
+            ServiceCompat.startForeground(this, Notifications.ID_RADIO, notification, type)
+            micType = micAllowed
+        } catch (e: Exception) {
+            Log.w("TerraLink", "startForeground(type=$type) failed, retrying without microphone", e)
+            if (micAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this, Notifications.ID_RADIO, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                    )
+                }
+            }
+        }
+    }
+}

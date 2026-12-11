@@ -1,0 +1,1261 @@
+//! The TerraLink node: owns the single-threaded Tokio runtime and wires discovery,
+//! mesh routing, Noise sessions, the outbox, call signalling and the voice pipeline.
+//!
+//! Threading rules:
+//! * Every public method returns immediately; network work is spawned onto the runtime.
+//! * No internal lock is held while a `NodeEventHandler` callback runs, so platform
+//!   code may call back into the core from inside a callback.
+
+use crate::{
+    audio::{AudioPipeline, VoiceEncoder, FRAME_SAMPLES, MAX_OPUS_BYTES},
+    crypto::{
+        broadcast_signing_input, random_bytes, verify_broadcast, CryptoEngine, DecryptError, HsStep,
+        Identity, VoiceCipher, TAG_LEN,
+    },
+    discovery::{self, now_epoch},
+    mesh::{
+        clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, Envelope, Hello, RoutingTable,
+        SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
+    },
+    storage::MessageStore,
+    transport::{self, LinkManager},
+    CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
+    NodeConfig, NodeEventHandler, PeerInfo, TerraLinkError,
+};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
+    thread::{JoinHandle, ThreadId},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::BufReader,
+    net::{TcpListener, TcpStream, UdpSocket},
+    runtime::{Builder, Handle},
+    sync::{broadcast, oneshot, watch, Notify},
+    time::{interval, sleep, timeout, MissedTickBehavior},
+};
+use uuid::Uuid;
+
+const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const CONN_IDLE: Duration = Duration::from_secs(180);
+const RING_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_TEXT_BYTES: usize = 4000;
+const MAX_ATTEMPTS: u32 = 12;
+const MESSAGE_EXPIRY_SECS: u64 = 24 * 3600;
+const VOICE_HEADER: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    RingingOut,
+    RingingIn,
+    Connected,
+}
+
+/// Why a call ended; together with the call's phase this decides the history entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndCause {
+    /// This user hung up, cancelled or declined.
+    Local,
+    /// The peer hung up, cancelled or declined.
+    Remote,
+    /// Nobody answered within RING_TIMEOUT.
+    Timeout,
+    /// The peer dropped off the network.
+    Lost,
+    /// The call could not be set up.
+    Failed,
+}
+
+struct CallSession {
+    peer_id: String,
+    /// True when this device placed the call.
+    outgoing: bool,
+    mode: CallMode,
+    phase: Phase,
+    session_id: u32,
+    remote: SocketAddr,
+    cipher: Option<Arc<VoiceCipher>>,
+    created: Instant,
+    connected_at: Option<Instant>,
+    tx_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub struct Inner {
+    pub(crate) id: String,
+    name: RwLock<String>,
+    pub(crate) port: u16,
+    crypto: CryptoEngine,
+    store: MessageStore,
+    routes: Mutex<RoutingTable>,
+    seen: Mutex<SeenCache>,
+    links: LinkManager,
+    handler: Arc<dyn NodeEventHandler>,
+    rt: Handle,
+    interval_tx: watch::Sender<u32>,
+    outbox_kick: Notify,
+    session_events: broadcast::Sender<String>,
+    call: Mutex<Option<CallSession>>,
+    audio: Arc<AudioPipeline>,
+    udp: OnceLock<Arc<UdpSocket>>,
+    ptt_tx: AtomicBool,
+    muted: AtomicBool,
+    stopped: AtomicBool,
+}
+
+struct Control {
+    shutdown: oneshot::Sender<()>,
+    thread: JoinHandle<()>,
+    thread_id: ThreadId,
+}
+
+pub struct Node {
+    inner: Arc<Inner>,
+    control: Mutex<Option<Control>>,
+}
+
+fn bind_service_sockets(port: u16) -> Result<(std::net::TcpListener, std::net::UdpSocket), TerraLinkError> {
+    let candidates: &[u16] = if port == 0 { &[0, 0, 0] } else { &[port, 0, 0] };
+    for &p in candidates {
+        let Ok(tcp) = std::net::TcpListener::bind(("0.0.0.0", p)) else { continue };
+        let Ok(actual) = tcp.local_addr().map(|a| a.port()) else { continue };
+        let Ok(udp) = std::net::UdpSocket::bind(("0.0.0.0", actual)) else { continue };
+        if tcp.set_nonblocking(true).is_ok() && udp.set_nonblocking(true).is_ok() {
+            return Ok((tcp, udp));
+        }
+    }
+    Err(TerraLinkError::NetworkFailure)
+}
+
+impl Node {
+    pub fn start(config: NodeConfig, handler: Arc<dyn NodeEventHandler>) -> Result<Self, TerraLinkError> {
+        let name = clean_name(&config.display_name);
+        if config.storage_dir.trim().is_empty() {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        fs::create_dir_all(&config.storage_dir).map_err(|_| TerraLinkError::StorageFailure)?;
+        let identity = Identity::load_or_create(&config.storage_dir)?;
+        let store = MessageStore::open(&config.storage_dir)?;
+        let (tcp, udp) = bind_service_sockets(config.listen_port)?;
+        let port = tcp.local_addr().map_err(|_| TerraLinkError::NetworkFailure)?.port();
+
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| TerraLinkError::NetworkFailure)?;
+        let id = identity.peer_id.clone();
+        let hello = transport::encode_wire(&Wire::Hello(Hello {
+            peer_id: id.clone(),
+            name: name.clone(),
+            port,
+        }))
+        .ok_or(TerraLinkError::NetworkFailure)?;
+        let (interval_tx, _) = watch::channel(config.beacon_interval_secs.clamp(2, 300));
+        let (session_events, _) = broadcast::channel(64);
+
+        let inner = Arc::new(Inner {
+            routes: Mutex::new(RoutingTable::new(&id)),
+            id,
+            name: RwLock::new(name),
+            port,
+            crypto: CryptoEngine::new(identity),
+            store,
+            seen: Mutex::new(SeenCache::default()),
+            links: LinkManager::new(rt.handle().clone(), hello),
+            handler,
+            rt: rt.handle().clone(),
+            interval_tx,
+            outbox_kick: Notify::new(),
+            session_events,
+            call: Mutex::new(None),
+            audio: Arc::new(AudioPipeline::new()),
+            udp: OnceLock::new(),
+            ptt_tx: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+        });
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task_inner = inner.clone();
+        let enable_discovery = config.enable_discovery;
+        let thread = std::thread::Builder::new()
+            .name("terralink-core".into())
+            .spawn(move || {
+                rt.block_on(async move {
+                    match (TcpListener::from_std(tcp), UdpSocket::from_std(udp)) {
+                        (Ok(listener), Ok(udp)) => {
+                            let udp = Arc::new(udp);
+                            let _ = task_inner.udp.set(udp.clone());
+                            tokio::spawn(listener_loop(task_inner.clone(), listener));
+                            tokio::spawn(voice_rx_loop(task_inner.clone(), udp));
+                            if enable_discovery {
+                                tokio::spawn(discovery::run(task_inner.clone()));
+                            }
+                            tokio::spawn(maintenance_loop(task_inner.clone()));
+                        }
+                        _ => eprintln!("[terralink] failed to register sockets with the runtime"),
+                    }
+                    let _ = shutdown_rx.await;
+                });
+                // Dropping the runtime cancels every task and closes all sockets.
+            })
+            .map_err(|_| TerraLinkError::NetworkFailure)?;
+        let thread_id = thread.thread().id();
+
+        Ok(Self {
+            inner,
+            control: Mutex::new(Some(Control {
+                shutdown: shutdown_tx,
+                thread,
+                thread_id,
+            })),
+        })
+    }
+
+    pub fn stop(&self) {
+        let ctl = self.control.lock().ok().and_then(|mut c| c.take());
+        let Some(ctl) = ctl else { return };
+        let had_call = self.inner.call.lock().map(|c| c.is_some()).unwrap_or(false);
+        self.inner.end_call(); // notifies the remote side while the runtime is still up
+        self.inner.stopped.store(true, Ordering::SeqCst);
+        if had_call && std::thread::current().id() != ctl.thread_id {
+            std::thread::sleep(Duration::from_millis(150)); // let CALL_END flush
+        }
+        self.inner.audio.deactivate();
+        self.inner.links.close_all();
+        let _ = ctl.shutdown.send(());
+        // Never join from the runtime thread itself (e.g. stop called from a callback).
+        if std::thread::current().id() != ctl.thread_id {
+            let _ = ctl.thread.join();
+        }
+    }
+
+    pub fn audio(&self) -> Arc<AudioPipeline> {
+        self.inner.audio.clone()
+    }
+
+    pub fn identity(&self) -> LocalIdentity {
+        LocalIdentity {
+            peer_id: self.inner.id.clone(),
+            display_name: self.inner.name(),
+            listen_port: self.inner.port,
+        }
+    }
+
+    pub fn peer_id(&self) -> &str {
+        &self.inner.id
+    }
+
+    pub fn port(&self) -> u16 {
+        self.inner.port
+    }
+
+    pub fn set_beacon_interval(&self, secs: u32) {
+        let _ = self.inner.interval_tx.send(secs.clamp(2, 300));
+    }
+
+    /// Renames this node at runtime: new beacons, hellos, broadcasts and messages carry the new
+    /// name, and direct neighbours are told immediately so their peer lists update.
+    pub fn set_display_name(&self, name: &str) -> Result<(), TerraLinkError> {
+        let clean: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
+        let clean = clean.trim().to_string();
+        if clean.is_empty() {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        let inner = &self.inner;
+        if let Ok(mut n) = inner.name.write() {
+            *n = clean.clone();
+        }
+        let hello = transport::encode_wire(&Wire::Hello(Hello { peer_id: inner.id.clone(), name: clean, port: inner.port }))
+            .ok_or(TerraLinkError::NetworkFailure)?;
+        inner.links.set_hello(hello);
+        let neighbors = inner.routes.lock().map(|r| r.neighbors()).unwrap_or_default();
+        for (_, addr) in neighbors {
+            inner.links.send_hello(addr);
+        }
+        // Wakes the discovery loop for an immediate beacon with the new name.
+        inner.interval_tx.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub fn register_external_peer(&self, ip: &str, port: u16) -> Result<(), TerraLinkError> {
+        let ip: IpAddr = ip.trim().parse().map_err(|_| TerraLinkError::InvalidInput)?;
+        if port == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        self.inner.links.send_hello(SocketAddr::new(ip, port));
+        Ok(())
+    }
+
+    pub fn list_peers(&self) -> Vec<PeerInfo> {
+        self.inner.routes.lock().map(|r| r.list()).unwrap_or_default()
+    }
+
+    pub fn send_direct_message(&self, peer_id: &str, text: &str) -> Result<String, TerraLinkError> {
+        self.inner.send_direct(peer_id, text)
+    }
+
+    pub fn send_broadcast_message(&self, text: &str) -> Result<String, TerraLinkError> {
+        self.inner.send_broadcast(text)
+    }
+
+    pub fn history(&self, peer_id: Option<&str>, limit: u32) -> Vec<ChatMessage> {
+        self.inner.store.get_history(peer_id, limit)
+    }
+
+    pub fn start_call(&self, peer_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
+        self.inner.start_call(peer_id, mode)
+    }
+
+    pub fn accept_call(&self) -> Result<(), TerraLinkError> {
+        self.inner.accept_call()
+    }
+
+    pub fn reject_call(&self) {
+        self.inner.reject_call()
+    }
+
+    pub fn end_call(&self) {
+        self.inner.end_call()
+    }
+
+    pub fn set_ptt_transmitting(&self, active: bool) {
+        self.inner.set_ptt(active)
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.inner.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn call_stats(&self) -> Option<CallStats> {
+        self.inner.call_stats()
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Inner {
+    pub(crate) fn name(&self) -> String {
+        self.name.read().map(|n| n.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn beacon_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(*self.interval_tx.borrow()))
+    }
+
+    pub(crate) fn interval_watch(&self) -> watch::Receiver<u32> {
+        self.interval_tx.subscribe()
+    }
+
+    fn peer_timeout(&self) -> Duration {
+        (self.beacon_interval() * 3).max(Duration::from_secs(15))
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    // ---------------------------------------------------------------------
+    // Neighbours & routing
+    // ---------------------------------------------------------------------
+
+    pub(crate) fn on_neighbor_seen(self: &Arc<Self>, peer_id: String, name: String, ip: IpAddr, port: u16) {
+        if peer_id == self.id || !valid_peer_id(&peer_id) || port == 0 {
+            return;
+        }
+        let addr = SocketAddr::new(ip, port);
+        let (changed, is_new) = match self.routes.lock() {
+            Ok(mut r) => r.upsert_direct(&peer_id, &name, addr, Instant::now()),
+            Err(_) => return,
+        };
+        if let Some(info) = changed {
+            self.handler.on_peer_upserted(info);
+        }
+        if is_new {
+            self.send_announce_to(&peer_id);
+            self.outbox_kick.notify_one();
+        }
+    }
+
+    fn send_announce_to(&self, neighbor: &str) {
+        let (peers, addr) = match self.routes.lock() {
+            Ok(r) => (r.announce_for(neighbor), r.direct_addr(neighbor)),
+            Err(_) => return,
+        };
+        let Some(addr) = addr else { return };
+        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers });
+        self.mark_seen(&env.id);
+        if let Some(frame) = transport::encode_wire(&Wire::Env(env)) {
+            self.links.send(addr, frame);
+        }
+    }
+
+    fn new_envelope(&self, dst: Option<String>, ttl: u8, body: Body) -> Envelope {
+        Envelope {
+            id: random_bytes::<16>().to_vec(),
+            src: self.id.clone(),
+            dst,
+            ttl,
+            hops: 0,
+            body,
+        }
+    }
+
+    fn mark_seen(&self, id: &[u8]) -> bool {
+        let Ok(key) = <[u8; 16]>::try_from(id) else { return false };
+        self.seen.lock().map(|mut s| s.insert(key)).unwrap_or(false)
+    }
+
+    fn originate(&self, dst: Option<String>, body: Body) {
+        let env = self.new_envelope(dst, DEFAULT_TTL, body);
+        self.mark_seen(&env.id);
+        self.dispatch(&env, None);
+    }
+
+    fn dispatch(&self, env: &Envelope, exclude: Option<&str>) {
+        let Some(frame) = transport::encode_wire(&Wire::Env(env.clone())) else { return };
+        let targets = match self.routes.lock() {
+            Ok(r) => match env.dst.as_deref() {
+                Some(d) => match r.next_hop(d) {
+                    Some((hop, addr)) if Some(hop.as_str()) != exclude => vec![addr],
+                    _ => r.neighbors_except(exclude),
+                },
+                None => r.neighbors_except(exclude),
+            },
+            Err(_) => return,
+        };
+        for addr in targets {
+            self.links.send(addr, frame.clone());
+        }
+    }
+
+    fn handle_envelope(self: &Arc<Self>, env: Envelope, from: Option<String>) {
+        if !self.mark_seen(&env.id) || env.src == self.id || !valid_peer_id(&env.src) {
+            return;
+        }
+        match env.dst.as_deref() {
+            Some(d) if d == self.id => self.deliver(env),
+            Some(_) => self.forward(env, from),
+            None => {
+                self.deliver(env.clone());
+                self.forward(env, from);
+            }
+        }
+    }
+
+    fn forward(&self, mut env: Envelope, from: Option<String>) {
+        if env.ttl <= 1 {
+            return;
+        }
+        env.ttl -= 1;
+        env.hops = env.hops.saturating_add(1);
+        self.dispatch(&env, from.as_deref());
+    }
+
+    fn deliver(self: &Arc<Self>, env: Envelope) {
+        let src = env.src;
+        let hops = env.hops.saturating_add(1);
+        match env.body {
+            Body::Handshake { stage, data } => self.on_handshake(src, stage, &data),
+            Body::Secure { data } => match self.crypto.decrypt(&src, &data) {
+                Ok(plain) => {
+                    if let Ok(p) = rmp_serde::from_slice::<SecurePayload>(&plain) {
+                        self.on_secure(src, hops, p);
+                    }
+                }
+                Err(DecryptError::Replay) => {}
+                Err(_) => self.originate(Some(src), Body::SessionReset),
+            },
+            Body::SessionReset => {
+                self.crypto.drop_session(&src);
+                self.outbox_kick.notify_one();
+            }
+            Body::Broadcast(b) => self.on_broadcast(src, hops, b),
+            Body::Announce { peers } => {
+                let changed = match self.routes.lock() {
+                    Ok(mut r) => r.apply_announce(&src, &peers, Instant::now()),
+                    Err(_) => return,
+                };
+                let any = !changed.is_empty();
+                for info in changed {
+                    self.handler.on_peer_upserted(info);
+                }
+                if any {
+                    self.outbox_kick.notify_one();
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Noise sessions
+    // ---------------------------------------------------------------------
+
+    fn on_handshake(&self, src: String, stage: u8, data: &[u8]) {
+        match self.crypto.on_handshake(&src, stage, data) {
+            Ok(HsStep::Reply(stage, bytes)) => {
+                self.originate(Some(src), Body::Handshake { stage, data: bytes })
+            }
+            Ok(HsStep::ReplyEstablished(stage, bytes)) => {
+                self.originate(Some(src.clone()), Body::Handshake { stage, data: bytes });
+                self.session_established(src);
+            }
+            Ok(HsStep::Established) => self.session_established(src),
+            Ok(HsStep::Ignore) | Err(_) => {}
+        }
+    }
+
+    fn session_established(&self, peer: String) {
+        let _ = self.session_events.send(peer);
+        self.outbox_kick.notify_one();
+    }
+
+    async fn ensure_session(self: &Arc<Self>, peer: &str) -> Result<(), TerraLinkError> {
+        if self.crypto.has_session(peer) {
+            return Ok(());
+        }
+        let mut rx = self.session_events.subscribe();
+        if self.crypto.has_session(peer) {
+            return Ok(());
+        }
+        if let Some(msg1) = self.crypto.initiate(peer)? {
+            self.originate(Some(peer.to_string()), Body::Handshake { stage: 1, data: msg1 });
+        }
+        let wait = async {
+            loop {
+                match rx.recv().await {
+                    Ok(id) if id == peer => return,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                    _ => {
+                        if self.crypto.has_session(peer) {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let _ = timeout(SESSION_TIMEOUT, wait).await;
+        if self.crypto.has_session(peer) {
+            Ok(())
+        } else {
+            Err(TerraLinkError::CryptoFailure)
+        }
+    }
+
+    async fn send_secure(self: &Arc<Self>, peer: &str, payload: &SecurePayload) -> Result<(), TerraLinkError> {
+        self.ensure_session(peer).await?;
+        let plain = rmp_serde::to_vec(payload).map_err(|_| TerraLinkError::NetworkFailure)?;
+        let data = self.crypto.encrypt(peer, &plain)?;
+        self.originate(Some(peer.to_string()), Body::Secure { data });
+        Ok(())
+    }
+
+    fn spawn_secure(self: &Arc<Self>, peer: String, payload: SecurePayload) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let _ = me.send_secure(&peer, &payload).await;
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // Messaging
+    // ---------------------------------------------------------------------
+
+    fn validate_text(text: &str) -> Result<String, TerraLinkError> {
+        let t = text.trim();
+        if t.is_empty() || t.len() > MAX_TEXT_BYTES {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        Ok(t.to_string())
+    }
+
+    fn send_direct(self: &Arc<Self>, peer_id: &str, text: &str) -> Result<String, TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        if !valid_peer_id(peer_id) || peer_id == self.id {
+            return Err(TerraLinkError::PeerNotFound);
+        }
+        let text = Self::validate_text(text)?;
+        let msg = ChatMessage {
+            message_id: Uuid::new_v4().to_string(),
+            sender_id: self.id.clone(),
+            sender_name: self.name(),
+            recipient_id: Some(peer_id.to_string()),
+            text,
+            timestamp_epoch: now_epoch(),
+            hops: 0,
+            is_outgoing: true,
+            status: DeliveryStatus::Pending,
+            call: None,
+        };
+        self.store.insert_message(&msg)?;
+        let id = msg.message_id.clone();
+        self.handler.on_message_received(msg);
+        self.outbox_kick.notify_one();
+        Ok(id)
+    }
+
+    fn send_broadcast(self: &Arc<Self>, text: &str) -> Result<String, TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let text = Self::validate_text(text)?;
+        let message_id = Uuid::new_v4().to_string();
+        let ts = now_epoch();
+        let sig = self
+            .crypto
+            .identity
+            .sign(&broadcast_signing_input(&message_id, &self.name(), &text, ts));
+        let msg = ChatMessage {
+            message_id: message_id.clone(),
+            sender_id: self.id.clone(),
+            sender_name: self.name(),
+            recipient_id: None,
+            text: text.clone(),
+            timestamp_epoch: ts,
+            hops: 0,
+            is_outgoing: true,
+            status: DeliveryStatus::Sent,
+            call: None,
+        };
+        self.store.insert_message(&msg)?;
+        self.originate(
+            None,
+            Body::Broadcast(BroadcastMsg {
+                message_id: message_id.clone(),
+                sender_name: self.name(),
+                text,
+                ts,
+                ed_pub: self.crypto.identity.ed_public.to_vec(),
+                sig: sig.to_vec(),
+            }),
+        );
+        self.handler.on_message_received(msg);
+        Ok(message_id)
+    }
+
+    fn on_broadcast(&self, src: String, hops: u8, b: BroadcastMsg) {
+        if b.text.is_empty() || b.text.len() > MAX_TEXT_BYTES {
+            return;
+        }
+        if !verify_broadcast(&src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts) {
+            return;
+        }
+        let msg = ChatMessage {
+            message_id: b.message_id,
+            sender_id: src,
+            sender_name: clean_name(&b.sender_name),
+            recipient_id: None,
+            text: b.text,
+            timestamp_epoch: b.ts,
+            hops,
+            is_outgoing: false,
+            status: DeliveryStatus::Delivered,
+            call: None,
+        };
+        if self.store.insert_message(&msg).unwrap_or(false) {
+            self.handler.on_message_received(msg);
+        }
+    }
+
+    fn on_secure(self: &Arc<Self>, src: String, hops: u8, payload: SecurePayload) {
+        match payload {
+            SecurePayload::Chat {
+                message_id,
+                sender_name,
+                text,
+                ts,
+            } => {
+                if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+                    return;
+                }
+                let msg = ChatMessage {
+                    message_id: message_id.clone(),
+                    sender_id: src.clone(),
+                    sender_name: clean_name(&sender_name),
+                    recipient_id: Some(self.id.clone()),
+                    text,
+                    timestamp_epoch: ts,
+                    hops,
+                    is_outgoing: false,
+                    status: DeliveryStatus::Delivered,
+                    call: None,
+                };
+                let inserted = self.store.insert_message(&msg).unwrap_or(false);
+                // Always (re-)acknowledge: the previous ACK may have been lost.
+                self.spawn_secure(src, SecurePayload::Ack { message_id });
+                if inserted {
+                    self.handler.on_message_received(msg);
+                }
+            }
+            SecurePayload::Ack { message_id } => {
+                if self
+                    .store
+                    .set_status(&message_id, DeliveryStatus::Delivered, Some(&src))
+                {
+                    self.handler.on_message_status(message_id, DeliveryStatus::Delivered);
+                }
+            }
+            SecurePayload::Signal(sig) => self.on_call_signal(src, sig),
+        }
+    }
+
+    fn run_outbox(self: &Arc<Self>) {
+        if self.is_stopped() {
+            return;
+        }
+        let now = now_epoch();
+        for item in self.store.outbox(64) {
+            if now.saturating_sub(item.timestamp) > MESSAGE_EXPIRY_SECS || item.attempts >= MAX_ATTEMPTS {
+                if self.store.set_status(&item.message_id, DeliveryStatus::Failed, None) {
+                    self.handler
+                        .on_message_status(item.message_id.clone(), DeliveryStatus::Failed);
+                }
+                continue;
+            }
+            let reachable = self
+                .routes
+                .lock()
+                .map(|r| r.contains(&item.recipient_id))
+                .unwrap_or(false);
+            if !reachable {
+                continue; // store-and-forward: wait until a route appears
+            }
+            let backoff = (10 * u64::from(item.attempts)).min(60);
+            if item.attempts > 0 && now < item.last_attempt + backoff {
+                continue;
+            }
+            self.store.mark_attempt(&item.message_id, now);
+            if item.attempts > 0 && item.attempts % 3 == 0 {
+                self.crypto.drop_session(&item.recipient_id); // force a fresh handshake
+            }
+            let me = self.clone();
+            self.rt.spawn(async move {
+                let payload = SecurePayload::Chat {
+                    message_id: item.message_id.clone(),
+                    sender_name: item.sender_name,
+                    text: item.text,
+                    ts: item.timestamp,
+                };
+                if me.send_secure(&item.recipient_id, &payload).await.is_ok()
+                    && me.store.set_status(&item.message_id, DeliveryStatus::Sent, None)
+                {
+                    me.handler.on_message_status(item.message_id, DeliveryStatus::Sent);
+                }
+            });
+        }
+    }
+
+    fn tick(self: &Arc<Self>) {
+        let lost = match self.routes.lock() {
+            Ok(mut r) => r.prune(Instant::now(), self.peer_timeout()),
+            Err(_) => return,
+        };
+        let call_peer = self.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id.clone()));
+        for id in lost {
+            if call_peer.as_deref() == Some(id.as_str()) {
+                self.finish_call(None, CallState::Ended, EndCause::Lost);
+            }
+            self.crypto.drop_session(&id);
+            self.handler.on_peer_lost(id);
+        }
+        let neighbors: Vec<String> = self
+            .routes
+            .lock()
+            .map(|r| r.neighbors().into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default();
+        for n in neighbors {
+            self.send_announce_to(&n);
+        }
+        self.links.gc();
+        self.run_outbox();
+
+        // Ring timeout
+        let expired = self
+            .call
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.as_ref()
+                    .filter(|s| s.phase != Phase::Connected && s.created.elapsed() > RING_TIMEOUT)
+                    .map(|s| (s.peer_id.clone(), s.session_id))
+            });
+        if let Some((peer, sid)) = expired {
+            self.spawn_secure(peer, SecurePayload::Signal(CallSignal::End { session_id: sid }));
+            self.finish_call(Some(sid), CallState::Ended, EndCause::Timeout);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Calls
+    // ---------------------------------------------------------------------
+
+    fn start_call(self: &Arc<Self>, peer_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let addr = {
+            let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            match r.direct_addr(peer_id) {
+                Some(a) => a,
+                None if r.contains(peer_id) => return Err(TerraLinkError::PeerNotDirect),
+                None => return Err(TerraLinkError::PeerNotFound),
+            }
+        };
+        let session_id = u32::from_be_bytes(random_bytes::<4>());
+        let salt = random_bytes::<32>();
+        {
+            let mut c = self.call.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            if c.is_some() {
+                return Err(TerraLinkError::CallInProgress);
+            }
+            *c = Some(CallSession {
+                peer_id: peer_id.to_string(),
+                outgoing: true,
+                mode,
+                phase: Phase::RingingOut,
+                session_id,
+                remote: addr,
+                cipher: None,
+                created: Instant::now(),
+                connected_at: None,
+                tx_task: None,
+            });
+        }
+        self.handler
+            .on_call_state_changed(peer_id.to_string(), CallState::RingingOutgoing, mode);
+
+        let me = self.clone();
+        let peer = peer_id.to_string();
+        self.rt.spawn(async move {
+            let ok = me.ensure_session(&peer).await.is_ok();
+            let hh = me.crypto.handshake_hash(&peer);
+            let proceed = match me.call.lock() {
+                Ok(mut c) => match c.as_mut() {
+                    Some(s) if s.session_id == session_id && s.phase == Phase::RingingOut => {
+                        if let (true, Some(hh)) = (ok, hh) {
+                            s.cipher = Some(Arc::new(VoiceCipher::derive(&hh, &salt, &me.id, &peer)));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => return,
+                },
+                Err(_) => return,
+            };
+            let invite = SecurePayload::Signal(CallSignal::Invite {
+                session_id,
+                salt: salt.to_vec(),
+                ptt: mode == CallMode::PushToTalk,
+            });
+            if !proceed || me.send_secure(&peer, &invite).await.is_err() {
+                me.finish_call(Some(session_id), CallState::Ended, EndCause::Failed);
+            }
+        });
+        Ok(())
+    }
+
+    fn accept_call(self: &Arc<Self>) -> Result<(), TerraLinkError> {
+        let (peer, sid, mode) = {
+            let mut c = self.call.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            match c.as_mut() {
+                Some(s) if s.phase == Phase::RingingIn => {
+                    s.phase = Phase::Connected;
+                    s.connected_at = Some(Instant::now());
+                    (s.peer_id.clone(), s.session_id, s.mode)
+                }
+                _ => return Err(TerraLinkError::NoActiveCall),
+            }
+        };
+        self.start_media(sid);
+        self.handler
+            .on_call_state_changed(peer.clone(), CallState::Connected, mode);
+        self.spawn_secure(peer, SecurePayload::Signal(CallSignal::Accept { session_id: sid }));
+        Ok(())
+    }
+
+    fn reject_call(self: &Arc<Self>) {
+        let target = self.call.lock().ok().and_then(|c| {
+            c.as_ref()
+                .filter(|s| s.phase == Phase::RingingIn)
+                .map(|s| (s.peer_id.clone(), s.session_id))
+        });
+        if let Some((peer, sid)) = target {
+            self.spawn_secure(peer, SecurePayload::Signal(CallSignal::Reject { session_id: sid }));
+            self.finish_call(Some(sid), CallState::Ended, EndCause::Local);
+        }
+    }
+
+    fn end_call(self: &Arc<Self>) {
+        let target = self
+            .call
+            .lock()
+            .ok()
+            .and_then(|c| c.as_ref().map(|s| (s.peer_id.clone(), s.session_id, s.phase == Phase::RingingIn)));
+        if let Some((peer, sid, ringing_in)) = target {
+            if ringing_in {
+                // Hanging up an unanswered incoming call is a decline.
+                return self.reject_call();
+            }
+            if !self.is_stopped() {
+                self.spawn_secure(peer, SecurePayload::Signal(CallSignal::End { session_id: sid }));
+            }
+            self.finish_call(Some(sid), CallState::Ended, EndCause::Local);
+        }
+    }
+
+    fn set_ptt(self: &Arc<Self>, active: bool) {
+        let target = self.call.lock().ok().and_then(|c| {
+            c.as_ref()
+                .filter(|s| s.phase == Phase::Connected && s.mode == CallMode::PushToTalk)
+                .map(|s| (s.peer_id.clone(), s.session_id))
+        });
+        if let Some((peer, sid)) = target {
+            if self.ptt_tx.swap(active, Ordering::Relaxed) != active {
+                let sig = if active {
+                    CallSignal::PttStart { session_id: sid }
+                } else {
+                    CallSignal::PttStop { session_id: sid }
+                };
+                self.spawn_secure(peer, SecurePayload::Signal(sig));
+            }
+        }
+    }
+
+    /// Ends the active call (if it matches `sid`), notifies the UI and writes a call-history entry.
+    fn finish_call(&self, sid: Option<u32>, state: CallState, cause: EndCause) {
+        let taken = match self.call.lock() {
+            Ok(mut c) => {
+                if c.as_ref().is_some_and(|s| sid.is_none_or(|x| x == s.session_id)) {
+                    c.take()
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        if let Some(s) = taken {
+            if let Some(t) = s.tx_task {
+                t.abort();
+            }
+            self.audio.deactivate();
+            self.ptt_tx.store(false, Ordering::Relaxed);
+            let (outcome, secs) = match s.connected_at {
+                Some(t) => (CallOutcome::Completed, t.elapsed().as_secs().min(u32::MAX as u64) as u32),
+                None if s.outgoing => (
+                    match cause {
+                        EndCause::Remote if state == CallState::Rejected => CallOutcome::Declined,
+                        EndCause::Local => CallOutcome::Cancelled,
+                        EndCause::Remote | EndCause::Timeout => CallOutcome::NoAnswer,
+                        EndCause::Lost | EndCause::Failed => CallOutcome::Failed,
+                    },
+                    0,
+                ),
+                None => (
+                    if cause == EndCause::Local { CallOutcome::Declined } else { CallOutcome::Missed },
+                    0,
+                ),
+            };
+            self.handler.on_call_state_changed(s.peer_id.clone(), state, s.mode);
+            self.record_call(&s.peer_id, s.outgoing, s.mode, outcome, secs);
+        }
+    }
+
+    /// Stores a local call-history entry in the peer's conversation and shows it in the UI.
+    fn record_call(&self, peer: &str, outgoing: bool, mode: CallMode, outcome: CallOutcome, secs: u32) {
+        let kind = match mode {
+            CallMode::FullDuplex => "voice call",
+            CallMode::PushToTalk => "walkie-talkie call",
+        };
+        let text = match outcome {
+            CallOutcome::Completed => {
+                let label = if mode == CallMode::PushToTalk { "Walkie-talkie call" } else { "Voice call" };
+                format!("{label} · {:02}:{:02}", secs / 60, secs % 60)
+            }
+            CallOutcome::Declined if outgoing => format!("Declined {kind}"),
+            CallOutcome::Declined => format!("You declined a {kind}"),
+            CallOutcome::Missed => format!("Missed {kind}"),
+            CallOutcome::Cancelled => format!("Cancelled {kind}"),
+            CallOutcome::NoAnswer => format!("No answer · {kind}"),
+            CallOutcome::Failed => format!("{} failed", if mode == CallMode::PushToTalk { "Walkie-talkie call" } else { "Voice call" }),
+        };
+        let peer_name = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|r| r.info(peer).map(|p| p.display_name))
+            .unwrap_or_else(|| format!("Peer {}", &peer[..peer.len().min(6)]));
+        let msg = ChatMessage {
+            message_id: Uuid::new_v4().to_string(),
+            sender_id: if outgoing { self.id.clone() } else { peer.to_string() },
+            sender_name: if outgoing { self.name() } else { peer_name },
+            recipient_id: Some(if outgoing { peer.to_string() } else { self.id.clone() }),
+            text,
+            timestamp_epoch: now_epoch(),
+            hops: 1,
+            is_outgoing: outgoing,
+            status: DeliveryStatus::Delivered,
+            call: Some(CallRecord { mode, outcome, duration_secs: secs }),
+        };
+        if self.store.insert_message(&msg).unwrap_or(false) {
+            self.handler.on_message_received(msg);
+        }
+    }
+
+    fn on_call_signal(self: &Arc<Self>, src: String, sig: CallSignal) {
+        match sig {
+            CallSignal::Invite { session_id, salt, ptt } => {
+                let mode = if ptt { CallMode::PushToTalk } else { CallMode::FullDuplex };
+                let addr = self.routes.lock().ok().and_then(|r| r.direct_addr(&src));
+                let hh = self.crypto.handshake_hash(&src);
+                let salt: Option<[u8; 32]> = salt.as_slice().try_into().ok();
+                let accepted = match (self.call.lock(), addr, hh, salt) {
+                    (Ok(mut c), Some(addr), Some(hh), Some(salt)) if c.is_none() => {
+                        *c = Some(CallSession {
+                            peer_id: src.clone(),
+                            outgoing: false,
+                            mode,
+                            phase: Phase::RingingIn,
+                            session_id,
+                            remote: addr,
+                            cipher: Some(Arc::new(VoiceCipher::derive(&hh, &salt, &self.id, &src))),
+                            created: Instant::now(),
+                            connected_at: None,
+                            tx_task: None,
+                        });
+                        true
+                    }
+                    _ => false,
+                };
+                if accepted {
+                    self.handler
+                        .on_call_state_changed(src, CallState::RingingIncoming, mode);
+                } else {
+                    // Busy (or not callable): decline automatically but keep a "missed call" entry.
+                    self.spawn_secure(src.clone(), SecurePayload::Signal(CallSignal::Reject { session_id }));
+                    self.record_call(&src, false, mode, CallOutcome::Missed, 0);
+                }
+            }
+            CallSignal::Accept { session_id } => {
+                let mode = match self.call.lock() {
+                    Ok(mut c) => match c.as_mut() {
+                        Some(s)
+                            if s.peer_id == src
+                                && s.session_id == session_id
+                                && s.phase == Phase::RingingOut
+                                && s.cipher.is_some() =>
+                        {
+                            s.phase = Phase::Connected;
+                            s.connected_at = Some(Instant::now());
+                            Some(s.mode)
+                        }
+                        _ => None,
+                    },
+                    Err(_) => None,
+                };
+                if let Some(mode) = mode {
+                    self.start_media(session_id);
+                    self.handler.on_call_state_changed(src, CallState::Connected, mode);
+                }
+            }
+            CallSignal::Reject { session_id } => {
+                if self.call_matches(&src, session_id) {
+                    self.finish_call(Some(session_id), CallState::Rejected, EndCause::Remote);
+                }
+            }
+            CallSignal::End { session_id } => {
+                if self.call_matches(&src, session_id) {
+                    self.finish_call(Some(session_id), CallState::Ended, EndCause::Remote);
+                }
+            }
+            CallSignal::PttStart { session_id } | CallSignal::PttStop { session_id } => {
+                let talking = matches!(sig, CallSignal::PttStart { .. });
+                if self.call_matches(&src, session_id) {
+                    self.handler.on_remote_ptt(src, talking);
+                }
+            }
+        }
+    }
+
+    fn call_matches(&self, peer: &str, sid: u32) -> bool {
+        self.call
+            .lock()
+            .map(|c| c.as_ref().map(|s| s.peer_id == peer && s.session_id == sid).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    fn start_media(self: &Arc<Self>, sid: u32) {
+        let Some(udp) = self.udp.get().cloned() else { return };
+        if !self.audio.activate() {
+            return;
+        }
+        let mut c = match self.call.lock() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let Some(s) = c.as_mut().filter(|s| s.session_id == sid) else { return };
+        let Some(cipher) = s.cipher.clone() else { return };
+        let ptt_mode = s.mode == CallMode::PushToTalk;
+        self.ptt_tx.store(false, Ordering::Relaxed);
+        self.muted.store(false, Ordering::Relaxed);
+        let me = self.clone();
+        let remote = s.remote;
+        s.tx_task = Some(self.rt.spawn(async move {
+            voice_tx_loop(me, udp, cipher, sid, remote, ptt_mode).await;
+        }));
+    }
+
+    fn transmitting(&self, ptt_mode: bool) -> bool {
+        !self.muted.load(Ordering::Relaxed) && (!ptt_mode || self.ptt_tx.load(Ordering::Relaxed))
+    }
+
+    fn call_stats(&self) -> Option<CallStats> {
+        let c = self.call.lock().ok()?;
+        let s = c.as_ref()?;
+        let st = &self.audio.stats;
+        let duration = s.connected_at.map(|t| t.elapsed()).unwrap_or_default();
+        let secs = duration.as_secs_f32();
+        let rx_bytes = st.rx_bytes.load(Ordering::Relaxed) as f32;
+        Some(CallStats {
+            peer_id: s.peer_id.clone(),
+            mode: s.mode,
+            duration_secs: duration.as_secs() as u32,
+            packet_loss_pct: st.loss_pct(),
+            bitrate_kbps: if secs > 0.5 { rx_bytes * 8.0 / secs / 1000.0 } else { 0.0 },
+            buffer_ms: st.buffer_frames.load(Ordering::Relaxed) * 20,
+            packets_sent: st.tx_packets.load(Ordering::Relaxed),
+            packets_received: st.rx_packets.load(Ordering::Relaxed),
+            transmitting: s.phase == Phase::Connected && self.transmitting(s.mode == CallMode::PushToTalk),
+            muted: self.muted.load(Ordering::Relaxed),
+        })
+    }
+}
+
+// -------------------------------------------------------------------------
+// Runtime tasks
+// -------------------------------------------------------------------------
+
+async fn listener_loop(inner: Arc<Inner>, listener: TcpListener) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, addr)) => {
+                tokio::spawn(conn_reader(inner.clone(), stream, addr));
+            }
+            Err(_) => sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
+    let _ = stream.set_nodelay(true);
+    let mut reader = BufReader::with_capacity(4096, stream);
+    let Ok(Some(Wire::Hello(hello))) = timeout(HELLO_TIMEOUT, transport::read_wire(&mut reader)).await else {
+        return;
+    };
+    let peer = hello.peer_id.clone();
+    inner.on_neighbor_seen(hello.peer_id, hello.name, addr.ip(), hello.port);
+    while let Ok(Some(wire)) = timeout(CONN_IDLE, transport::read_wire(&mut reader)).await {
+        match wire {
+            Wire::Env(env) => {
+                if let Ok(mut r) = inner.routes.lock() {
+                    r.touch_direct(&peer, Instant::now());
+                }
+                inner.handle_envelope(env, Some(peer.clone()));
+            }
+            Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, addr.ip(), h.port),
+        }
+    }
+}
+
+async fn maintenance_loop(inner: Arc<Inner>) {
+    let mut interval_rx = inner.interval_watch();
+    loop {
+        tokio::select! {
+            _ = sleep(inner.beacon_interval()) => inner.tick(),
+            _ = inner.outbox_kick.notified() => inner.run_outbox(),
+            r = interval_rx.changed() => { if r.is_err() { return; } }
+        }
+    }
+}
+
+/// 20 ms voice transmitter. Only runs while a call is connected.
+async fn voice_tx_loop(
+    inner: Arc<Inner>,
+    udp: Arc<UdpSocket>,
+    cipher: Arc<VoiceCipher>,
+    sid: u32,
+    remote: SocketAddr,
+    ptt_mode: bool,
+) {
+    let Some(mut enc) = VoiceEncoder::new() else {
+        eprintln!("[terralink] opus encoder unavailable");
+        return;
+    };
+    let mut ticker = interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut seq: u32 = 0;
+    let mut pcm = [0i16; FRAME_SAMPLES];
+    let mut pkt = [0u8; VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN];
+    loop {
+        ticker.tick().await;
+        while inner.audio.pop_capture_frame(&mut pcm) {
+            if !inner.transmitting(ptt_mode) {
+                continue;
+            }
+            let Some(n) = enc.encode(&pcm, &mut pkt[VOICE_HEADER..VOICE_HEADER + MAX_OPUS_BYTES]) else {
+                continue;
+            };
+            let mut header = [0u8; VOICE_HEADER];
+            header[..4].copy_from_slice(&sid.to_be_bytes());
+            header[4..8].copy_from_slice(&seq.to_be_bytes());
+            header[8..].copy_from_slice(&seq.wrapping_mul(FRAME_SAMPLES as u32).to_be_bytes());
+            let Some(sealed) = cipher.seal(&header, seq, &mut pkt[VOICE_HEADER..], n) else { continue };
+            pkt[..VOICE_HEADER].copy_from_slice(&header);
+            if udp.send_to(&pkt[..VOICE_HEADER + sealed], remote).await.is_ok() {
+                inner.audio.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            seq = seq.wrapping_add(1);
+        }
+    }
+}
+
+/// Receives voice packets. Sleeps in the kernel when idle (no timers).
+async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
+    let mut buf = [0u8; 1500];
+    loop {
+        let (n, src) = match udp.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(_) => {
+                sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+        };
+        if n <= VOICE_HEADER + TAG_LEN || n > VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN {
+            continue;
+        }
+        let mut header = [0u8; VOICE_HEADER];
+        header.copy_from_slice(&buf[..VOICE_HEADER]);
+        let sid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let seq = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let cipher = inner.call.lock().ok().and_then(|c| {
+            c.as_ref()
+                .filter(|s| s.phase == Phase::Connected && s.session_id == sid && s.remote.ip() == src.ip())
+                .and_then(|s| s.cipher.clone())
+        });
+        let Some(cipher) = cipher else { continue };
+        if let Some(len) = cipher.open(&header, seq, &mut buf[VOICE_HEADER..n]) {
+            inner.audio.push_packet(seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
+        }
+    }
+}
