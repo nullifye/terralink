@@ -177,6 +177,12 @@ struct PeerRow: View {
 
     private var selected: Bool { model.selection == .peer(peer.peerId) }
 
+    /// "realme · Android 16 · ~3 m" (falls back to the address for peers on older versions).
+    private var subtitle: String {
+        let place = peer.hopCount <= 1 ? (PeerTelemetry.shortDistance(peer) ?? peer.ipAddress) : "via mesh relay"
+        return [PeerTelemetry.deviceLabel(peer), place].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
@@ -187,10 +193,13 @@ struct PeerRow: View {
                 HStack(spacing: 6) {
                     Text(peer.displayName).font(.headline).lineLimit(1)
                     HopBadge(hops: peer.hopCount, solid: selected)
+                    BatteryIndicator(peer: peer, onHighlight: selected)
+                    SoundIndicator(peer: peer, onHighlight: selected)
                 }
-                Text(peer.hopCount <= 1 ? "\(peer.ipAddress)" : "via mesh relay")
+                Text(subtitle)
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
             UnreadBadge(count: model.unread[peer.peerId] ?? 0, inverted: selected)

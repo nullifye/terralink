@@ -1,0 +1,203 @@
+import Combine
+import SwiftUI
+
+/// Peer info sheet opened from the chat header (same cards as the Android sheet).
+struct PeerInfoView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let peerId: String
+    @State private var details: PeerDetails?
+    @State private var now = Date()
+    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var peer: PeerInfo? { model.peers[peerId] }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding([.horizontal, .top], 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                    if let p = peer { liveSections(p) }
+                    security
+                    history
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+            }
+        }
+        .frame(width: 440, height: 640)
+        .onAppear(perform: reload)
+        .onChange(of: peer?.lastSeenEpoch) { _ in reload() }
+        .onChange(of: model.messages[peerId]?.count) { _ in reload() }
+        .onReceive(ticker) { now = $0 }
+    }
+
+    private func reload() {
+        details = model.peerDetails(peerId)
+    }
+
+    private var header: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "person.crop.circle.fill").font(.system(size: 64)).foregroundColor(.accentColor)
+            HStack(spacing: 6) {
+                Text(model.peerName(peerId)).font(.title2.weight(.semibold)).lineLimit(1)
+                if details?.verified == true {
+                    Image(systemName: "checkmark.shield.fill").foregroundColor(.green).help("Verified")
+                }
+            }
+            HStack(spacing: 8) {
+                if let p = peer {
+                    HopBadge(hops: p.hopCount)
+                    BatteryIndicator(peer: p)
+                    SoundIndicator(peer: p)
+                } else {
+                    Text("Out of range")
+                        .modifier(BadgeText())
+                        .background(Color.secondary.opacity(0.2))
+                        .foregroundColor(.secondary)
+                        .clipShape(Capsule())
+                }
+            }
+            Text(chunked(peerId, 8))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.secondary)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func liveSections(_ p: PeerInfo) -> some View {
+        InfoSection("Device") {
+            InfoRow("Device", PeerTelemetry.deviceName(p))
+            InfoRow("System", p.osVersion.isEmpty ? "Unknown" : p.osVersion)
+            InfoRow("TerraLink", p.appVersion.isEmpty ? "Older version" : "v\(p.appVersion)")
+            InfoRow("Battery", PeerTelemetry.batteryLabel(p),
+                    color: p.batteryPercent <= 100 ? PeerTelemetry.batteryColor(p) : .secondary)
+            InfoRow("Sound", PeerTelemetry.soundLabel(p), color: PeerTelemetry.isQuiet(p) ? .orange : .secondary)
+        }
+        InfoSection("Proximity",
+                    footer: "Estimated from Bluetooth signal strength. Walls, bodies and pockets can make a peer look farther away than it is.") {
+            InfoRow("Distance", PeerTelemetry.distanceLabel(p))
+            InfoRow("Signal", PeerTelemetry.hasRssi(p)
+                    ? "\(p.rssiDbm) dBm · \(PeerTelemetry.signalQuality(p.rssiDbm))"
+                    : (PeerTelemetry.isDirect(p) ? "No Bluetooth reading" : "Relayed"))
+        }
+        InfoSection("Network") {
+            InfoRow("Route", PeerTelemetry.isDirect(p)
+                    ? "Direct P2P" + (p.ipAddress.isEmpty ? "" : " · \(p.ipAddress):\(p.port)")
+                    : "Via mesh · \(p.hopCount) hops")
+            InfoRow("Their network", p.networkMode.isEmpty ? "Unknown" : p.networkMode)
+            InfoRow("Latency", details?.rttMs.map { "~\(Int($0.rounded())) ms" } ?? "— (send a message)")
+            InfoRow("Relay reach", p.reachablePeers == 0 ? "—" : "\(p.directNeighbors) direct · reaches \(p.reachablePeers)")
+            InfoRow("Beacon", PeerTelemetry.beaconLabel(p.beaconIntervalSecs))
+            InfoRow("Last seen", PeerTelemetry.relativeTime(p.lastSeenEpoch, now: now))
+            InfoRow("Nearby since", PeerTelemetry.relativeTime(p.firstSeenEpoch, now: now))
+        }
+    }
+
+    private var security: some View {
+        let sn = details?.safetyNumber
+        return InfoSection("Security", footer: sn != nil
+            ? "Compare this number with the one on \(model.peerName(peerId))'s screen, in person. If they match, your messages and calls are encrypted end to end with that device."
+            : "Appears after the first encrypted message or emergency broadcast from this peer.") {
+            VStack(spacing: 6) {
+                Text("Safety number").font(.caption).foregroundColor(.secondary)
+                if let sn {
+                    let groups = sn.split(separator: " ").map(String.init)
+                    VStack(spacing: 2) {
+                        ForEach(0..<((groups.count + 2) / 3), id: \.self) { i in
+                            Text(groups[(i * 3)..<min(groups.count, i * 3 + 3)].joined(separator: "   "))
+                        }
+                    }
+                    .font(.system(size: 18, design: .monospaced))
+                    .textSelection(.enabled)
+                } else {
+                    Text("Not available yet").foregroundColor(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            if let d = details, sn != nil {
+                Toggle("Mark as verified", isOn: Binding(
+                    get: { d.verified },
+                    set: { v in if model.setPeerVerified(peerId, v) { details?.verified = v } }
+                ))
+                .toggleStyle(.switch)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
+    private var history: some View {
+        InfoSection("History") {
+            InfoRow("First contact", details?.firstContactEpoch.map(PeerTelemetry.dateTime) ?? "No messages yet")
+            InfoRow("Messages", details.map { "\($0.messagesSent) sent · \($0.messagesReceived) received" } ?? "—")
+            InfoRow("Calls", details.map { "\($0.calls)" } ?? "—")
+        }
+    }
+
+    private func chunked(_ s: String, _ n: Int) -> String {
+        stride(from: 0, to: s.count, by: n).map { i -> String in
+            let a = s.index(s.startIndex, offsetBy: i)
+            let b = s.index(a, offsetBy: n, limitedBy: s.endIndex) ?? s.endIndex
+            return String(s[a..<b])
+        }.joined(separator: " ")
+    }
+}
+
+/// Grouped, rounded card with a caption above and an optional footer (iOS Settings style).
+private struct InfoSection<Content: View>: View {
+    let title: String
+    var footer: String?
+    @ViewBuilder let content: Content
+
+    init(_ title: String, footer: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.footer = footer
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title.uppercased()).font(.caption).foregroundColor(.secondary).padding(.leading, 12)
+            VStack(spacing: 0) { content }
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
+            if let footer {
+                Text(footer).font(.caption).foregroundColor(.secondary).padding(.horizontal, 12)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.top, 18)
+    }
+}
+
+private struct InfoRow: View {
+    let label: String
+    let value: String
+    var color: Color = .secondary
+
+    init(_ label: String, _ value: String, color: Color = .secondary) {
+        self.label = label
+        self.value = value
+        self.color = color
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+            Spacer(minLength: 12)
+            Text(value).foregroundColor(color).multilineTextAlignment(.trailing).textSelection(.enabled)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        Divider().padding(.leading, 12)
+    }
+}

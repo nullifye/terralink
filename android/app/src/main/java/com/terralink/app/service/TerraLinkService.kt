@@ -13,7 +13,9 @@ import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.terralink.app.ble.BleBeacon
+import com.terralink.app.core.BatteryMonitor
 import com.terralink.app.core.NodeRepository
+import com.terralink.app.core.SoundMonitor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -36,6 +38,8 @@ class TerraLinkService : Service() {
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var ble: BleBeacon? = null
+    private var battery: BatteryMonitor? = null
+    private var sound: SoundMonitor? = null
     private var jobs = mutableListOf<Job>()
     private var micType = false
 
@@ -53,7 +57,13 @@ class TerraLinkService : Service() {
             stopSelf()
             return
         }
-        ble = BleBeacon(this) { ip, port -> NodeRepository.addPeer(ip, port.toUShort()) }
+        ble = BleBeacon(
+            this,
+            onAddress = { ip, port -> NodeRepository.addPeer(ip, port.toUShort()) },
+            onRssi = { prefix, rssi -> NodeRepository.updateRssi(prefix, rssi) },
+        )
+        battery = BatteryMonitor(this, NodeRepository::setBattery).also { it.start() }
+        sound = SoundMonitor(this, NodeRepository::setSound).also { it.start() }
 
         val scope = NodeRepository.scope
         jobs += scope.launch {
@@ -86,6 +96,8 @@ class TerraLinkService : Service() {
     override fun onDestroy() {
         jobs.forEach { it.cancel() }
         ble?.stop()
+        battery?.stop()
+        sound?.stop()
         NodeRepository.stopNode()
         if (multicastLock?.isHeld == true) multicastLock?.release()
         super.onDestroy()

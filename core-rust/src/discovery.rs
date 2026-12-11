@@ -3,7 +3,11 @@
 //! hotspots drop multicast). Multicast membership is joined on every IPv4 interface,
 //! because off-grid networks (Wi-Fi Direct, hotspots) usually have no default route.
 
-use crate::{node::Inner, NetInterface};
+use crate::{
+    mesh::{DeviceMeta, PeerStatus},
+    node::Inner,
+    NetInterface,
+};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
@@ -27,6 +31,23 @@ struct Beacon {
     peer_id: String,
     name: String,
     port: u16,
+    /// Added in the telemetry update; older beacons decode with defaults (battery 255).
+    #[serde(default)]
+    meta: DeviceMeta,
+    #[serde(default)]
+    status: PeerStatus,
+}
+
+fn beacon_payload(inner: &Inner) -> Option<Vec<u8>> {
+    rmp_serde::to_vec(&Beacon {
+        v: BEACON_VERSION,
+        peer_id: inner.id.clone(),
+        name: inner.name(),
+        port: inner.port,
+        meta: inner.device_meta().clone(),
+        status: inner.status(),
+    })
+    .ok()
 }
 
 pub fn now_epoch() -> u64 {
@@ -90,25 +111,19 @@ pub async fn run(inner: Arc<Inner>) {
             return;
         }
     };
-    let payload = match rmp_serde::to_vec(&Beacon {
-        v: BEACON_VERSION,
-        peer_id: inner.id.clone(),
-        name: inner.name(),
-        port: inner.port,
-    }) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
     let group = SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, DISCOVERY_PORT));
     let mut joined: HashSet<Ipv4Addr> = HashSet::new();
     let _ = socket.join_multicast_v4(MULTICAST_ADDR, Ipv4Addr::LOCALHOST);
     let mut interval_rx = inner.interval_watch();
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 1024];
     let mut next = Instant::now();
 
     loop {
         tokio::select! {
             _ = sleep_until(next) => {
+                next = Instant::now() + inner.beacon_interval();
+                // Rebuilt each time: name, battery and network mode change at runtime.
+                let Some(payload) = beacon_payload(&inner) else { continue };
                 let ifaces = ipv4_interfaces();
                 for i in &ifaces {
                     if joined.insert(i.ip) {
@@ -127,7 +142,6 @@ pub async fn run(inner: Arc<Inner>) {
                 // Same-host peers (and machines with no network at all) via loopback.
                 let _ = sref.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
                 let _ = socket.send_to(&payload, group).await;
-                next = Instant::now() + inner.beacon_interval();
             }
             r = interval_rx.changed() => {
                 if r.is_err() { return; }
@@ -137,7 +151,7 @@ pub async fn run(inner: Arc<Inner>) {
                 if let Ok((n, src)) = r {
                     if let Ok(b) = rmp_serde::from_slice::<Beacon>(&buf[..n]) {
                         if b.v == BEACON_VERSION {
-                            inner.on_neighbor_seen(b.peer_id, b.name, src.ip(), b.port);
+                            inner.on_neighbor_seen(b.peer_id, b.name, &b.meta, &b.status, src.ip(), b.port);
                         }
                     }
                 }

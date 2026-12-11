@@ -5,6 +5,7 @@ struct ChatView: View {
     @EnvironmentObject private var model: AppModel
     let channel: Channel
     @State private var draft = ""
+    @State private var showInfo = false
 
     private var messages: [ChatMessage] { model.messages[channel.key] ?? [] }
 
@@ -74,15 +75,31 @@ struct ChatView: View {
                 }
                 Spacer()
             case .peer(let id):
-                Image(systemName: "person.crop.circle.fill").font(.title2).foregroundColor(.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(model.peerName(id)).font(.headline)
-                        if let p = peer { HopBadge(hops: p.hopCount) }
+                Button { showInfo = true } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.crop.circle.fill").font(.title2).foregroundColor(.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(model.peerName(id)).font(.headline)
+                                if let p = peer {
+                                    HopBadge(hops: p.hopCount)
+                                    BatteryIndicator(peer: p)
+                                    SoundIndicator(peer: p)
+                                }
+                            }
+                            Text(peer.map(PeerTelemetry.chatSubtitle) ?? "Out of range — messages are queued and delivered when a route appears")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
-                    Text(peer == nil ? "Out of range — messages are queued and delivered when a route appears" : "End-to-end encrypted (Noise XX · ChaCha20-Poly1305)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Peer info")
+                .sheet(isPresented: $showInfo) {
+                    PeerInfoView(peerId: id).environmentObject(model)
                 }
                 Spacer()
                 if let p = peer, p.hopCount <= 1 {

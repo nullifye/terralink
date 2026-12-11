@@ -76,6 +76,16 @@ import uniffi.terralink_core.ChatMessage
 import java.text.DateFormat
 import java.util.Date
 
+/** "E2EE · realme (Android 16) · ~12 m (-68 dBm)" — parts are dropped when unknown. */
+private fun chatSubtitle(p: uniffi.terralink_core.PeerInfo): String {
+    val device = when {
+        p.deviceBrand.isNotBlank() && p.osVersion.isNotBlank() -> "${p.deviceBrand} (${p.osVersion})"
+        else -> p.deviceBrand.ifBlank { p.osVersion }
+    }
+    val dist = PeerTelemetry.shortDistance(p)?.let { "$it (${p.rssiDbm} dBm)" }
+    return listOfNotNull("E2EE", device.ifBlank { null }, dist).joinToString(" · ")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(channel: Channel, onBack: () -> Unit) {
@@ -99,6 +109,8 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
     val peerId = (channel as? Channel.Peer)?.peerId
     val peer = peerId?.let { peers[it] }
     val direct = peer != null && peer.hopCount.toInt() <= 1
+    var showInfo by rememberSaveable(channel.key) { mutableStateOf(false) }
+    if (showInfo && peerId != null) PeerInfoSheet(peerId) { showInfo = false }
 
     fun send() {
         NodeRepository.send(channel, draft)
@@ -117,7 +129,10 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = tl.accent) }
                     },
                     title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier.then(if (peerId != null) Modifier.clickable { showInfo = true } else Modifier),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             if (emergency) {
                                 Icon(Icons.Filled.Warning, null, tint = tl.red, modifier = Modifier.size(30.dp))
                             } else {
@@ -134,6 +149,10 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                     if (peer != null) {
                                         Spacer(Modifier.width(6.dp))
                                         HopBadge(peer.hopCount.toInt())
+                                        Spacer(Modifier.width(6.dp))
+                                        BatteryIndicator(peer)
+                                        Spacer(Modifier.width(4.dp))
+                                        SoundIndicator(peer)
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -145,7 +164,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                         when {
                                             emergency -> "Signed broadcast · relayed up to 5 hops"
                                             peer == null -> "Out of range · messages are queued"
-                                            else -> "End-to-end encrypted"
+                                            else -> chatSubtitle(peer)
                                         },
                                         fontSize = 12.sp, color = tl.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     )

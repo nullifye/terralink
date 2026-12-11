@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    CallMode, CallState, ChatMessage, DeliveryStatus, Node, NodeConfig, NodeEventHandler, PeerInfo,
+    CallMode, CallState, ChatMessage, DeliveryStatus, Node, NodeConfig, NodeEventHandler, PeerInfo, SoundMode,
     FRAME_SAMPLES, SAMPLE_RATE,
 };
 
@@ -43,7 +43,26 @@ impl NodeEventHandler for CliHandler {
         } else {
             format!("{} hops", p.hop_count)
         };
-        println!("\n[+] PEER {} ({}) {}", p.display_name, short(&p.peer_id), route);
+        let battery = if p.battery_percent <= 100 {
+            format!(" 🔋{}%{}", p.battery_percent, if p.battery_charging { "⚡" } else { "" })
+        } else {
+            String::new()
+        };
+        let dist = if p.estimated_meters >= 0.0 {
+            format!(" ~{:.0} m ({} dBm)", p.estimated_meters, p.rssi_dbm)
+        } else {
+            String::new()
+        };
+        println!(
+            "\n[+] PEER {} ({}) {} · {} {}{}{}",
+            p.display_name,
+            short(&p.peer_id),
+            route,
+            p.device_brand,
+            p.os_version,
+            battery,
+            dist
+        );
         prompt();
     }
     fn on_peer_lost(&self, id: String) {
@@ -139,6 +158,10 @@ fn main() {
             listen_port: port,
             beacon_interval_secs: 2,
             enable_discovery: discovery,
+            device_brand: "TerraLink".into(),
+            device_model: "cli_test".into(),
+            os_version: std::env::consts::OS.into(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
         },
         Arc::new(CliHandler { in_call: in_call.clone() }),
     )
@@ -161,7 +184,7 @@ fn main() {
         }
     }
     println!(
-        "commands: /peers  /all MSG  /dm PEER MSG  /history [PEER]  /call PEER [ptt]  /accept  /reject\n          /hangup  /ptt on|off  /mute on|off  /stats  /connect IP:PORT  /eco  /emergency  /quit\n(PEER = full id, id prefix or display name)"
+        "commands: /peers  /all MSG  /dm PEER MSG  /history [PEER]  /call PEER [ptt]  /accept  /reject\n          /hangup  /ptt on|off  /mute on|off  /stats  /connect IP:PORT  /eco  /emergency\n          /battery N [charging]  /sound on|vibrate|silent|dnd [VOL]  /net MODE  /details PEER  /verify PEER  /quit\n(PEER = full id, id prefix or display name)"
     );
 
     // Simulated audio device: 20 ms tone in, measure what comes out.
@@ -269,6 +292,72 @@ fn main() {
                     }
                 }
                 None => println!("usage: /connect IP:PORT"),
+            },
+            "/battery" => {
+                let mut it = rest.split_whitespace();
+                match it.next().and_then(|n| n.parse::<u8>().ok()) {
+                    Some(n) => {
+                        let charging = it.next() == Some("charging");
+                        node.set_battery_status(n, charging);
+                        println!("battery {n}%{}", if charging { " (charging)" } else { "" });
+                    }
+                    None => println!("usage: /battery N [charging]"),
+                }
+            }
+            "/net" => node.set_network_mode(rest),
+            "/sound" => {
+                let mut it = rest.split_whitespace();
+                let mode = match it.next() {
+                    Some("on") => Some(SoundMode::Sound),
+                    Some("vibrate") => Some(SoundMode::Vibrate),
+                    Some("silent") => Some(SoundMode::Silent),
+                    Some("dnd") => Some(SoundMode::DoNotDisturb),
+                    _ => None,
+                };
+                match mode {
+                    Some(m) => node.set_sound_status(m, it.next().and_then(|v| v.parse().ok()).unwrap_or(255)),
+                    None => println!("usage: /sound on|vibrate|silent|dnd [VOLUME%]"),
+                }
+            }
+            "/details" | "/verify" => match resolve_peer(&node, rest) {
+                Some(pid) => {
+                    if cmd == "/verify" {
+                        if let Err(e) = node.set_peer_verified(&pid, true) {
+                            println!("error: {e}");
+                        }
+                    }
+                    let info = node.list_peers().into_iter().find(|p| p.peer_id == pid);
+                    if let Some(p) = info {
+                        println!(
+                            "  {} · {} {} · {} · app {} · net '{}' · {} direct / {} reach · beacon {} s · sound {:?} {}%",
+                            p.display_name,
+                            p.device_brand,
+                            p.device_model,
+                            p.os_version,
+                            p.app_version,
+                            p.network_mode,
+                            p.direct_neighbors,
+                            p.reachable_peers,
+                            p.beacon_interval_secs,
+                            p.sound_mode,
+                            p.volume_percent
+                        );
+                    }
+                    match node.peer_details(&pid) {
+                        Some(d) => println!(
+                            "  safety {} {}\n  rtt {} · first contact {:?} · sent {} · received {} · calls {}",
+                            d.safety_number.as_deref().unwrap_or("(key unknown)"),
+                            if d.verified { "✓ verified" } else { "" },
+                            d.rtt_ms.map(|r| format!("{r:.0} ms")).unwrap_or_else(|| "—".into()),
+                            d.first_contact_epoch,
+                            d.messages_sent,
+                            d.messages_received,
+                            d.calls
+                        ),
+                        None => println!("no details"),
+                    }
+                }
+                None => println!("unknown peer"),
             },
             "/eco" => {
                 node.set_beacon_interval(30);

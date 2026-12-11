@@ -173,24 +173,20 @@ fn verify_ed(ed_pub: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 
 /// Checks that `payload` proves ownership of `remote_static` by the identity whose
 /// PeerID is `claimed_peer`.
-fn verify_identity_proof(payload: &[u8], remote_static: Option<&[u8]>, claimed_peer: &str) -> bool {
-    let Some(remote_static) = remote_static else {
-        return false;
-    };
+/// Checks the identity proof and returns the peer's verified Ed25519 public key.
+fn verify_identity_proof(payload: &[u8], remote_static: Option<&[u8]>, claimed_peer: &str) -> Option<[u8; 32]> {
+    let remote_static = remote_static?;
     if payload.len() != PROOF_LEN {
-        return false;
+        return None;
     }
-    let ed_pub: [u8; 32] = match payload[..32].try_into() {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
+    let ed_pub: [u8; 32] = payload[..32].try_into().ok()?;
     if peer_id_from_ed(&ed_pub) != claimed_peer {
-        return false;
+        return None;
     }
     let mut msg = Vec::with_capacity(IDENTITY_CONTEXT.len() + remote_static.len());
     msg.extend_from_slice(IDENTITY_CONTEXT);
     msg.extend_from_slice(remote_static);
-    verify_ed(&ed_pub, &msg, &payload[32..])
+    verify_ed(&ed_pub, &msg, &payload[32..]).then_some(ed_pub)
 }
 
 /// Canonical, length-prefixed bytes signed for an Emergency Broadcast.
@@ -269,6 +265,8 @@ struct Session {
     tx_nonce: u64,
     rx: ReplayWindow,
     handshake_hash: [u8; 32],
+    /// The peer's Ed25519 identity key, verified during the handshake.
+    remote_ed: [u8; 32],
 }
 
 enum Role {
@@ -332,6 +330,11 @@ impl CryptoEngine {
         if let Ok(mut s) = self.sessions.lock() {
             s.remove(peer);
         }
+    }
+
+    /// The peer's handshake-verified Ed25519 identity key, if a session exists.
+    pub fn remote_identity(&self, peer: &str) -> Option<[u8; 32]> {
+        self.sessions.lock().ok()?.get(peer).map(|s| s.remote_ed)
     }
 
     pub fn handshake_hash(&self, peer: &str) -> Option<[u8; 32]> {
@@ -413,16 +416,15 @@ impl CryptoEngine {
                     return Err(TerraLinkError::CryptoFailure);
                 };
                 let n = hs.read_message(msg, &mut payload).map_err(fail)?;
-                if !verify_identity_proof(&payload[..n], hs.get_remote_static(), peer) {
-                    return Err(TerraLinkError::CryptoFailure);
-                }
+                let remote_ed = verify_identity_proof(&payload[..n], hs.get_remote_static(), peer)
+                    .ok_or(TerraLinkError::CryptoFailure)?;
                 let mut out = vec![0u8; 512];
                 let len = hs
                     .write_message(&self.identity.identity_proof(), &mut out)
                     .map_err(fail)?;
                 out.truncate(len);
                 drop(pending);
-                self.install_session(peer, hs)?;
+                self.install_session(peer, hs, remote_ed)?;
                 Ok(HsStep::ReplyEstablished(3, out))
             }
             3 => {
@@ -435,18 +437,17 @@ impl CryptoEngine {
                     return Err(TerraLinkError::CryptoFailure);
                 };
                 let n = hs.read_message(msg, &mut payload).map_err(fail)?;
-                if !verify_identity_proof(&payload[..n], hs.get_remote_static(), peer) {
-                    return Err(TerraLinkError::CryptoFailure);
-                }
+                let remote_ed = verify_identity_proof(&payload[..n], hs.get_remote_static(), peer)
+                    .ok_or(TerraLinkError::CryptoFailure)?;
                 drop(pending);
-                self.install_session(peer, hs)?;
+                self.install_session(peer, hs, remote_ed)?;
                 Ok(HsStep::Established)
             }
             _ => Err(TerraLinkError::CryptoFailure),
         }
     }
 
-    fn install_session(&self, peer: &str, hs: HandshakeState) -> Result<(), TerraLinkError> {
+    fn install_session(&self, peer: &str, hs: HandshakeState, remote_ed: [u8; 32]) -> Result<(), TerraLinkError> {
         if !hs.is_handshake_finished() {
             return Err(TerraLinkError::CryptoFailure);
         }
@@ -469,6 +470,7 @@ impl CryptoEngine {
                     tx_nonce: 0,
                     rx: ReplayWindow::default(),
                     handshake_hash,
+                    remote_ed,
                 },
             );
         Ok(())

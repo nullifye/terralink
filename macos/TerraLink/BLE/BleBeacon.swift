@@ -62,6 +62,8 @@ enum BeaconCodec {
 
 final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate {
     var onPeerAddress: ((String, UInt16) -> Void)?
+    /// (PeerID prefix as 8 hex chars, RSSI dBm), called on the BLE queue at most once a second per peer.
+    var onRssi: ((String, Int16) -> Void)?
 
     private let queue = DispatchQueue(label: "terralink.ble", qos: .utility)
     private var central: CBCentralManager?
@@ -69,6 +71,7 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     private var advertisement: Data?
     private var ownPrefix: [UInt8] = []
     private var lastReported: [String: Date] = [:]
+    private var lastRssi: [String: Date] = [:]
 
     func start(advertising payload: Data?, ownPeerId: String) {
         queue.async {
@@ -124,6 +127,13 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
             payload = BeaconCodec.payload(fromLocalName: name)
         }
         guard let data = payload, let beacon = BeaconCodec.decode(data), beacon.prefix != ownPrefix else { return }
+        let rssi = RSSI.intValue
+        let hex = beacon.prefix.map { String(format: "%02x", $0) }.joined()
+        // 127 = "not available" on Apple platforms.
+        if rssi != 127, rssi >= -127, rssi < 20, Date().timeIntervalSince(lastRssi[hex] ?? .distantPast) >= 1 {
+            lastRssi[hex] = Date()
+            onRssi?(hex, Int16(rssi))
+        }
         let key = "\(beacon.ip):\(beacon.port)"
         if let last = lastReported[key], Date().timeIntervalSince(last) < 30 { return }
         lastReported[key] = Date()

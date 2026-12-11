@@ -8,7 +8,7 @@ use std::{
 };
 use terralink_core::{
     CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, Node, NodeConfig, NodeEventHandler, PeerInfo,
-    FRAME_SAMPLES,
+    SoundMode, FRAME_SAMPLES,
 };
 
 #[derive(Default)]
@@ -46,6 +46,10 @@ fn start(name: &str) -> (Node, Arc<Recorder>) {
             listen_port: 0,
             beacon_interval_secs: 2,
             enable_discovery: false,
+            device_brand: format!("Brand-{name}"),
+            device_model: "M1".into(),
+            os_version: "TestOS 1".into(),
+            app_version: "0.0.1".into(),
         },
         rec.clone(),
     )
@@ -242,4 +246,85 @@ fn rename_reaches_connected_peer() {
     });
     a.stop();
     b.stop();
+}
+
+#[test]
+fn telemetry_meta_battery_safety_rtt_and_stats() {
+    let (a, ra) = start("Alpha");
+    let (b, _rb) = start("Bravo");
+    let (c, rc) = start("Charlie");
+    a.set_battery_status(42, true);
+    a.set_sound_status(SoundMode::Vibrate, 0);
+    a.set_network_mode("Local LAN");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+
+    // B sees A's device meta and status directly (hello / announce).
+    wait_until("B sees A's meta and battery", Duration::from_secs(10), || {
+        b.list_peers().iter().any(|p| {
+            p.peer_id == a.peer_id()
+                && p.device_brand == "Brand-Alpha"
+                && p.os_version == "TestOS 1"
+                && p.app_version == "0.0.1"
+                && p.battery_percent == 42
+                && p.battery_charging
+                && p.network_mode == "Local LAN"
+                && p.beacon_interval_secs == 2
+                && p.sound_mode == SoundMode::Vibrate
+                && p.volume_percent == 0
+        })
+    });
+    // C sees the same at 2 hops (relayed in B's announce list), without a distance.
+    wait_until("C sees A's meta at 2 hops", Duration::from_secs(10), || {
+        rc.peers.lock().unwrap().iter().any(|p| {
+            p.peer_id == a.peer_id() && p.hop_count == 2 && p.device_brand == "Brand-Alpha" && p.battery_percent == 42
+        })
+    });
+    let ca = c.list_peers().into_iter().find(|p| p.peer_id == a.peer_id()).unwrap();
+    assert!(ca.estimated_meters < 0.0);
+    // Unplugging is pushed immediately and travels both hops.
+    a.set_battery_status(41, false);
+    wait_until("C sees A unplugged", Duration::from_secs(10), || {
+        c.list_peers().iter().any(|p| p.peer_id == a.peer_id() && p.battery_percent == 41 && !p.battery_charging)
+    });
+    // Switching to silent is pushed immediately and reaches the 2-hop peer too.
+    a.set_sound_status(SoundMode::Silent, 0);
+    wait_until("C sees A silent", Duration::from_secs(10), || {
+        c.list_peers().iter().any(|p| p.peer_id == a.peer_id() && p.sound_mode == SoundMode::Silent)
+    });
+    // Relay reach is self-reported: B has 2 direct neighbours.
+    wait_until("A sees B's reach", Duration::from_secs(10), || {
+        a.list_peers().iter().any(|p| p.peer_id == b.peer_id() && p.direct_neighbors == 2 && p.reachable_peers == 2)
+    });
+
+    // BLE RSSI: a sighting by id prefix sets a distance on the direct neighbour only.
+    a.update_peer_rssi(&b.peer_id()[..8], -59);
+    let ab = a.list_peers().into_iter().find(|p| p.peer_id == b.peer_id()).unwrap();
+    assert_eq!(ab.rssi_dbm, -59);
+    assert!((ab.estimated_meters - 1.0).abs() < 0.2, "{}", ab.estimated_meters);
+    assert!(ra.peers.lock().unwrap().iter().any(|p| p.peer_id == b.peer_id() && p.rssi_dbm == -59));
+
+    // Before any secure contact there is no key.
+    let d = a.peer_details(c.peer_id()).unwrap();
+    assert!(d.safety_number.is_none());
+    assert!(a.set_peer_verified(c.peer_id(), true).is_err());
+
+    // A DM (routed through B) establishes a Noise session and a delivery receipt → RTT.
+    let id = a.send_direct_message(c.peer_id(), "ping").unwrap();
+    wait_until("A gets Delivered", Duration::from_secs(10), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &id && *s == DeliveryStatus::Delivered)
+    });
+    let da = a.peer_details(c.peer_id()).unwrap();
+    let dc = c.peer_details(a.peer_id()).unwrap();
+    let sn = da.safety_number.clone().expect("A knows C's key");
+    assert_eq!(Some(sn.clone()), dc.safety_number, "safety numbers match on both ends");
+    assert_eq!(sn.len(), 35);
+    assert!(da.rtt_ms.is_some_and(|r| r > 0.0 && r < 5000.0), "{:?}", da.rtt_ms);
+    assert_eq!((da.messages_sent, da.messages_received, da.calls), (1, 0, 0));
+    assert_eq!((dc.messages_sent, dc.messages_received), (0, 1));
+    assert!(da.first_contact_epoch.is_some());
+    assert!(!da.verified);
+    a.set_peer_verified(c.peer_id(), true).unwrap();
+    assert!(a.peer_details(c.peer_id()).unwrap().verified);
+    assert!(a.peer_details(a.peer_id()).is_none());
 }

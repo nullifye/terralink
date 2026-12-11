@@ -19,6 +19,8 @@ targets:
       - path: TerraLink/Generated/terralink_core.swift
         optional: true
         group: TerraLink/Generated
+    dependencies:
+      - sdk: IOKit.framework
     preBuildScripts:
       - name: Build Rust core (UniFFI)
         script: '"$PROJECT_DIR/build_rust.sh"'

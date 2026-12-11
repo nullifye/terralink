@@ -9,6 +9,15 @@ pub struct MessageStore {
     conn: Mutex<Connection>,
 }
 
+/// Per-peer conversation counts for the peer info screen.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PeerStats {
+    pub first_contact: Option<u64>,
+    pub sent: u32,
+    pub received: u32,
+    pub calls: u32,
+}
+
 pub struct OutboxItem {
     pub message_id: String,
     pub recipient_id: String,
@@ -137,6 +146,11 @@ impl MessageStore {
         }
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS peer_keys (
+                peer_id     TEXT PRIMARY KEY,
+                ed25519_pub BLOB NOT NULL,
+                verified    INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS idx_messages_peer_time
                 ON messages (recipient_id, timestamp_epoch DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_sender_time
@@ -235,6 +249,69 @@ impl MessageStore {
                 params![message_id, now as i64],
             );
         }
+    }
+
+    /// Remembers a peer's verified Ed25519 key (learned from a handshake or signed broadcast).
+    /// The PeerID is derived from the key, so a stored key never changes for a given PeerID.
+    pub fn put_peer_key(&self, peer_id: &str, ed_pub: &[u8; 32]) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO peer_keys (peer_id, ed25519_pub) VALUES (?1, ?2)
+                 ON CONFLICT(peer_id) DO UPDATE SET ed25519_pub = excluded.ed25519_pub
+                 WHERE peer_keys.ed25519_pub != excluded.ed25519_pub",
+                params![peer_id, &ed_pub[..]],
+            );
+        }
+    }
+
+    /// Returns (key, verified) when the peer's key is known.
+    pub fn peer_key(&self, peer_id: &str) -> Option<([u8; 32], bool)> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().ok()?;
+        let (blob, verified): (Vec<u8>, i64) = conn
+            .query_row(
+                "SELECT ed25519_pub, verified FROM peer_keys WHERE peer_id = ?1",
+                params![peer_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some((<[u8; 32]>::try_from(blob.as_slice()).ok()?, verified != 0))
+    }
+
+    /// Sets the "verified" flag; returns false when the peer's key is not known yet.
+    pub fn set_peer_verified(&self, peer_id: &str, verified: bool) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE peer_keys SET verified = ?2 WHERE peer_id = ?1",
+            params![peer_id, verified as i64],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn peer_stats(&self, peer_id: &str) -> PeerStats {
+        let Ok(conn) = self.conn.lock() else { return PeerStats::default() };
+        conn.query_row(
+            "SELECT MIN(timestamp_epoch),
+                    COALESCE(SUM(is_outgoing = 1 AND call_outcome IS NULL), 0),
+                    COALESCE(SUM(is_outgoing = 0 AND call_outcome IS NULL), 0),
+                    COALESCE(SUM(call_outcome IS NOT NULL), 0)
+             FROM messages
+             WHERE (recipient_id = ?1 AND is_outgoing = 1)
+                OR (sender_id = ?1 AND recipient_id IS NOT NULL AND is_outgoing = 0)",
+            params![peer_id],
+            |r| {
+                Ok(PeerStats {
+                    first_contact: r.get::<_, Option<i64>>(0)?.map(|v| v as u64),
+                    sent: r.get::<_, i64>(1)? as u32,
+                    received: r.get::<_, i64>(2)? as u32,
+                    calls: r.get::<_, i64>(3)? as u32,
+                })
+            },
+        )
+        .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -345,6 +422,33 @@ mod tests {
         assert!(s.outbox(10).is_empty());
         assert_eq!(s.get_message("m1").unwrap().status, DeliveryStatus::Delivered);
         assert_eq!(s.get_history(Some("bob"), 10).len(), 1);
+    }
+
+    #[test]
+    fn peer_keys_and_stats() {
+        let s = MessageStore::in_memory();
+        assert!(s.peer_key("bob").is_none());
+        assert!(!s.set_peer_verified("bob", true));
+        s.put_peer_key("bob", &[7u8; 32]);
+        s.put_peer_key("bob", &[7u8; 32]);
+        assert_eq!(s.peer_key("bob"), Some(([7u8; 32], false)));
+        assert!(s.set_peer_verified("bob", true));
+        assert_eq!(s.peer_key("bob"), Some(([7u8; 32], true)));
+
+        assert_eq!(s.peer_stats("bob"), PeerStats::default());
+        let mut m1 = msg("m1", Some("bob"), true, DeliveryStatus::Sent);
+        m1.timestamp_epoch = 50;
+        s.insert_message(&m1).unwrap();
+        let mut m2 = msg("m2", Some("me"), false, DeliveryStatus::Delivered);
+        m2.sender_id = "bob".into();
+        m2.timestamp_epoch = 40;
+        s.insert_message(&m2).unwrap();
+        let mut c = msg("c1", Some("bob"), true, DeliveryStatus::Delivered);
+        c.call = Some(CallRecord { mode: CallMode::FullDuplex, outcome: CallOutcome::Completed, duration_secs: 5 });
+        s.insert_message(&c).unwrap();
+        s.insert_message(&msg("b1", None, true, DeliveryStatus::Sent)).unwrap(); // broadcast: excluded
+        let st = s.peer_stats("bob");
+        assert_eq!(st, PeerStats { first_contact: Some(1), sent: 1, received: 1, calls: 1 });
     }
 
     #[test]

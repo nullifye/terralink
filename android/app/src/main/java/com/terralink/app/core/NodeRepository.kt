@@ -26,7 +26,9 @@ import uniffi.terralink_core.DeliveryStatus
 import uniffi.terralink_core.LocalIdentity
 import uniffi.terralink_core.NodeConfig
 import uniffi.terralink_core.NodeEventHandler
+import uniffi.terralink_core.PeerDetails
 import uniffi.terralink_core.PeerInfo
+import uniffi.terralink_core.SoundMode
 import uniffi.terralink_core.TerraLinkException
 import java.io.File
 
@@ -98,6 +100,9 @@ object NodeRepository {
 
     private var statsJob: Job? = null
     private var netJob: Job? = null
+    @Volatile private var advertisedMode: String? = null
+    @Volatile private var battery: Pair<UByte, Boolean>? = null
+    @Volatile private var sound: Pair<SoundMode, UByte>? = null
 
     fun init(context: Context) {
         app = context.applicationContext
@@ -144,7 +149,17 @@ object NodeRepository {
         val dir = File(app.filesDir, "terralink").apply { mkdirs() }
         try {
             uniffi.terralink_core.startNode(
-                NodeConfig(name, dir.absolutePath, LISTEN_PORT, _beaconMode.value.seconds, true),
+                NodeConfig(
+                    displayName = name,
+                    storageDir = dir.absolutePath,
+                    listenPort = LISTEN_PORT,
+                    beaconIntervalSecs = _beaconMode.value.seconds,
+                    enableDiscovery = true,
+                    deviceBrand = android.os.Build.MANUFACTURER.replaceFirstChar { it.titlecase() },
+                    deviceModel = android.os.Build.MODEL,
+                    osVersion = "Android ${android.os.Build.VERSION.RELEASE}",
+                    appVersion = appVersion(),
+                ),
                 EventBridge,
             )
         } catch (_: TerraLinkException.AlreadyRunning) {
@@ -156,6 +171,9 @@ object NodeRepository {
         _identity.value = uniffi.terralink_core.localIdentity()
         _peers.value = uniffi.terralink_core.listPeers().associateBy { it.peerId }
         _running.value = true
+        advertisedMode = null
+        battery?.let { (p, c) -> uniffi.terralink_core.setBatteryStatus(p, c) }
+        sound?.let { (m, v) -> uniffi.terralink_core.setSoundStatus(m, v) }
         loadChannel(Channel.Emergency)
         netJob?.cancel()
         wifiDirect.refresh()
@@ -182,8 +200,45 @@ object NodeRepository {
 
     fun refreshConnectivity() {
         if (!::app.isInitialized) return
-        _connectivity.value = Connectivity.current(wifiDirect.state.value)
+        val conn = Connectivity.current(wifiDirect.state.value)
+        _connectivity.value = conn
+        if (_running.value && conn.mode != advertisedMode) {
+            advertisedMode = conn.mode
+            uniffi.terralink_core.setNetworkMode(conn.mode)
+        }
     }
+
+    /** From [BatteryMonitor]; called only when the level or charging state changes. */
+    fun setBattery(percent: UByte, charging: Boolean) {
+        battery = percent to charging
+        if (_running.value) uniffi.terralink_core.setBatteryStatus(percent, charging)
+    }
+
+    /** From [SoundMonitor]; called only when the alert mode or ring volume changes. */
+    fun setSound(mode: SoundMode, volume: UByte) {
+        sound = mode to volume
+        if (_running.value) uniffi.terralink_core.setSoundStatus(mode, volume)
+    }
+
+    /** BLE sighting of a peer (by PeerID prefix); the core smooths and throttles. */
+    fun updateRssi(peerRef: String, rssi: Int) {
+        if (_running.value) uniffi.terralink_core.updatePeerRssi(peerRef, rssi.coerceIn(-127, 20).toShort())
+    }
+
+    fun peerDetails(peerId: String): PeerDetails? =
+        if (_running.value) uniffi.terralink_core.getPeerDetails(peerId) else null
+
+    fun setPeerVerified(peerId: String, verified: Boolean): Boolean = try {
+        uniffi.terralink_core.setPeerVerified(peerId, verified)
+        true
+    } catch (e: Exception) {
+        _error.value = "Could not update verification: ${describe(e)}"
+        false
+    }
+
+    private fun appVersion(): String = runCatching {
+        app.packageManager.getPackageInfo(app.packageName, 0).versionName
+    }.getOrNull() ?: ""
 
     fun setBeaconMode(mode: BeaconMode) {
         _beaconMode.value = mode

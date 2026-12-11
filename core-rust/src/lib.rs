@@ -6,6 +6,7 @@ mod discovery;
 mod mesh;
 mod node;
 mod storage;
+mod telemetry;
 mod transport;
 
 pub use audio::{AudioPipeline, FRAME_SAMPLES, SAMPLE_RATE};
@@ -49,6 +50,10 @@ pub struct NodeConfig {
     pub listen_port: u16,
     pub beacon_interval_secs: u32,
     pub enable_discovery: bool,
+    pub device_brand: String,
+    pub device_model: String,
+    pub os_version: String,
+    pub app_version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +63,7 @@ pub struct LocalIdentity {
     pub listen_port: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PeerInfo {
     pub peer_id: String,
     pub display_name: String,
@@ -66,6 +71,65 @@ pub struct PeerInfo {
     pub port: u16,
     pub hop_count: u8,
     pub last_seen_epoch: u64,
+    pub first_seen_epoch: u64,
+    pub device_brand: String,
+    pub device_model: String,
+    pub os_version: String,
+    pub app_version: String,
+    pub rssi_dbm: i16,
+    pub estimated_meters: f32,
+    pub battery_percent: u8,
+    pub battery_charging: bool,
+    pub beacon_interval_secs: u32,
+    pub network_mode: String,
+    pub direct_neighbors: u16,
+    pub reachable_peers: u16,
+    pub sound_mode: SoundMode,
+    pub volume_percent: u8,
+}
+
+/// How a device will alert its user to an incoming message or call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundMode {
+    Unknown,
+    Sound,
+    Vibrate,
+    Silent,
+    DoNotDisturb,
+}
+
+impl SoundMode {
+    pub(crate) fn to_wire(self) -> u8 {
+        match self {
+            SoundMode::Unknown => 0,
+            SoundMode::Sound => 1,
+            SoundMode::Vibrate => 2,
+            SoundMode::Silent => 3,
+            SoundMode::DoNotDisturb => 4,
+        }
+    }
+
+    pub(crate) fn from_wire(v: u8) -> Self {
+        match v {
+            1 => SoundMode::Sound,
+            2 => SoundMode::Vibrate,
+            3 => SoundMode::Silent,
+            4 => SoundMode::DoNotDisturb,
+            _ => SoundMode::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerDetails {
+    pub peer_id: String,
+    pub safety_number: Option<String>,
+    pub verified: bool,
+    pub rtt_ms: Option<f32>,
+    pub first_contact_epoch: Option<u64>,
+    pub messages_sent: u32,
+    pub messages_received: u32,
+    pub calls: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +278,38 @@ pub fn register_external_peer(ip_address: String, port: u16) -> Result<(), Terra
 
 pub fn list_peers() -> Vec<PeerInfo> {
     node().map(|n| n.list_peers()).unwrap_or_default()
+}
+
+pub fn update_peer_rssi(peer_ref: String, rssi_dbm: i16) {
+    if let Ok(n) = node() {
+        n.update_peer_rssi(&peer_ref, rssi_dbm);
+    }
+}
+
+pub fn set_battery_status(percent: u8, charging: bool) {
+    if let Ok(n) = node() {
+        n.set_battery_status(percent, charging);
+    }
+}
+
+pub fn set_sound_status(mode: SoundMode, volume_percent: u8) {
+    if let Ok(n) = node() {
+        n.set_sound_status(mode, volume_percent);
+    }
+}
+
+pub fn set_network_mode(mode: String) {
+    if let Ok(n) = node() {
+        n.set_network_mode(&mode);
+    }
+}
+
+pub fn get_peer_details(peer_id: String) -> Option<PeerDetails> {
+    node().ok().and_then(|n| n.peer_details(&peer_id))
+}
+
+pub fn set_peer_verified(peer_id: String, verified: bool) -> Result<(), TerraLinkError> {
+    node()?.set_peer_verified(&peer_id, verified)
 }
 
 pub fn network_interfaces() -> Vec<NetInterface> {

@@ -14,19 +14,21 @@ use crate::{
     },
     discovery::{self, now_epoch},
     mesh::{
-        clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, Envelope, Hello, RoutingTable,
-        SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
+        clean_meta, clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, DeviceMeta, Envelope, Hello,
+        PeerStatus, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
     },
     storage::MessageStore,
+    telemetry::safety_number,
     transport::{self, LinkManager},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
-    NodeConfig, NodeEventHandler, PeerInfo, TerraLinkError,
+    NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, SoundMode, TerraLinkError,
 };
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     thread::{JoinHandle, ThreadId},
@@ -49,6 +51,11 @@ const MAX_TEXT_BYTES: usize = 4000;
 const MAX_ATTEMPTS: u32 = 12;
 const MESSAGE_EXPIRY_SECS: u64 = 24 * 3600;
 const VOICE_HEADER: usize = 12;
+/// Battery level below which peers are told immediately (instead of at the next beacon).
+const LOW_BATTERY: u8 = 15;
+/// Delivery receipts older than this no longer produce latency samples.
+const RTT_SAMPLE_MAX: Duration = Duration::from_secs(30);
+const MAX_PENDING_RTT: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -106,6 +113,16 @@ pub struct Inner {
     ptt_tx: AtomicBool,
     muted: AtomicBool,
     stopped: AtomicBool,
+    meta: DeviceMeta,
+    battery: AtomicU8,
+    charging: AtomicBool,
+    sound: AtomicU8,
+    volume: AtomicU8,
+    network_mode: RwLock<String>,
+    /// message_id → (recipient, last transmit) for latency sampling from delivery receipts.
+    pending_rtt: Mutex<HashMap<String, (String, Instant)>>,
+    /// Peers whose identity key is already persisted (avoids a DB write per broadcast).
+    known_keys: Mutex<HashSet<String>>,
 }
 
 struct Control {
@@ -149,10 +166,22 @@ impl Node {
             .build()
             .map_err(|_| TerraLinkError::NetworkFailure)?;
         let id = identity.peer_id.clone();
+        let meta = DeviceMeta {
+            brand: config.device_brand.clone(),
+            model: config.device_model.clone(),
+            os: config.os_version.clone(),
+            app: config.app_version.clone(),
+        }
+        .sanitized();
         let hello = transport::encode_wire(&Wire::Hello(Hello {
             peer_id: id.clone(),
             name: name.clone(),
             port,
+            meta: meta.clone(),
+            status: PeerStatus {
+                beacon_secs: config.beacon_interval_secs.clamp(2, 300),
+                ..PeerStatus::default()
+            },
         }))
         .ok_or(TerraLinkError::NetworkFailure)?;
         let (interval_tx, _) = watch::channel(config.beacon_interval_secs.clamp(2, 300));
@@ -178,6 +207,14 @@ impl Node {
             ptt_tx: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            meta,
+            battery: AtomicU8::new(255),
+            charging: AtomicBool::new(false),
+            sound: AtomicU8::new(0),
+            volume: AtomicU8::new(255),
+            network_mode: RwLock::new(String::new()),
+            pending_rtt: Mutex::new(HashMap::new()),
+            known_keys: Mutex::new(HashSet::new()),
         });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -257,6 +294,92 @@ impl Node {
 
     pub fn set_beacon_interval(&self, secs: u32) {
         let _ = self.inner.interval_tx.send(secs.clamp(2, 300));
+        self.inner.refresh_hello();
+    }
+
+    /// BLE sighting from the platform scanner. Cheap; emits `on_peer_upserted` only when the
+    /// smoothed reading moved enough to matter.
+    pub fn update_peer_rssi(&self, peer_ref: &str, rssi_dbm: i16) {
+        let info = match self.inner.routes.lock() {
+            Ok(mut r) => r.update_rssi(peer_ref, rssi_dbm, Instant::now()),
+            Err(_) => return,
+        };
+        if let Some(info) = info {
+            self.inner.handler.on_peer_upserted(info);
+        }
+    }
+
+    /// Battery level (0–100, 255 = none). Peers learn about it with the next beacon/announce;
+    /// charging toggles and dropping under 15 % are pushed immediately.
+    pub fn set_battery_status(&self, percent: u8, charging: bool) {
+        let inner = &self.inner;
+        let percent = if percent <= 100 { percent } else { 255 };
+        let charging = charging && percent <= 100;
+        let old = inner.battery.swap(percent, Ordering::Relaxed);
+        let was_charging = inner.charging.swap(charging, Ordering::Relaxed);
+        let first = old == 255 && percent != 255;
+        let went_low = percent < LOW_BATTERY && (old >= LOW_BATTERY || old == 255);
+        if first || went_low || charging != was_charging {
+            inner.push_status();
+        }
+    }
+
+    /// Alert mode and volume. Mode changes and muting/unmuting are pushed immediately (they decide
+    /// whether a call will be heard); other volume steps ride the next beacon.
+    pub fn set_sound_status(&self, mode: SoundMode, volume_percent: u8) {
+        let inner = &self.inner;
+        let volume = if volume_percent <= 100 { volume_percent } else { 255 };
+        let old_mode = inner.sound.swap(mode.to_wire(), Ordering::Relaxed);
+        let old_vol = inner.volume.swap(volume, Ordering::Relaxed);
+        if old_mode != mode.to_wire() || (old_vol == 0) != (volume == 0) {
+            inner.push_status();
+        }
+    }
+
+    pub fn set_network_mode(&self, mode: &str) {
+        let mode = clean_meta(mode);
+        let changed = match self.inner.network_mode.write() {
+            Ok(mut m) if *m != mode => {
+                *m = mode;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.inner.push_status();
+        }
+    }
+
+    /// Everything the peer info screen needs beyond `PeerInfo`. Works for offline peers too.
+    pub fn peer_details(&self, peer_id: &str) -> Option<PeerDetails> {
+        let inner = &self.inner;
+        if !valid_peer_id(peer_id) || peer_id == inner.id {
+            return None;
+        }
+        let key = inner.store.peer_key(peer_id);
+        let rtt_ms = inner.routes.lock().ok().and_then(|r| r.rtt_ms(peer_id));
+        let stats = inner.store.peer_stats(peer_id);
+        Some(PeerDetails {
+            peer_id: peer_id.to_string(),
+            safety_number: key.map(|(k, _)| safety_number(&inner.crypto.identity.ed_public, &k)),
+            verified: key.map(|(_, v)| v).unwrap_or(false),
+            rtt_ms: rtt_ms.map(|v| (v * 10.0).round() / 10.0),
+            first_contact_epoch: stats.first_contact,
+            messages_sent: stats.sent,
+            messages_received: stats.received,
+            calls: stats.calls,
+        })
+    }
+
+    pub fn set_peer_verified(&self, peer_id: &str, verified: bool) -> Result<(), TerraLinkError> {
+        if !valid_peer_id(peer_id) {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        if self.inner.store.set_peer_verified(peer_id, verified) {
+            Ok(())
+        } else {
+            Err(TerraLinkError::PeerNotFound)
+        }
     }
 
     /// Renames this node at runtime: new beacons, hellos, broadcasts and messages carry the new
@@ -269,11 +392,9 @@ impl Node {
         }
         let inner = &self.inner;
         if let Ok(mut n) = inner.name.write() {
-            *n = clean.clone();
+            *n = clean;
         }
-        let hello = transport::encode_wire(&Wire::Hello(Hello { peer_id: inner.id.clone(), name: clean, port: inner.port }))
-            .ok_or(TerraLinkError::NetworkFailure)?;
-        inner.links.set_hello(hello);
+        inner.refresh_hello();
         let neighbors = inner.routes.lock().map(|r| r.neighbors()).unwrap_or_default();
         for (_, addr) in neighbors {
             inner.links.send_hello(addr);
@@ -356,6 +477,61 @@ impl Inner {
         self.interval_tx.subscribe()
     }
 
+    pub(crate) fn device_meta(&self) -> &DeviceMeta {
+        &self.meta
+    }
+
+    /// This node's current advertised status. Takes the routing lock briefly.
+    pub(crate) fn status(&self) -> PeerStatus {
+        let (direct, reach) = self.routes.lock().map(|r| r.counts()).unwrap_or((0, 0));
+        PeerStatus {
+            battery: self.battery.load(Ordering::Relaxed),
+            charging: self.charging.load(Ordering::Relaxed),
+            beacon_secs: *self.interval_tx.borrow(),
+            net: self.network_mode.read().map(|m| m.clone()).unwrap_or_default(),
+            direct,
+            reach,
+            sound: self.sound.load(Ordering::Relaxed),
+            volume: self.volume.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Rebuilds the hello frame sent on every new TCP link.
+    fn refresh_hello(&self) {
+        let hello = Hello {
+            peer_id: self.id.clone(),
+            name: self.name(),
+            port: self.port,
+            meta: self.meta.clone(),
+            status: self.status(),
+        };
+        if let Some(frame) = transport::encode_wire(&Wire::Hello(hello)) {
+            self.links.set_hello(frame);
+        }
+    }
+
+    /// Tells peers about a significant status change now rather than at the next beacon.
+    fn push_status(&self) {
+        self.refresh_hello();
+        self.interval_tx.send_modify(|_| {}); // immediate multicast beacon
+        let neighbors: Vec<String> = self
+            .routes
+            .lock()
+            .map(|r| r.neighbors().into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default();
+        for n in neighbors {
+            self.send_announce_to(&n); // reaches neighbours that only know us over TCP
+        }
+    }
+
+    /// Persists a peer's verified identity key (once per run per peer).
+    fn remember_key(&self, peer: &str, ed_pub: &[u8; 32]) {
+        let new = self.known_keys.lock().map(|mut k| k.insert(peer.to_string())).unwrap_or(false);
+        if new {
+            self.store.put_peer_key(peer, ed_pub);
+        }
+    }
+
     fn peer_timeout(&self) -> Duration {
         (self.beacon_interval() * 3).max(Duration::from_secs(15))
     }
@@ -368,13 +544,21 @@ impl Inner {
     // Neighbours & routing
     // ---------------------------------------------------------------------
 
-    pub(crate) fn on_neighbor_seen(self: &Arc<Self>, peer_id: String, name: String, ip: IpAddr, port: u16) {
+    pub(crate) fn on_neighbor_seen(
+        self: &Arc<Self>,
+        peer_id: String,
+        name: String,
+        meta: &DeviceMeta,
+        status: &PeerStatus,
+        ip: IpAddr,
+        port: u16,
+    ) {
         if peer_id == self.id || !valid_peer_id(&peer_id) || port == 0 {
             return;
         }
         let addr = SocketAddr::new(ip, port);
         let (changed, is_new) = match self.routes.lock() {
-            Ok(mut r) => r.upsert_direct(&peer_id, &name, addr, Instant::now()),
+            Ok(mut r) => r.upsert_direct(&peer_id, &name, meta, status, addr, Instant::now()),
             Err(_) => return,
         };
         if let Some(info) = changed {
@@ -392,7 +576,8 @@ impl Inner {
             Err(_) => return,
         };
         let Some(addr) = addr else { return };
-        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers });
+        let status = Some(self.status());
+        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers, status });
         self.mark_seen(&env.id);
         if let Some(frame) = transport::encode_wire(&Wire::Env(env)) {
             self.links.send(addr, frame);
@@ -480,9 +665,9 @@ impl Inner {
                 self.outbox_kick.notify_one();
             }
             Body::Broadcast(b) => self.on_broadcast(src, hops, b),
-            Body::Announce { peers } => {
+            Body::Announce { peers, status } => {
                 let changed = match self.routes.lock() {
-                    Ok(mut r) => r.apply_announce(&src, &peers, Instant::now()),
+                    Ok(mut r) => r.apply_announce(&src, &peers, status.as_ref(), Instant::now()),
                     Err(_) => return,
                 };
                 let any = !changed.is_empty();
@@ -515,6 +700,9 @@ impl Inner {
     }
 
     fn session_established(&self, peer: String) {
+        if let Some(key) = self.crypto.remote_identity(&peer) {
+            self.remember_key(&peer, &key);
+        }
         let _ = self.session_events.send(peer);
         self.outbox_kick.notify_one();
     }
@@ -527,9 +715,14 @@ impl Inner {
         if self.crypto.has_session(peer) {
             return Ok(());
         }
-        if let Some(msg1) = self.crypto.initiate(peer)? {
-            self.originate(Some(peer.to_string()), Body::Handshake { stage: 1, data: msg1 });
-        }
+        let started = Instant::now();
+        let initiated = match self.crypto.initiate(peer)? {
+            Some(msg1) => {
+                self.originate(Some(peer.to_string()), Body::Handshake { stage: 1, data: msg1 });
+                true
+            }
+            None => false,
+        };
         let wait = async {
             loop {
                 match rx.recv().await {
@@ -545,6 +738,10 @@ impl Inner {
         };
         let _ = timeout(SESSION_TIMEOUT, wait).await;
         if self.crypto.has_session(peer) {
+            if initiated {
+                // msg1 → msg2 is one network round trip (plus a little crypto).
+                self.record_rtt(peer, started.elapsed());
+            }
             Ok(())
         } else {
             Err(TerraLinkError::CryptoFailure)
@@ -557,6 +754,15 @@ impl Inner {
         let data = self.crypto.encrypt(peer, &plain)?;
         self.originate(Some(peer.to_string()), Body::Secure { data });
         Ok(())
+    }
+
+    fn record_rtt(&self, peer: &str, rtt: Duration) {
+        if rtt > RTT_SAMPLE_MAX {
+            return;
+        }
+        if let Ok(mut r) = self.routes.lock() {
+            r.record_rtt(peer, rtt.as_secs_f32() * 1000.0);
+        }
     }
 
     fn spawn_secure(self: &Arc<Self>, peer: String, payload: SecurePayload) {
@@ -651,6 +857,9 @@ impl Inner {
         if !verify_broadcast(&src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts) {
             return;
         }
+        if let Ok(key) = <[u8; 32]>::try_from(b.ed_pub.as_slice()) {
+            self.remember_key(&src, &key);
+        }
         let msg = ChatMessage {
             message_id: b.message_id,
             sender_id: src,
@@ -699,6 +908,12 @@ impl Inner {
                 }
             }
             SecurePayload::Ack { message_id } => {
+                let sent = self.pending_rtt.lock().ok().and_then(|mut p| p.remove(&message_id));
+                if let Some((peer, at)) = sent {
+                    if peer == src {
+                        self.record_rtt(&src, at.elapsed());
+                    }
+                }
                 if self
                     .store
                     .set_status(&message_id, DeliveryStatus::Delivered, Some(&src))
@@ -747,10 +962,18 @@ impl Inner {
                     text: item.text,
                     ts: item.timestamp,
                 };
-                if me.send_secure(&item.recipient_id, &payload).await.is_ok()
-                    && me.store.set_status(&item.message_id, DeliveryStatus::Sent, None)
-                {
-                    me.handler.on_message_status(item.message_id, DeliveryStatus::Sent);
+                if me.send_secure(&item.recipient_id, &payload).await.is_ok() {
+                    if let Ok(mut p) = me.pending_rtt.lock() {
+                        if p.len() >= MAX_PENDING_RTT {
+                            p.retain(|_, (_, at)| at.elapsed() < RTT_SAMPLE_MAX);
+                        }
+                        if p.len() < MAX_PENDING_RTT {
+                            p.insert(item.message_id.clone(), (item.recipient_id.clone(), Instant::now()));
+                        }
+                    }
+                    if me.store.set_status(&item.message_id, DeliveryStatus::Sent, None) {
+                        me.handler.on_message_status(item.message_id, DeliveryStatus::Sent);
+                    }
                 }
             });
         }
@@ -778,6 +1001,9 @@ impl Inner {
             self.send_announce_to(&n);
         }
         self.links.gc();
+        if let Ok(mut p) = self.pending_rtt.lock() {
+            p.retain(|_, (_, at)| at.elapsed() < RTT_SAMPLE_MAX);
+        }
         self.run_outbox();
 
         // Ring timeout
@@ -1164,7 +1390,7 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
         return;
     };
     let peer = hello.peer_id.clone();
-    inner.on_neighbor_seen(hello.peer_id, hello.name, addr.ip(), hello.port);
+    inner.on_neighbor_seen(hello.peer_id, hello.name, &hello.meta, &hello.status, addr.ip(), hello.port);
     while let Ok(Some(wire)) = timeout(CONN_IDLE, transport::read_wire(&mut reader)).await {
         match wire {
             Wire::Env(env) => {
@@ -1173,7 +1399,7 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
                 }
                 inner.handle_envelope(env, Some(peer.clone()));
             }
-            Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, addr.ip(), h.port),
+            Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, &h.meta, &h.status, addr.ip(), h.port),
         }
     }
 }

@@ -1,0 +1,172 @@
+import SwiftUI
+
+/// Formatting for peer telemetry (same rules as the Android app).
+enum PeerTelemetry {
+    static func isDirect(_ p: PeerInfo) -> Bool { p.hopCount <= 1 }
+
+    /// Whole metres below 10 m, then rounded to 5 m. Nil without a reading.
+    static func shortDistance(_ p: PeerInfo) -> String? {
+        let m = p.estimatedMeters
+        guard isDirect(p), m >= 0 else { return nil }
+        if m < 1 { return "very close" }
+        if m < 10 { return "~\(Int(m.rounded())) m" }
+        return "~\(Int((m / 5).rounded()) * 5) m"
+    }
+
+    static func distanceLabel(_ p: PeerInfo) -> String {
+        guard isDirect(p) else { return "\(p.hopCount) hops · out of direct range" }
+        switch shortDistance(p) {
+        case nil: return "Direct · no signal reading"
+        case "very close": return "Very close (under 1 m)"
+        case let d?: return d
+        }
+    }
+
+    /// "realme · Android 16"; empty for peers on older app versions.
+    static func deviceLabel(_ p: PeerInfo) -> String {
+        [p.deviceBrand, p.osVersion].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    static func deviceName(_ p: PeerInfo) -> String {
+        let s = [p.deviceBrand, p.deviceModel].filter { !$0.isEmpty }.joined(separator: " ")
+        return s.isEmpty ? "Unknown" : s
+    }
+
+    /// "E2EE · realme (Android 16) · ~12 m (-68 dBm)"
+    static func chatSubtitle(_ p: PeerInfo) -> String {
+        var parts = ["End-to-end encrypted"]
+        if !p.deviceBrand.isEmpty, !p.osVersion.isEmpty {
+            parts.append("\(p.deviceBrand) (\(p.osVersion))")
+        } else if !(p.deviceBrand + p.osVersion).isEmpty {
+            parts.append(p.deviceBrand + p.osVersion)
+        }
+        if let d = shortDistance(p) { parts.append("\(d) (\(p.rssiDbm) dBm)") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func hasRssi(_ p: PeerInfo) -> Bool { isDirect(p) && p.rssiDbm > -127 }
+
+    static func signalQuality(_ rssi: Int16) -> String {
+        if rssi >= -60 { return "Excellent" }
+        if rssi >= -70 { return "Good" }
+        if rssi >= -80 { return "Fair" }
+        return "Weak"
+    }
+
+    static func batteryLabel(_ p: PeerInfo) -> String {
+        guard p.batteryPercent <= 100 else { return "Not reported" }
+        return p.batteryCharging ? "\(p.batteryPercent)% · Charging" : "\(p.batteryPercent)%"
+    }
+
+    static func batteryColor(_ p: PeerInfo) -> Color {
+        if p.batteryCharging { return .green }
+        if p.batteryPercent <= 15 { return .red }
+        if p.batteryPercent <= 30 { return .orange }
+        return .secondary
+    }
+
+    /// "On · 60%", "Vibrate only", "Silent", "Do Not Disturb".
+    static func soundLabel(_ p: PeerInfo) -> String {
+        switch p.soundMode {
+        case .sound:
+            if p.volumePercent > 100 { return "On" }
+            if p.volumePercent == 0 { return "Volume 0% · won't hear calls" }
+            return "On · \(p.volumePercent)%"
+        case .vibrate: return "Vibrate only"
+        case .silent: return "Silent"
+        case .doNotDisturb: return "Do Not Disturb"
+        case .unknown: return "Not reported"
+        }
+    }
+
+    /// True when an incoming call or message will probably not be heard.
+    static func isQuiet(_ p: PeerInfo) -> Bool {
+        switch p.soundMode {
+        case .vibrate, .silent, .doNotDisturb: return true
+        case .sound: return p.volumePercent == 0
+        case .unknown: return false
+        }
+    }
+
+    static func beaconLabel(_ secs: UInt32) -> String {
+        switch secs {
+        case 0: return "Unknown"
+        case ...5: return "Emergency · every \(secs) s"
+        case 30...: return "Eco · every \(secs) s"
+        default: return "Every \(secs) s"
+        }
+    }
+
+    static func relativeTime(_ epoch: UInt64, now: Date = Date()) -> String {
+        guard epoch > 0 else { return "—" }
+        let s = max(0, Int(now.timeIntervalSince1970) - Int(epoch))
+        switch s {
+        case ..<10: return "Just now"
+        case ..<60: return "\(s) s ago"
+        case ..<3600: return "\(s / 60) min ago"
+        case ..<86_400: return "\(s / 3600) h ago"
+        default: return dateTime(epoch)
+        }
+    }
+
+    static func dateTime(_ epoch: UInt64) -> String {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+    }
+}
+
+/// Shown only when the peer probably won't hear an alert (vibrate, silent, DND, volume 0).
+struct SoundIndicator: View {
+    let peer: PeerInfo
+    var onHighlight = false
+
+    var body: some View {
+        if PeerTelemetry.isQuiet(peer) {
+            let symbol: String = {
+                switch peer.soundMode {
+                case .vibrate: return "iphone.radiowaves.left.and.right"
+                case .doNotDisturb: return "moon.fill"
+                default: return "speaker.slash.fill"
+                }
+            }()
+            Image(systemName: symbol)
+                .font(.caption2)
+                .foregroundColor(onHighlight ? .primary : .orange)
+                .help(PeerTelemetry.soundLabel(peer))
+        }
+    }
+}
+
+/// Battery glyph + percentage; hidden when the peer does not report a battery.
+struct BatteryIndicator: View {
+    let peer: PeerInfo
+    var showText = true
+    /// Plain style for rows drawn on a selection highlight.
+    var onHighlight = false
+
+    var body: some View {
+        if peer.batteryPercent <= 100 {
+            let pct = Int(peer.batteryPercent)
+            let symbol: String = {
+                if peer.batteryCharging { return "battery.100.bolt" }
+                switch pct {
+                case 88...: return "battery.100"
+                case 63..<88: return "battery.75"
+                case 38..<63: return "battery.50"
+                case 13..<38: return "battery.25"
+                default: return "battery.0"
+                }
+            }()
+            let color = onHighlight ? Color.primary : PeerTelemetry.batteryColor(peer)
+            HStack(spacing: 2) {
+                Image(systemName: symbol)
+                if showText { Text("\(pct)%") }
+            }
+            .font(.caption2)
+            .foregroundColor(color)
+            .help(PeerTelemetry.batteryLabel(peer))
+        }
+    }
+}

@@ -208,8 +208,16 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                 )
                 Spacer(Modifier.width(6.dp))
                 HopBadge(p.hopCount.toInt())
+                Spacer(Modifier.width(6.dp))
+                BatteryIndicator(p)
+                Spacer(Modifier.width(4.dp))
+                SoundIndicator(p)
             }
-            Text(if (direct) p.ipAddress else "via mesh relay", color = tl.secondary, fontSize = 13.sp)
+            val where = if (direct) PeerTelemetry.shortDistance(p) ?: p.ipAddress else "via mesh relay"
+            Text(
+                listOf(PeerTelemetry.deviceLabel(p), where).filter { it.isNotBlank() }.joinToString(" · "),
+                color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
         }
         UnreadBadge(unread)
         IconButton(onClick = onMessage) { Icon(Icons.Filled.ChatBubble, "Message", tint = tl.accent) }

@@ -93,6 +93,9 @@ final class AppModel: ObservableObject {
     private var bridge: CoreEventBridge?
     private let audio = MacAudioEngine()
     private let ble = BleBeacon()
+    private var battery: BatteryMonitor?
+    private var sound: SoundMonitor?
+    private var advertisedMode: String?
     private let notifier = Notifier()
     private var statsTimer: Timer?
     private var networkTimer: Timer?
@@ -136,7 +139,11 @@ final class AppModel: ObservableObject {
                     storageDir: dir.path,
                     listenPort: Self.listenPort,
                     beaconIntervalSecs: beaconMode.seconds,
-                    enableDiscovery: true
+                    enableDiscovery: true,
+                    deviceBrand: DeviceInfo.brand,
+                    deviceModel: DeviceInfo.model,
+                    osVersion: DeviceInfo.osVersion,
+                    appVersion: DeviceInfo.appVersion
                 ),
                 handler: bridge
             )
@@ -149,6 +156,12 @@ final class AppModel: ObservableObject {
             ble.onPeerAddress = { ip, port in
                 try? registerExternalPeer(ipAddress: ip, port: port)
             }
+            ble.onRssi = { prefix, rssi in updatePeerRssi(peerRef: prefix, rssiDbm: rssi) }
+            advertisedMode = nil
+            battery = BatteryMonitor { pct, charging in setBatteryStatus(percent: pct, charging: charging) }
+            battery?.start()
+            sound = SoundMonitor { mode, volume in setSoundStatus(mode: mode, volumePercent: volume) }
+            sound?.start()
             refreshNetwork()
             networkTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshNetwork() }
@@ -181,6 +194,10 @@ final class AppModel: ObservableObject {
         guard isRunning else { return }
         statsTimer?.invalidate()
         networkTimer?.invalidate()
+        battery?.stop()
+        battery = nil
+        sound?.stop()
+        sound = nil
         audio.stop()
         ble.stop()
         stopNode()
@@ -190,6 +207,10 @@ final class AppModel: ObservableObject {
     private func refreshNetwork() {
         let c = Connectivity.current()
         if c != connectivity { connectivity = c }
+        if isRunning, c.mode != advertisedMode {
+            advertisedMode = c.mode
+            setNetworkMode(mode: c.mode)
+        }
         if let id = identity, let ip = c.address {
             ble.start(advertising: BeaconCodec.encode(ip: ip, port: id.listenPort, peerId: id.peerId), ownPeerId: id.peerId)
         } else {
@@ -233,6 +254,23 @@ final class AppModel: ObservableObject {
             }
         } catch {
             lastError = "Message not sent: \(describe(error))"
+        }
+    }
+
+    // MARK: - Peer telemetry
+
+    func peerDetails(_ peerId: String) -> PeerDetails? {
+        isRunning ? getPeerDetails(peerId: peerId) : nil
+    }
+
+    @discardableResult
+    func setPeerVerified(_ peerId: String, _ verified: Bool) -> Bool {
+        do {
+            try TerraLink.setPeerVerified(peerId: peerId, verified: verified)
+            return true
+        } catch {
+            lastError = "Could not update verification: \(describe(error))"
+            return false
         }
     }
 

@@ -39,6 +39,7 @@ cargo test                                  # unit tests + 3-node in-process mes
 cargo run --release --bin cli_test -- --name Alpha --port 45101
 cargo run --release --bin cli_test -- --name Bravo --port 45102 --tone 440   # 2nd terminal
 # commands: /peers /all MSG /dm PEER MSG /call PEER [ptt] /accept /hangup /ptt on|off /stats /connect IP:PORT
+#           /battery N [charging] /sound on|vibrate|silent|dnd [VOL] /net MODE /details PEER /verify PEER
 ```
 
 ### Android
@@ -69,6 +70,41 @@ open TerraLink.xcodeproj        # Run; the pre-build phase calls build_rust.sh
 - **Discovery blocked** (client isolation, filtered multicast): use **+ / Connect by address** with the peer’s IP
   and port 45001.
 - Voice calls need a direct (1-hop) link. Text messages travel up to 5 hops.
+
+## Peer telemetry
+
+Tap a chat header (or click it on the Mac) to open the peer info screen.
+
+- **What each device advertises, in plaintext** (like the display name). It is sent in UDP beacons, the TCP hello and
+  mesh announces, so 2-hop peers get it too:
+  - brand, model, OS and app version;
+  - battery % and charging state;
+  - sound mode (sound, vibrate, silent or Do Not Disturb) and volume %. Android reports the ring volume, which is
+    what TerraLink calls ring on. The Mac reports output volume and mute; macOS has no vibrate mode, and apps
+    can't read its Focus state.
+  - beacon interval and network mode (for example "Wi-Fi Direct · host"; the group password is never sent);
+  - how many direct neighbours and reachable peers it has.
+
+  A status change is pushed to peers at once only when:
+  - charging starts or stops, or the battery drops below 15 %;
+  - the sound mode changes, or the volume goes to or from 0;
+  - the network mode changes.
+
+  Otherwise the change rides on the next beacon. Builds before 0.2.0 ignore these fields. Update all devices together, because older builds may
+  reject the longer frames.
+- **Computed locally, never sent:**
+  - **Distance:** from Bluetooth RSSI, using the log-distance model in `core-rust/src/telemetry.rs`
+    (`TX_POWER_1M_DBM = -59`, `PATH_LOSS_EXPONENT = 2.7`, EMA α 0.3). Distance is shown only for direct peers;
+    relayed peers show "N hops". Expect ±50 % or worse through walls and pockets. To calibrate, hold two devices
+    1 m apart and set `TX_POWER_1M_DBM` to the RSSI shown in the info screen. Readings older than 30 s count as
+    unknown.
+  - **Latency:** from delivery receipts and handshake round trips. There is no extra pinging.
+  - **Chat statistics.**
+- **Safety number:** 30 digits derived from both devices' Ed25519 identity keys (BLAKE2s, sorted, so both sides show
+  the same number). Compare it in person, then switch on *Mark as verified*. A PeerID is a hash of its key, so a
+  verified PeerID can never silently change keys.
+  - Keys are stored in SQLite (`peer_keys`) after the first Noise handshake or signed broadcast. The number is
+    therefore available offline.
 
 ## Measured (Dec 2026, this repo)
 

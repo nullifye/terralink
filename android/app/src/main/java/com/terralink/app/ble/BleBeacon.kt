@@ -24,7 +24,12 @@ import androidx.core.content.ContextCompat
  * Android advertises it as Service Data on UUID 0x4460; macOS advertises the
  * Local Name "T" + base64url(payload). Both forms are parsed here.
  */
-class BleBeacon(private val context: Context, private val onAddress: (String, Int) -> Unit) {
+class BleBeacon(
+    private val context: Context,
+    private val onAddress: (String, Int) -> Unit,
+    /** (PeerID prefix as 8 hex chars, RSSI dBm), at most once per second per peer. */
+    private val onRssi: (String, Int) -> Unit = { _, _ -> },
+) {
     companion object {
         private const val TAG = "TerraLinkBle"
         val SERVICE: ParcelUuid = ParcelUuid.fromString("00004460-0000-1000-8000-00805F9B34FB")
@@ -63,6 +68,7 @@ class BleBeacon(private val context: Context, private val onAddress: (String, In
     private var advertising: ByteArray? = null
     private var scanning = false
     private val lastReported = HashMap<String, Long>()
+    private val lastRssi = HashMap<String, Long>()
 
     private fun granted(p: String) =
         ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
@@ -84,8 +90,13 @@ class BleBeacon(private val context: Context, private val onAddress: (String, In
             val payload = record.getServiceData(SERVICE) ?: fromLocalName(record.deviceName) ?: return
             val (ip, port, prefix) = decode(payload) ?: return
             if (prefix.contentEquals(ownPrefix)) return
-            val key = "$ip:$port"
             val now = System.currentTimeMillis()
+            val hex = prefix.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            if (now - (lastRssi[hex] ?: 0L) >= 1_000 && result.rssi in -127..20) {
+                lastRssi[hex] = now
+                onRssi(hex, result.rssi)
+            }
+            val key = "$ip:$port"
             if (now - (lastReported[key] ?: 0L) < 30_000) return
             lastReported[key] = now
             onAddress(ip, port)
