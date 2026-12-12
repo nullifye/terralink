@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TerraLink · Off-grid encrypted messenger</title>
+<meta name="description" content="Off-grid encrypted messenger for Android and macOS: chat, voice calls and emergency broadcasts over a local Wi-Fi/Bluetooth mesh, with no internet or servers.">
+<meta property="og:title" content="TerraLink: talk when the network is down">
+<meta property="og:description" content="Encrypted chat, voice calls, walkie-talkie and emergency broadcasts over a local Wi-Fi/Bluetooth mesh. No internet, no servers, no accounts.">
+<meta property="og:image" content="https://nullifye.github.io/terralink/assets/icon-512.png">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#008781">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<style>
+  :root {
+    --teal: #008781; --teal-strong: #006b66; --teal-soft: #e3f3f2;
+    --red: #d93b3f; --red-soft: #fdecec; --orange: #e8890c; --green: #22a35a;
+    --bg: #ffffff; --bg-alt: #f5f7f7; --card: #ffffff; --text: #14201f; --muted: #5b6b69;
+    --line: #dfe6e5; --shadow: 0 1px 2px rgba(0,0,0,.05), 0 8px 24px rgba(0,40,38,.08);
+    --radius: 16px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --teal: #2bb3ab; --teal-strong: #4cc7bf; --teal-soft: #10302e;
+      --red: #ff6b6e; --red-soft: #3a1718; --green: #3fcf7c;
+      --bg: #0b1211; --bg-alt: #101a19; --card: #14201f; --text: #e8f0ef; --muted: #9db0ae;
+      --line: #243433; --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.35);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--teal); }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 0 24px; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; }
+
+  /* Nav */
+  nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 85%, transparent);
+        backdrop-filter: saturate(180%) blur(12px); -webkit-backdrop-filter: saturate(180%) blur(12px);
+        border-bottom: 1px solid var(--line); }
+  nav .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--text); text-decoration: none; }
+  .brand img { width: 30px; height: 30px; border-radius: 7px; }
+  .brand sup { font-size: 10px; font-weight: 600; color: var(--muted); }
+  nav .links { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+  nav .links a { color: var(--muted); text-decoration: none; }
+  nav .links a:hover { color: var(--text); }
+  @media (max-width: 720px) { nav .links a:not(.gh) { display: none; } }
+
+  /* Hero */
+  .hero { padding: 72px 0 56px; background:
+          radial-gradient(1000px 420px at 85% -10%, color-mix(in srgb, var(--teal) 18%, transparent), transparent 70%),
+          radial-gradient(700px 360px at -10% 10%, color-mix(in srgb, var(--teal) 10%, transparent), transparent 70%); }
+  .hero .wrap { display: grid; grid-template-columns: 1.05fr .95fr; gap: 48px; align-items: center; }
+  @media (max-width: 900px) { .hero .wrap { grid-template-columns: 1fr; } }
+  .eyebrow { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--teal);
+             background: var(--teal-soft); padding: 5px 12px; border-radius: 999px; }
+  .eyebrow .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 25%, transparent); }
+  h1 { font-size: clamp(38px, 5.4vw, 60px); line-height: 1.05; letter-spacing: -.02em; margin: 18px 0 18px; }
+  h1 em { font-style: normal; color: var(--teal); }
+  .lead { font-size: 19px; color: var(--muted); max-width: 34em; margin: 0 0 28px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .btn { display: inline-flex; align-items: center; gap: 10px; padding: 12px 18px; border-radius: 12px; font-weight: 600;
+         text-decoration: none; border: 1px solid var(--line); color: var(--text); background: var(--card); box-shadow: var(--shadow); }
+  .btn.primary { background: var(--teal); border-color: var(--teal); color: #fff; }
+  .btn:hover { transform: translateY(-1px); }
+  .btn svg { width: 20px; height: 20px; flex: none; }
+  .btn small { display: block; font-weight: 500; font-size: 12px; opacity: .8; line-height: 1.2; }
+  .btn span { line-height: 1.2; }
+  .fine { font-size: 13px; color: var(--muted); margin-top: 14px; }
+
+  /* Device mockups */
+  .devices { position: relative; height: 470px; }
+  @media (max-width: 900px) { .devices { height: 440px; max-width: 560px; } }
+  .mac { position: absolute; right: 0; top: 10px; width: 64%; height: 360px; background: var(--card); border: 1px solid var(--line);
+         border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; display: grid; grid-template-rows: 38px 1fr; }
+  .mac .bar { display: flex; align-items: center; gap: 7px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg-alt); font-size: 12px; font-weight: 700; }
+  .mac .bar i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .mac .bar .title { margin-left: 10px; }
+  .mac .bar .net { margin-left: 10px; font-weight: 500; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .mac .side { border-right: 1px solid var(--line); background: var(--bg-alt); padding: 8px; font-size: 11.5px; }
+  .mac .side h6 { margin: 6px 6px 4px; font-size: 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 6px; border-radius: 8px; }
+  .row.sel { background: var(--teal); color: #fff; }
+  .row.sel .sub { color: rgba(255,255,255,.85); }
+  .row b { font-weight: 600; }
+  .row .sub { color: var(--muted); font-size: 10.5px; line-height: 1.3; }
+  .pill { font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--green) 20%, transparent); color: var(--green); }
+  .pill.hops { background: color-mix(in srgb, var(--orange) 20%, transparent); color: var(--orange); }
+  .row.sel .pill { background: rgba(255,255,255,.25); color: #fff; }
+  .mac .chat { padding: 12px 14px 12px 64px; display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+  .mac .chat .head { display: flex; align-items: center; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .mac .chat .head .sub { color: var(--muted); font-size: 10.5px; }
+  .bubble { max-width: 82%; padding: 7px 10px; border-radius: 12px; background: color-mix(in srgb, var(--muted) 14%, transparent); }
+  .bubble.me { align-self: flex-end; background: color-mix(in srgb, var(--teal) 22%, transparent); }
+  .bubble a { color: var(--teal); }
+  .meta { font-size: 10px; color: var(--muted); margin-bottom: -4px; }
+  .meta.me { align-self: flex-end; }
+  .phone { position: absolute; left: 0; bottom: 0; width: 210px; height: 400px; border-radius: 34px; background: var(--bezel, #0d1312);
+           padding: 9px; box-shadow: 0 20px 50px rgba(0,30,28,.28), 0 0 0 1px var(--line); }
+  @media (prefers-color-scheme: dark) { .phone { --bezel: #2b3836; } .phone .screen::before { background: #2b3836; } }
+  .phone .screen { width: 100%; height: 100%; border-radius: 26px; background: var(--bg-alt); overflow: hidden; font-size: 11px; padding: 26px 10px 10px; position: relative; }
+  .phone .screen::before { content: ""; position: absolute; top: 9px; left: 50%; width: 54px; height: 14px; margin-left: -27px; border-radius: 9px; background: #0d1312; }
+  @media (max-width: 600px) {
+    .devices { height: 420px; }
+    .mac { display: none; }                       /* too narrow for both; the phone tells the story */
+    .phone { left: 50%; transform: translateX(-50%); }
+  }
+  .phone h5 { margin: 2px 4px 8px; font-size: 17px; }
+  .phone h5 sup { font-size: 8px; color: var(--muted); }
+  .phone .group { background: var(--card); border-radius: 12px; padding: 2px 4px; margin-bottom: 8px; }
+  .phone .cap { font-size: 8.5px; color: var(--muted); text-transform: uppercase; margin: 6px 6px 3px; letter-spacing: .04em; }
+  .tile { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; flex: none; }
+  .tile svg { width: 14px; height: 14px; }
+
+  /* Sections */
+  section { padding: 76px 0; }
+  section.alt { background: var(--bg-alt); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  h2 { font-size: clamp(28px, 3.4vw, 38px); letter-spacing: -.015em; line-height: 1.15; margin: 0 0 12px; }
+  .section-lead { color: var(--muted); font-size: 18px; max-width: 40em; margin: 0 0 40px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; box-shadow: var(--shadow); }
+  .card h3 { margin: 14px 0 6px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  .icon { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; background: var(--teal-soft); color: var(--teal); }
+  .icon.red { background: var(--red-soft); color: var(--red); }
+  .icon svg { width: 22px; height: 22px; }
+
+  /* How it works */
+  .how { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center; }
+  @media (max-width: 900px) { .how { grid-template-columns: 1fr; } }
+  .steps { list-style: none; padding: 0; margin: 0; counter-reset: s; }
+  .steps li { position: relative; padding: 0 0 22px 52px; counter-increment: s; }
+  .steps li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 34px; height: 34px; border-radius: 50%;
+                      background: var(--teal); color: #fff; font-weight: 700; display: grid; place-items: center; }
+  .steps h4 { margin: 4px 0 4px; font-size: 17px; }
+  .steps p { margin: 0; color: var(--muted); font-size: 15px; }
+  .mesh { width: 100%; height: auto; }
+  .mesh .node circle.ring { fill: var(--card); stroke: var(--teal); stroke-width: 2.5; }
+  .mesh .node.far circle.ring { stroke: var(--orange); }
+  .mesh .node.sos circle.ring { stroke: var(--red); }
+  .mesh text { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: var(--text); }
+  .mesh text.small { font-weight: 500; font-size: 11.5px; fill: var(--muted); }
+  .mesh .link { stroke: var(--teal); stroke-width: 2.5; stroke-dasharray: 2 7; stroke-linecap: round; animation: flow 1.4s linear infinite; }
+  .mesh .link.ble { stroke: #6b7fd7; }
+  @keyframes flow { to { stroke-dashoffset: -18; } }
+  @media (prefers-reduced-motion: reduce) { .mesh .link { animation: none; } }
+
+  /* Security / honesty table */
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
+  .list { margin: 10px 0 0; padding: 0; list-style: none; }
+  .list li { padding: 8px 0 8px 28px; position: relative; color: var(--muted); font-size: 15px; border-top: 1px solid var(--line); }
+  .list li:first-child { border-top: 0; }
+  .list li::before { content: ""; position: absolute; left: 2px; top: 14px; width: 14px; height: 14px; border-radius: 50%; background: var(--teal-soft);
+                     box-shadow: inset 0 0 0 4px var(--teal); }
+  .list.warn li::before { box-shadow: inset 0 0 0 4px var(--orange); background: transparent; }
+  .list strong { color: var(--text); font-weight: 600; }
+
+  /* Download */
+  .dl { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 800px) { .dl { grid-template-columns: 1fr; } }
+  .dl .card h3 { display: flex; align-items: center; gap: 10px; margin-top: 0; }
+  .dl ol { margin: 12px 0 18px; padding-left: 20px; color: var(--muted); font-size: 15px; }
+  .dl ol li { margin: 4px 0; }
+  .spec { font-size: 13px; color: var(--muted); margin: 14px 0 0; }
+  pre { background: var(--bg-alt); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.55; margin: 0; }
+
+  footer { padding: 36px 0 48px; color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; align-items: center; }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></g></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 3h3l2 5-2.5 1.5a11 11 0 0 0 7 7L16 14l5 2v3a2 2 0 0 1-2 2A17 17 0 0 1 3 5a2 2 0 0 1 2-2Z"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></g></symbol>
+    <symbol id="i-radar" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"/></g></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></g></symbol>
+    <symbol id="i-mesh" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.5 6h9M6.3 8.2l4.4 7.6M17.7 8.2l-4.4 7.6"/></g></symbol>
+    <symbol id="i-battery" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2"/><path d="M6 10v4M9.5 10v4M13 10v4"/></g></symbol>
+    <symbol id="i-update" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></g></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></g></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 8.8a15 15 0 0 1 20 0M5 12.6a10 10 0 0 1 14 0M8.5 16.4a5 5 0 0 1 7 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></g></symbol>
+    <symbol id="i-android" viewBox="0 0 24 24"><path fill="currentColor" d="M17.6 9.5 19.4 6.3a.4.4 0 0 0-.7-.4l-1.8 3.2A10.9 10.9 0 0 0 12 8a10.9 10.9 0 0 0-4.9 1.1L5.3 5.9a.4.4 0 0 0-.7.4l1.8 3.2A10 10 0 0 0 1.5 17h21a10 10 0 0 0-4.9-7.5ZM7 14.3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm10 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></symbol>
+    <symbol id="i-apple" viewBox="0 0 24 24"><path fill="currentColor" d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7a4.6 4.6 0 0 0-3.6-2c-1.5-.2-3 .9-3.7.9-.8 0-2-.9-3.2-.9a4.8 4.8 0 0 0-4 2.5c-1.7 3-.5 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.5s1.7-.8 3.2-.8 1.9.8 3.2.8 2.1-1.2 2.9-2.4a10 10 0 0 0 1.3-2.7 4.2 4.2 0 0 1-2.4-4ZM14 5.3A4.3 4.3 0 0 0 15 2a4.4 4.4 0 0 0-2.9 1.5 4.1 4.1 0 0 0-1 3.1A3.6 3.6 0 0 0 14 5.3Z"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 1.5a10.5 10.5 0 0 0-3.3 20.5c.5.1.7-.2.7-.5v-1.9c-2.9.6-3.5-1.2-3.5-1.2-.5-1.2-1.2-1.6-1.2-1.6-1-.6.1-.6.1-.6 1 .1 1.6 1.1 1.6 1.1.9 1.6 2.5 1.1 3.1.9.1-.7.4-1.1.7-1.4-2.3-.3-4.8-1.2-4.8-5.2 0-1.1.4-2.1 1.1-2.8-.1-.3-.5-1.4.1-2.8 0 0 .9-.3 2.9 1.1a10 10 0 0 1 5.3 0c2-1.4 2.9-1.1 2.9-1.1.6 1.4.2 2.5.1 2.8.7.7 1.1 1.7 1.1 2.8 0 4-2.5 4.9-4.8 5.2.4.3.7 1 .7 2v3c0 .3.2.6.7.5A10.5 10.5 0 0 0 12 1.5Z"/></symbol>
+  </defs>
+</svg>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/icon-256.png" alt="">TerraLink<sup class="js-version"></sup></a>
+    <div class="links">
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#download">Download</a>
+      <a class="gh" href="https://github.com/nullifye/terralink">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <div>
+      <span class="eyebrow"><span class="dot"></span>Works with no internet, no towers, no servers</span>
+      <h1>Talk when the <em>network is down</em>.</h1>
+      <p class="lead">TerraLink turns nearby phones and Macs into an encrypted mesh. Chat, call, push-to-talk and send
+        emergency broadcasts over local Wi-Fi, a hotspot, Wi-Fi Direct and Bluetooth. No accounts or SIM needed.</p>
+      <div class="cta">
+        <a class="btn primary js-dl-android" href="https://github.com/nullifye/terralink/releases/latest">
+          <svg><use href="#i-android"/></svg><span>Android<small class="js-dl-android-note">Android 8.0 or later</small></span></a>
+        <a class="btn js-dl-mac" href="https://github.com/nullifye/terralink/releases/latest">
+          <svg><use href="#i-apple"/></svg><span>macOS<small class="js-dl-mac-note">macOS 12 or later</small></span></a>
+        <a class="btn" href="https://github.com/nullifye/terralink">
+          <svg><use href="#i-github"/></svg><span>Source</span></a>
+      </div>
+      <p class="fine">Free downloads from GitHub Releases. <span class="js-release-line"></span></p>
+    </div>
+
+    <div class="devices" aria-label="TerraLink on a Mac and an Android phone (illustration)">
+      <div class="mac">
+        <div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>
+          <span class="title">TerraLink</span>
+          <span class="net"><span style="width:7px;height:7px;border-radius:50%;background:var(--green);display:inline-block"></span>Wi-Fi Direct · client</span></div>
+        <div class="chat">
+          <div class="head"><svg width="22" height="22" style="color:var(--teal)"><use href="#i-lock"/></svg>
+            <div><b>Aisyah</b><div class="sub">End-to-end encrypted · Pixel 8 · ~4 m</div></div></div>
+          <div class="meta">Aisyah · 10:31 · Direct</div>
+          <div class="bubble">Water point is at the school hall. Map: <a href="#">maps.app/x7Kq</a></div>
+          <div class="meta me">You · 10:32 · ✓✓</div>
+          <div class="bubble me">On my way with 2 more people. Calling you on PTT when we're close.</div>
+        </div>
+      </div>
+      <div class="phone">
+        <div class="screen">
+          <h5>TerraLink<sup class="js-version"></sup></h5>
+          <div class="cap">Pinned</div>
+          <div class="group"><div class="row"><div class="tile" style="background:var(--red-soft);color:var(--red)"><svg><use href="#i-alert"/></svg></div>
+            <div><b>Emergency</b><div class="sub">All reachable nodes</div></div></div></div>
+          <div class="cap">Nearby (3)</div>
+          <div class="group">
+            <div class="row"><div class="tile" style="background:var(--teal-soft);color:var(--teal)"><svg><use href="#i-radar"/></svg></div>
+              <div><b>Clinic base</b> <span class="pill">Direct</span><div class="sub">~12 m · 82%</div></div></div>
+            <div class="row"><div class="tile" style="background:var(--teal-soft);color:var(--teal)"><svg><use href="#i-radar"/></svg></div>
+              <div><b>MacBook</b> <span class="pill">Direct</span><div class="sub">~4 m · charging</div></div></div>
+            <div class="row"><div class="tile" style="background:color-mix(in srgb,var(--orange) 18%,transparent);color:var(--orange)"><svg><use href="#i-mesh"/></svg></div>
+              <div><b>Ben</b> <span class="pill hops">3 Hops</span><div class="sub">via mesh relay</div></div></div>
+          </div>
+          <div class="cap">Known devices (2)</div>
+          <div class="group">
+            <div class="row"><div class="tile" style="background:var(--bg-alt);color:var(--muted)"><svg><use href="#i-shield"/></svg></div>
+              <div><b>Dad</b> <span class="pill">Trusted</span><div class="sub">Last seen 2 h ago</div></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Everything you need when the grid isn't there</h2>
+    <p class="section-lead">One small Rust core does the networking and encryption. Native Android and macOS apps sit on
+      top of it, so both behave the same way.</p>
+    <div class="grid">
+      <div class="card"><div class="icon"><svg><use href="#i-chat"/></svg></div>
+        <h3>Mesh messaging</h3>
+        <p>Messages hop from device to device, up to 5 hops. If someone is out of range, the message waits and is
+          delivered when a route appears. Delivery ticks show when it arrives.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-phone"/></svg></div>
+        <h3>Voice calls &amp; walkie-talkie</h3>
+        <p>Full-duplex calls or push-to-talk between nearby devices. Uses the Opus codec at about 16–20 kbps, with
+          error correction for lost packets.</p></div>
+      <div class="card"><div class="icon red"><svg><use href="#i-alert"/></svg></div>
+        <h3>Emergency broadcast</h3>
+        <p>A pinned channel that reaches every device within 5 hops. Each broadcast is signed, so forged alerts are
+          dropped instead of relayed.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-lock"/></svg></div>
+        <h3>End-to-end encryption</h3>
+        <p>Every conversation uses the Noise protocol (XX, ChaCha20-Poly1305), and calls get their own keys. Compare a
+          30-digit safety number in person to verify who you're talking to.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-radar"/></svg></div>
+        <h3>Peer radar</h3>
+        <p>See who's nearby and how to reach them: direct or N hops away, distance estimated from Bluetooth signal
+          strength, device, battery and whether their sound is on.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-wifi"/></svg></div>
+        <h3>Any local network</h3>
+        <p>Works on shared Wi-Fi, a phone hotspot or an Android Wi-Fi Direct group with no router at all. Bluetooth
+          helps devices find each other's address.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-shield"/></svg></div>
+        <h3>Spam protection</h3>
+        <p>Block a peer for yourself while still relaying their traffic for others. Trusted Peers Only mode turns
+          strangers' messages into silent requests. Built-in rate limits keep floods out.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-link"/></svg></div>
+        <h3>Smart messages</h3>
+        <p>Links, email addresses and phone numbers open with a tap, and any message can be copied with a long-press
+          or a right-click.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-update"/></svg></div>
+        <h3>Updates when online</h3>
+        <p>When you do have internet, both apps can check GitHub for a new version and download it, or you can turn
+          that off.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="how">
+  <div class="wrap how">
+    <div>
+      <h2>How it works</h2>
+      <p class="section-lead" style="margin-bottom:28px">There's no server to set up or go down. Every device is a
+        node that also relays for others.</p>
+      <ol class="steps">
+        <li><h4>Discover</h4><p>Each device sends a small beacon every 5 seconds (Emergency mode) or 30 seconds (Eco
+          mode) on the local network, plus a Bluetooth beacon with its address.</p></li>
+        <li><h4>Connect securely</h4><p>Devices open a direct link and run a Noise handshake. A device's ID is derived
+          from its key, so nobody can pose as someone else.</p></li>
+        <li><h4>Relay</h4><p>Nodes share who they can reach. A message to someone three hops away travels through
+          the devices in between, which can't read it.</p></li>
+        <li><h4>Deliver, or wait</h4><p>Out of range? The message waits on your device and is retried until a route
+          appears. Then you get a delivery tick.</p></li>
+      </ol>
+    </div>
+    <svg class="mesh" viewBox="0 0 520 380" role="img" aria-label="Diagram: a message hops from You through two relays to Ben, with a Bluetooth link to a nearby phone">
+      <line class="link" x1="90" y1="110" x2="250" y2="70"/>
+      <line class="link" x1="250" y1="70" x2="420" y2="140"/>
+      <line class="link" x1="420" y1="140" x2="400" y2="300"/>
+      <line class="link" x1="90" y1="110" x2="150" y2="280"/>
+      <line class="link ble" x1="150" y1="280" x2="260" y2="250"/>
+      <line class="link" x1="260" y1="250" x2="400" y2="300"/>
+      <g class="node"><circle class="ring" cx="90" cy="110" r="30"/><text x="90" y="115" text-anchor="middle">You</text>
+        <text class="small" x="52" y="62" text-anchor="middle">Android</text></g>
+      <g class="node"><circle class="ring" cx="250" cy="70" r="26"/><text x="250" y="75" text-anchor="middle">Relay</text>
+        <text class="small" x="250" y="118" text-anchor="middle">hop 1</text></g>
+      <g class="node"><circle class="ring" cx="420" cy="140" r="26"/><text x="420" y="145" text-anchor="middle">Mac</text>
+        <text class="small" x="470" y="110" text-anchor="middle">hop 2</text></g>
+      <g class="node far"><circle class="ring" cx="400" cy="300" r="30"/><text x="400" y="305" text-anchor="middle">Ben</text>
+        <text class="small" x="400" y="352" text-anchor="middle">3 hops · E2E encrypted</text></g>
+      <g class="node"><circle class="ring" cx="150" cy="280" r="32"/><text x="150" y="285" text-anchor="middle">Aisyah</text>
+        <text class="small" x="150" y="333" text-anchor="middle">Direct · ~4 m</text></g>
+      <g class="node sos"><circle class="ring" cx="260" cy="250" r="22"/><text x="260" y="255" text-anchor="middle">SOS</text></g>
+      <text class="small" x="205" y="252" text-anchor="middle" style="fill:#6b7fd7">BLE</text>
+    </svg>
+  </div>
+</section>
+
+<section id="privacy">
+  <div class="wrap">
+    <h2>Private by design, honest about the limits</h2>
+    <p class="section-lead">No accounts, phone numbers or cloud. Your identity is a key pair that never leaves your
+      device.</p>
+    <div class="two">
+      <div class="card">
+        <h3 style="margin-top:0">What stays private</h3>
+        <ul class="list">
+          <li><strong>Message and call content</strong> is end-to-end encrypted. Relays only see an encrypted envelope.</li>
+          <li><strong>No servers, no sign-up.</strong> There's nothing to log in to and no central list of users.</li>
+          <li><strong>Safety numbers</strong> let two people confirm they're talking to the right device.</li>
+          <li><strong>Blocking is personal.</strong> A blocked peer can't reach you, and your device quietly keeps
+            relaying for everyone else.</li>
+          <li><strong>Internet is optional.</strong> The only online request is the update check, which you can turn off.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">Good to know</h3>
+        <ul class="list warn">
+          <li><strong>Nearby devices can see</strong> your display name and basic device status (model, battery,
+            sound mode). This is how the radar works.</li>
+          <li><strong>Distance is an estimate</strong> from Bluetooth signal strength. Walls and pockets can make
+            someone look farther away than they are.</li>
+          <li><strong>Voice needs a direct link.</strong> Calls work between devices in range of each other; text
+            can relay up to 5 hops.</li>
+          <li><strong>Range depends on the radio.</strong> Each hop is limited by Wi-Fi or Bluetooth coverage; every
+            extra device that joins can relay and extend the mesh.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt" id="download">
+  <div class="wrap">
+    <h2>Get TerraLink</h2>
+    <p class="section-lead">Install it on every device <em>before</em> you need it, then it works anywhere, offline.</p>
+    <div class="dl">
+      <div class="card">
+        <h3><svg width="24" height="24" style="color:var(--green)"><use href="#i-android"/></svg>Android</h3>
+        <ol>
+          <li>Download the APK on your phone. Most phones need the <span class="mono">arm64-v8a</span> one.</li>
+          <li>Open it and allow your browser to install apps when Android asks.</li>
+          <li>Pick a display name. You're on the mesh.</li>
+        </ol>
+        <div class="cta">
+          <a class="btn primary js-dl-android" href="https://github.com/nullifye/terralink/releases/latest">
+            <svg><use href="#i-update"/></svg><span>Download APK<small class="js-dl-android-note">Android 8.0 or later</small></span></a>
+          <a class="btn js-dl-android32" href="https://github.com/nullifye/terralink/releases/latest"><span>Older 32-bit phones</span></a>
+        </div>
+        <p class="spec">Updates install in the app afterwards (Settings › Updates).</p>
+      </div>
+      <div class="card">
+        <h3><svg width="24" height="24"><use href="#i-apple"/></svg>macOS</h3>
+        <ol>
+          <li>Download the DMG and drag TerraLink into Applications.</li>
+          <li>The first time, macOS may say it can't verify the app: open <strong>System Settings › Privacy &amp;
+            Security</strong> and click <strong>Open Anyway</strong>.</li>
+          <li>Allow Bluetooth, microphone and notifications when asked.</li>
+        </ol>
+        <div class="cta">
+          <a class="btn primary js-dl-mac" href="https://github.com/nullifye/terralink/releases/latest">
+            <svg><use href="#i-update"/></svg><span>Download DMG<small class="js-dl-mac-note">macOS 12 or later · Apple silicon &amp; Intel</small></span></a>
+        </div>
+        <p class="spec">Updates are offered in the app (toolbar or TerraLink › Check for Updates…).</p>
+      </div>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h3 style="margin-top:0">Build from source</h3>
+      <p style="color:var(--muted);margin:0 0 14px">Rust core with UniFFI bindings, a Kotlin/Compose Android app
+        and a SwiftUI macOS app. See the <a href="https://github.com/nullifye/terralink#readme">README</a> for
+        prerequisites.</p>
+<pre><code>git clone https://github.com/nullifye/terralink.git && cd terralink
+cd core-rust && cargo test                      # core tests, including a 3-node mesh
+cd ../android && ./gradlew assembleRelease      # APKs in app/build/outputs/apk/release
+cd ../macos && ./package_dmg.sh                 # DMG in macos/dist</code></pre>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span><img src="assets/favicon.png" alt="" width="18" height="18" style="vertical-align:-4px;border-radius:4px"> TerraLink · off-grid P2P messenger</span>
+    <span><a href="https://github.com/nullifye/terralink">GitHub</a> · <a href="https://github.com/nullifye/terralink/releases">Releases</a> · <a href="https://github.com/nullifye/terralink/issues">Report an issue</a></span>
+  </div>
+</footer>
+
+<script>
+  // Fill direct download links and the version from the latest GitHub release. Without it (offline, rate-limited)
+  // the buttons keep pointing at the Releases page.
+  (async () => {
+    try {
+      const res = await fetch("https://api.github.com/repos/nullifye/terralink/releases/latest",
+                              { headers: { Accept: "application/vnd.github+json" } });
+      if (!res.ok) return;
+      const rel = await res.json();
+      const version = (rel.tag_name || "").replace(/^v/, "");
+      const find = (suffix) => (rel.assets || []).find((a) => a.name.endsWith(suffix));
+      const mb = (a) => (a.size / 1048576).toFixed(1) + " MB";
+      const set = (cls, asset, note) => document.querySelectorAll(cls).forEach((el) => {
+        if (!asset) return;
+        el.href = asset.browser_download_url;
+        const small = el.querySelector("small");
+        if (small && note) small.textContent = note(asset);
+      });
+      set(".js-dl-android", find("-arm64-v8a.apk"), (a) => `v${version} · ${mb(a)} · Android 8.0+`);
+      set(".js-dl-android32", find("-armeabi-v7a.apk"));
+      set(".js-dl-mac", find("-macOS.dmg"), (a) => `v${version} · ${mb(a)} · macOS 12+`);
+      document.querySelectorAll(".js-version").forEach((el) => { el.textContent = version; });
+      const date = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+      document.querySelector(".js-release-line").innerHTML =
+        `Latest: <a href="${rel.html_url}">v${version}</a>${date ? " · " + date : ""}.`;
+    } catch (e) { /* keep the fallback links */ }
+  })();
+</script>
+</body>
+</html>
