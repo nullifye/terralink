@@ -16,10 +16,10 @@ use crate::{
     discovery::{self, now_epoch},
     lora::{self, Priority, RadioEvent},
     mesh::{
-        clean_meta, clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, DeviceMeta, DirectLink, DirectUpdate,
+        clean_meta, clean_name, valid_peer_id, BatchedChat, Body, BroadcastMsg, CallSignal, DeviceMeta, DirectLink, DirectUpdate,
         Envelope, Hello, PeerStatus, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
     },
-    storage::MessageStore,
+    storage::{MessageStore, OutboxItem},
     telemetry::safety_number,
     transport::{self, LinkManager, LinkTarget, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
@@ -71,6 +71,10 @@ const MAX_TEXT_BYTES: usize = 4000;
 /// Direct messages across LoRa must stay this short (encrypted text doesn't compress).
 const MAX_LORA_TEXT_BYTES: usize = 1000;
 const MAX_ATTEMPTS: u32 = 12;
+/// Queued messages to one peer travel together, up to this many…
+const MAX_BATCH: usize = 16;
+/// …and this much text, well under the 64 KB Noise message and frame limits.
+const MAX_BATCH_BYTES: usize = 24 * 1024;
 const MESSAGE_EXPIRY_SECS: u64 = 24 * 3600;
 const VOICE_HEADER: usize = 12;
 /// Battery level below which peers are told immediately (instead of at the next beacon).
@@ -138,6 +142,9 @@ pub struct Inner {
     rt: Handle,
     interval_tx: watch::Sender<u32>,
     outbox_kick: Notify,
+    burst: Mutex<crate::discovery::BeaconBurst>,
+    /// Sends the next UDP beacon now.
+    pub(crate) beacon_kick: Notify,
     session_events: broadcast::Sender<String>,
     call: Mutex<Option<CallSession>>,
     audio: Arc<AudioPipeline>,
@@ -290,6 +297,13 @@ impl Node {
             rt: rt.handle().clone(),
             interval_tx,
             outbox_kick: Notify::new(),
+            burst: Mutex::new({
+                // Starting up counts as a network change.
+                let mut b = crate::discovery::BeaconBurst::default();
+                b.start(Instant::now());
+                b
+            }),
+            beacon_kick: Notify::new(),
             session_events,
             call: Mutex::new(None),
             audio: Arc::new(AudioPipeline::new()),
@@ -455,6 +469,8 @@ impl Node {
         if changed {
             self.inner.push_status();
         }
+        // The platforms call this whenever the network mode or address changes.
+        self.inner.start_burst();
     }
 
     /// Everything the peer info screen needs beyond `PeerInfo`. Works for offline peers too.
@@ -774,6 +790,19 @@ impl Inner {
         Duration::from_secs(u64::from(*self.interval_tx.borrow()))
     }
 
+    /// Beacons fast for a while (see `BeaconBurst`), starting with one now.
+    pub(crate) fn start_burst(&self) {
+        if let Ok(mut b) = self.burst.lock() {
+            b.start(Instant::now());
+        }
+        self.beacon_kick.notify_one();
+    }
+
+    pub(crate) fn next_beacon_gap(&self) -> Duration {
+        let interval = self.beacon_interval();
+        self.burst.lock().map(|b| b.gap(interval, Instant::now())).unwrap_or(interval)
+    }
+
     pub(crate) fn interval_watch(&self) -> watch::Receiver<u32> {
         self.interval_tx.subscribe()
     }
@@ -982,6 +1011,9 @@ impl Inner {
                 // LoRa neighbours get the segment's shared announce.
                 Some(radio) => self.lora_announce_soon(radio),
                 None => self.send_announce_to(peer_id),
+            }
+            if self.burst.lock().is_ok_and(|mut b| b.peer_appeared(Instant::now())) {
+                self.beacon_kick.notify_one();
             }
             self.outbox_kick.notify_one();
         }
@@ -1702,55 +1734,77 @@ impl Inner {
                 text,
                 ts,
             } => {
-                if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-                    return;
-                }
-                // Retries of stored messages are re-acknowledged without spending tokens. Over the
-                // limit: no ACK, so the sender's outbox retries after its backoff (natural throttling).
-                if !self.store.message_exists(&message_id)
-                    && self.guard.allow_message(&src, self.now_ms()) != Verdict::Allow
-                {
-                    return;
-                }
-                let request = self.guard.trusted_only() && !self.guard.is_trusted(&src);
-                let msg = ChatMessage {
-                    message_id: message_id.clone(),
-                    sender_id: src.clone(),
-                    sender_name: clean_name(&sender_name),
-                    recipient_id: Some(self.id.clone()),
-                    text,
-                    timestamp_epoch: ts,
-                    hops,
-                    is_outgoing: false,
-                    status: DeliveryStatus::Delivered,
-                    call: None,
-                    is_request: request,
-                };
-                let inserted = self.store.insert_message(&msg).unwrap_or(false);
-                // Always (re-)acknowledge: the previous ACK may have been lost.
-                self.spawn_secure(src.clone(), SecurePayload::Ack { message_id });
-                if inserted {
-                    if request {
-                        self.store.mark_request(&src, &msg.sender_name, now_epoch());
-                    }
-                    self.handler.on_message_received(msg);
+                let chat = BatchedChat { message_id, sender_name, text, ts };
+                if self.accept_chat(&src, hops, &chat) {
+                    self.spawn_secure(src, SecurePayload::Ack { message_id: chat.message_id });
                 }
             }
-            SecurePayload::Ack { message_id } => {
-                let sent = self.pending_rtt.lock().ok().and_then(|mut p| p.remove(&message_id));
-                if let Some((peer, at)) = sent {
-                    if peer == src {
-                        self.record_rtt(&src, at.elapsed());
-                    }
+            SecurePayload::Batch { chats } => {
+                let message_ids: Vec<String> = chats
+                    .into_iter()
+                    .take(MAX_BATCH)
+                    .filter(|c| self.accept_chat(&src, hops, c))
+                    .map(|c| c.message_id)
+                    .collect();
+                if !message_ids.is_empty() {
+                    self.spawn_secure(src, SecurePayload::Acks { message_ids });
                 }
-                if self
-                    .store
-                    .set_status(&message_id, DeliveryStatus::Delivered, Some(&src))
-                {
-                    self.handler.on_message_status(message_id, DeliveryStatus::Delivered);
+            }
+            SecurePayload::Ack { message_id } => self.on_ack(&src, message_id),
+            SecurePayload::Acks { message_ids } => {
+                for id in message_ids.into_iter().take(MAX_BATCH) {
+                    self.on_ack(&src, id);
                 }
             }
             SecurePayload::Signal(sig) => self.on_call_signal(src, sig),
+        }
+    }
+
+    /// Stores an incoming direct message. True when it should be acknowledged: always for a valid
+    /// message, even one already stored, since the previous receipt may have been lost.
+    fn accept_chat(&self, src: &str, hops: u8, chat: &BatchedChat) -> bool {
+        if chat.text.is_empty() || chat.text.len() > MAX_TEXT_BYTES {
+            return false;
+        }
+        // Retries of stored messages are re-acknowledged without spending tokens. Over the
+        // limit: no ACK, so the sender's outbox retries after its backoff (natural throttling).
+        if !self.store.message_exists(&chat.message_id)
+            && self.guard.allow_message(src, self.now_ms()) != Verdict::Allow
+        {
+            return false;
+        }
+        let request = self.guard.trusted_only() && !self.guard.is_trusted(src);
+        let msg = ChatMessage {
+            message_id: chat.message_id.clone(),
+            sender_id: src.to_string(),
+            sender_name: clean_name(&chat.sender_name),
+            recipient_id: Some(self.id.clone()),
+            text: chat.text.clone(),
+            timestamp_epoch: chat.ts,
+            hops,
+            is_outgoing: false,
+            status: DeliveryStatus::Delivered,
+            call: None,
+            is_request: request,
+        };
+        if self.store.insert_message(&msg).unwrap_or(false) {
+            if request {
+                self.store.mark_request(src, &msg.sender_name, now_epoch());
+            }
+            self.handler.on_message_received(msg);
+        }
+        true
+    }
+
+    fn on_ack(&self, src: &str, message_id: String) {
+        let sent = self.pending_rtt.lock().ok().and_then(|mut p| p.remove(&message_id));
+        if let Some((peer, at)) = sent {
+            if peer == src {
+                self.record_rtt(src, at.elapsed());
+            }
+        }
+        if self.store.set_status(&message_id, DeliveryStatus::Delivered, Some(src)) {
+            self.handler.on_message_status(message_id, DeliveryStatus::Delivered);
         }
     }
 
@@ -1759,6 +1813,8 @@ impl Inner {
             return;
         }
         let now = now_epoch();
+        // Due messages per recipient, oldest first.
+        let mut due: Vec<(String, Vec<OutboxItem>)> = Vec::new();
         for item in self.store.outbox(64) {
             if now.saturating_sub(item.queued_at) > MESSAGE_EXPIRY_SECS || item.attempts >= MAX_ATTEMPTS {
                 if self.store.set_status(&item.message_id, DeliveryStatus::Failed, None) {
@@ -1783,32 +1839,68 @@ impl Inner {
                 continue;
             }
             self.store.mark_attempt(&item.message_id, now);
-            if item.attempts > 0 && item.attempts % 3 == 0 {
-                self.crypto.drop_session(&item.recipient_id); // force a fresh handshake
+            match due.iter_mut().find(|(peer, _)| *peer == item.recipient_id) {
+                Some((_, items)) => items.push(item),
+                None => due.push((item.recipient_id.clone(), vec![item])),
             }
-            let me = self.clone();
-            self.rt.spawn(async move {
-                let payload = SecurePayload::Chat {
-                    message_id: item.message_id.clone(),
-                    sender_name: item.sender_name,
-                    text: item.text,
-                    ts: item.timestamp,
-                };
-                if me.send_secure(&item.recipient_id, &payload).await.is_ok() {
-                    if let Ok(mut p) = me.pending_rtt.lock() {
-                        if p.len() >= MAX_PENDING_RTT {
-                            p.retain(|_, (_, at)| at.elapsed() < RTT_SAMPLE_MAX);
-                        }
-                        if p.len() < MAX_PENDING_RTT {
-                            p.insert(item.message_id.clone(), (item.recipient_id.clone(), Instant::now()));
-                        }
+        }
+        for (peer, items) in due {
+            if items.iter().any(|i| i.attempts > 0 && i.attempts % 3 == 0) {
+                self.crypto.drop_session(&peer); // force a fresh handshake
+            }
+            if items.len() > 1 && self.takes_batches(&peer) {
+                for batch in batches(items) {
+                    self.send_queued(peer.clone(), batch);
+                }
+            } else {
+                for item in items {
+                    self.send_queued(peer.clone(), vec![item]);
+                }
+            }
+        }
+    }
+
+    /// True when `peer` understands `SecurePayload::Batch` and isn't behind LoRa (where messages
+    /// stay one per packet train).
+    fn takes_batches(&self, peer: &str) -> bool {
+        self.routes.lock().is_ok_and(|r| {
+            !r.is_slow(peer) && r.info(peer).is_some_and(|i| crate::mesh::understands_batch(&i.app_version))
+        })
+    }
+
+    /// Sends queued messages to `peer`: one as `Chat`, several as one `Batch`.
+    fn send_queued(self: &Arc<Self>, peer: String, items: Vec<OutboxItem>) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let mut chats: Vec<BatchedChat> = items
+                .into_iter()
+                .map(|i| BatchedChat { message_id: i.message_id, sender_name: i.sender_name, text: i.text, ts: i.timestamp })
+                .collect();
+            let ids: Vec<String> = chats.iter().map(|c| c.message_id.clone()).collect();
+            let payload = match chats.len() {
+                1 => {
+                    let c = chats.remove(0);
+                    SecurePayload::Chat { message_id: c.message_id, sender_name: c.sender_name, text: c.text, ts: c.ts }
+                }
+                _ => SecurePayload::Batch { chats },
+            };
+            if me.send_secure(&peer, &payload).await.is_err() {
+                return;
+            }
+            for id in ids {
+                if let Ok(mut p) = me.pending_rtt.lock() {
+                    if p.len() >= MAX_PENDING_RTT {
+                        p.retain(|_, (_, at)| at.elapsed() < RTT_SAMPLE_MAX);
                     }
-                    if me.store.set_status(&item.message_id, DeliveryStatus::Sent, None) {
-                        me.handler.on_message_status(item.message_id, DeliveryStatus::Sent);
+                    if p.len() < MAX_PENDING_RTT {
+                        p.insert(id.clone(), (peer.clone(), Instant::now()));
                     }
                 }
-            });
-        }
+                if me.store.set_status(&id, DeliveryStatus::Sent, None) {
+                    me.handler.on_message_status(id, DeliveryStatus::Sent);
+                }
+            }
+        });
     }
 
     fn tick(self: &Arc<Self>) {
@@ -2506,5 +2598,55 @@ async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
         if let Some(len) = cipher.open(&header, seq, &mut buf[VOICE_HEADER..n]) {
             inner.audio.push_packet(seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
         }
+    }
+}
+
+/// Splits one peer's queued messages into batches of at most `MAX_BATCH` messages and
+/// `MAX_BATCH_BYTES` of text, keeping their order.
+fn batches(items: Vec<OutboxItem>) -> Vec<Vec<OutboxItem>> {
+    let mut out: Vec<Vec<OutboxItem>> = Vec::new();
+    let mut bytes = 0;
+    for item in items {
+        let size = item.text.len() + item.sender_name.len();
+        match out.last_mut() {
+            Some(cur) if cur.len() < MAX_BATCH && bytes + size <= MAX_BATCH_BYTES => {
+                bytes += size;
+                cur.push(item);
+            }
+            _ => {
+                bytes = size;
+                out.push(vec![item]);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn item(n: usize, len: usize) -> OutboxItem {
+        OutboxItem {
+            message_id: format!("m{n}"),
+            recipient_id: "b".into(),
+            sender_name: String::new(),
+            text: "x".repeat(len),
+            timestamp: n as u64,
+            attempts: 0,
+            last_attempt: 0,
+            queued_at: 0,
+        }
+    }
+
+    #[test]
+    fn queued_messages_split_by_count_and_size_in_order() {
+        let sizes: Vec<usize> = batches((0..40).map(|n| item(n, 10)).collect()).iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![16, 16, 8]);
+        // 4000-byte messages: six fit in 24 KB.
+        let big = batches((0..8).map(|n| item(n, 4000)).collect());
+        assert_eq!(big.iter().map(Vec::len).collect::<Vec<_>>(), vec![6, 2]);
+        let order: Vec<String> = big.into_iter().flatten().map(|i| i.message_id).collect();
+        assert_eq!(order, (0..8).map(|n| format!("m{n}")).collect::<Vec<_>>());
     }
 }

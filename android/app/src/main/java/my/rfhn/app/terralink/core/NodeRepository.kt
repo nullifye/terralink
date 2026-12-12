@@ -5,6 +5,7 @@ import android.util.Log
 import my.rfhn.app.terralink.audio.CallAudio
 import my.rfhn.app.terralink.audio.Ringback
 import my.rfhn.app.terralink.audio.Ringer
+import my.rfhn.app.terralink.net.NetworkWatch
 import my.rfhn.app.terralink.net.WifiDirect
 import my.rfhn.app.terralink.service.Notifications
 import kotlinx.coroutines.CoroutineScope
@@ -122,7 +123,11 @@ object NodeRepository {
 
     private var statsJob: Job? = null
     private var netJob: Job? = null
-    @Volatile private var advertisedMode: String? = null
+    /** A network change waiting out its debounce. */
+    private var netChange: Job? = null
+    private lateinit var networkWatch: NetworkWatch
+    /** The network last reported to the core (mode and address). */
+    @Volatile private var advertised: ConnectivityInfo? = null
     @Volatile private var battery: Pair<UByte, Boolean>? = null
     @Volatile private var sound: Pair<SoundMode, UByte>? = null
 
@@ -133,6 +138,7 @@ object NodeRepository {
         _beaconMode.value = runCatching { BeaconMode.valueOf(prefs.getString("beacon", "") ?: "") }
             .getOrDefault(BeaconMode.EMERGENCY)
         wifiDirect = WifiDirect(app) { refreshConnectivity() }
+        networkWatch = NetworkWatch(app) { networkChanged() }
         callAudio = CallAudio(app)
         ringer = Ringer(app)
     }
@@ -194,7 +200,7 @@ object NodeRepository {
         _identity.value = uniffi.terralink_core.localIdentity()
         _peers.value = uniffi.terralink_core.listPeers().associateBy { it.peerId }
         _running.value = true
-        advertisedMode = null
+        advertised = null
         battery?.let { (p, c) -> uniffi.terralink_core.setBatteryStatus(p, c) }
         sound?.let { (m, v) -> uniffi.terralink_core.setSoundStatus(m, v) }
         _trustedOnly.value = uniffi.terralink_core.getTrustedOnlyMode()
@@ -202,10 +208,12 @@ object NodeRepository {
         loadChannel(Channel.Emergency)
         netJob?.cancel()
         wifiDirect.refresh()
+        networkWatch.start()
+        // Changes arrive from NetworkWatch; this only catches what it misses.
         netJob = scope.launch {
             while (isActive) {
                 refreshConnectivity()
-                delay(10_000)
+                delay(60_000)
             }
         }
         return true
@@ -215,6 +223,8 @@ object NodeRepository {
     fun stopNode() {
         if (!_running.value) return
         netJob?.cancel()
+        netChange?.cancel()
+        networkWatch.stop()
         statsJob?.cancel()
         callAudio.stop()
         uniffi.terralink_core.stopNode()
@@ -223,12 +233,23 @@ object NodeRepository {
         _call.value = null
     }
 
+    /** From [NetworkWatch]: refresh once the burst of callbacks has settled. */
+    @Synchronized
+    private fun networkChanged() {
+        netChange?.cancel()
+        netChange = scope.launch {
+            delay(500)
+            refreshConnectivity()
+        }
+    }
+
     fun refreshConnectivity() {
         if (!::app.isInitialized) return
         val conn = Connectivity.current(wifiDirect.state.value, bluetoothLinksReady())
         _connectivity.value = conn
-        if (_running.value && conn.mode != advertisedMode) {
-            advertisedMode = conn.mode
+        // Mode or address: either change makes the core beacon fast for a while.
+        if (_running.value && conn != advertised) {
+            advertised = conn
             uniffi.terralink_core.setNetworkMode(conn.mode)
         }
     }

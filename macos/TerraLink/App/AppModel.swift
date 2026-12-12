@@ -86,6 +86,8 @@ final class AppModel: ObservableObject {
     /// The network path is expensive: macOS's sign of a phone's hotspot.
     private var onExpensivePath = false
     private var pathMonitor: NWPathMonitor?
+    /// A network change waiting out its debounce.
+    private var pendingRefresh: Task<Void, Never>?
     /// Bluetooth is on, so Bluetooth links can carry messages when no IP network is up.
     private var bluetoothOn = false
     /// Every peer seen before (trusted first, then most recent), including blocked ones.
@@ -112,7 +114,8 @@ final class AppModel: ObservableObject {
     private let ble = BleBeacon()
     private var battery: BatteryMonitor?
     private var sound: SoundMonitor?
-    private var advertisedMode: String?
+    /// The network last reported to the core (mode and address).
+    private var advertised: Connectivity?
     private let notifier = Notifier()
     private let ringback = Ringback()
     private var statsTimer: Timer?
@@ -228,7 +231,7 @@ final class AppModel: ObservableObject {
             setLinkDelegate(delegate: ble.links)
             setRadioDelegate(delegate: lora)
             lora.start()
-            advertisedMode = nil
+            advertised = nil
             battery = BatteryMonitor { pct, charging in setBatteryStatus(percent: pct, charging: charging) }
             battery?.start()
             sound = SoundMonitor { mode, volume in setSoundStatus(mode: mode, volumePercent: volume) }
@@ -236,16 +239,14 @@ final class AppModel: ObservableObject {
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 let expensive = path.isExpensive
-                Task { @MainActor in
-                    guard let self = self, self.onExpensivePath != expensive else { return }
-                    self.onExpensivePath = expensive
-                    self.refreshNetwork()
-                }
+                Task { @MainActor in self?.networkChanged(expensive: expensive) }
             }
             monitor.start(queue: DispatchQueue(label: "terralink.path"))
             pathMonitor = monitor
             refreshNetwork()
-            networkTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            // Changes arrive from the path monitor; this only catches what it misses (such as
+            // Internet Sharing's bridge coming up).
+            networkTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshNetwork() }
             }
         } catch {
@@ -278,6 +279,8 @@ final class AppModel: ObservableObject {
         networkTimer?.invalidate()
         pathMonitor?.cancel()
         pathMonitor = nil
+        pendingRefresh?.cancel()
+        pendingRefresh = nil
         battery?.stop()
         battery = nil
         sound?.stop()
@@ -289,11 +292,23 @@ final class AppModel: ObservableObject {
         isRunning = false
     }
 
+    /// The network path changed; interfaces settle over a moment, so refresh once they have.
+    private func networkChanged(expensive: Bool) {
+        onExpensivePath = expensive
+        pendingRefresh?.cancel()
+        pendingRefresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.refreshNetwork()
+        }
+    }
+
     private func refreshNetwork() {
         let c = Connectivity.current(bluetooth: bluetoothOn, expensive: onExpensivePath)
         if c != connectivity { connectivity = c }
-        if isRunning, c.mode != advertisedMode {
-            advertisedMode = c.mode
+        // Mode or address: either change makes the core beacon fast for a while.
+        if isRunning, c != advertised {
+            advertised = c
             setNetworkMode(mode: c.mode)
         }
         if let id = identity {

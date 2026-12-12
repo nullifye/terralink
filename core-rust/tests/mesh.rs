@@ -925,3 +925,39 @@ fn a_stopping_neighbour_leaves_at_once() {
     d.stop();
     wait_until("C drops D after a refused reconnect", Duration::from_secs(5), || !sees(&c, &did));
 }
+
+/// Queues `n` messages from A to B before they know each other, then connects them and waits until
+/// all arrive and turn Delivered. Returns the ids in sending order and in arrival order.
+fn deliver_queued(a: &Node, ra: &Recorder, b: &Node, rb: &Recorder, n: usize) -> (Vec<String>, Vec<String>) {
+    let sent: Vec<String> = (0..n).map(|i| a.send_direct_message(b.peer_id(), &format!("queued {i}")).unwrap()).collect();
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("B receives every queued message", Duration::from_secs(15), || rb.messages.lock().unwrap().len() == n);
+    wait_until("A sees every message Delivered", Duration::from_secs(15), || {
+        let st = ra.statuses.lock().unwrap();
+        sent.iter().all(|id| st.iter().any(|(m, s)| m == id && *s == DeliveryStatus::Delivered))
+    });
+    let arrived = rb.messages.lock().unwrap().iter().map(|m| m.message_id.clone()).collect();
+    (sent, arrived)
+}
+
+#[test]
+fn queued_messages_go_together_to_newer_peers() {
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().into_owned();
+    // On 0.5.3 they travel as one batch, so they also arrive in the order they were written.
+    let (a, ra) = start_in("Alpha", &tmp("Alpha"), 0, "0.5.3");
+    let (b, rb) = start_in("Bravo", &tmp("Bravo"), 0, "0.5.3");
+    let (sent, arrived) = deliver_queued(&a, &ra, &b, &rb, 8);
+    assert_eq!(arrived, sent, "a batch keeps its order");
+    a.stop();
+    b.stop();
+
+    // An older peer still gets them one by one.
+    let (c, rc) = start_in("Charlie", &tmp("Charlie"), 0, "0.5.3");
+    let (d, rd) = start_in("Delta", &tmp("Delta"), 0, "0.5.2");
+    let (mut sent, mut arrived) = deliver_queued(&c, &rc, &d, &rd, 8);
+    sent.sort();
+    arrived.sort();
+    assert_eq!(arrived, sent);
+    c.stop();
+    d.stop();
+}

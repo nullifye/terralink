@@ -14,7 +14,7 @@ use std::{
     collections::HashSet,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::UdpSocket,
@@ -24,6 +24,45 @@ use tokio::{
 pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 44, 60);
 pub const DISCOVERY_PORT: u16 = 44600;
 const BEACON_VERSION: u8 = 1;
+/// During a burst, beacons go out this often.
+const BURST_GAP: Duration = Duration::from_secs(2);
+/// A burst lasts this long.
+const BURST_FOR: Duration = Duration::from_secs(30);
+/// A new neighbour starts a burst at most this often, so a busy room doesn't keep us fast.
+const PEER_BURST_GAP: Duration = Duration::from_secs(60);
+
+/// Fast beacons for a while after the network changes or a neighbour appears, so others hear us
+/// at once; then back to the chosen interval. The beacon still advertises the chosen interval,
+/// so peers' expiry times don't change.
+#[derive(Default)]
+pub(crate) struct BeaconBurst {
+    until: Option<std::time::Instant>,
+    last_peer: Option<std::time::Instant>,
+}
+
+impl BeaconBurst {
+    pub(crate) fn start(&mut self, now: std::time::Instant) {
+        self.until = Some(now + BURST_FOR);
+    }
+
+    /// A new neighbour appeared. True when that started a burst.
+    pub(crate) fn peer_appeared(&mut self, now: std::time::Instant) -> bool {
+        if self.last_peer.is_some_and(|t| now.saturating_duration_since(t) < PEER_BURST_GAP) {
+            return false;
+        }
+        self.last_peer = Some(now);
+        self.start(now);
+        true
+    }
+
+    /// Time until the next beacon.
+    pub(crate) fn gap(&self, interval: Duration, now: std::time::Instant) -> Duration {
+        match self.until {
+            Some(until) if now < until => BURST_GAP.min(interval),
+            _ => interval,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Beacon {
@@ -117,14 +156,20 @@ pub async fn run(inner: Arc<Inner>) {
     let mut interval_rx = inner.interval_watch();
     let mut buf = [0u8; 1024];
     let mut next = Instant::now();
+    let mut last_ips: Option<HashSet<Ipv4Addr>> = None;
 
     loop {
         tokio::select! {
             _ = sleep_until(next) => {
-                next = Instant::now() + inner.beacon_interval();
+                let ifaces = ipv4_interfaces();
+                let ips: HashSet<Ipv4Addr> = ifaces.iter().map(|i| i.ip).collect();
+                if last_ips.as_ref().is_some_and(|l| *l != ips) {
+                    inner.start_burst();
+                }
+                last_ips = Some(ips);
+                next = Instant::now() + inner.next_beacon_gap();
                 // Rebuilt each time: name, battery and network mode change at runtime.
                 let Some(payload) = beacon_payload(&inner) else { continue };
-                let ifaces = ipv4_interfaces();
                 for i in &ifaces {
                     if joined.insert(i.ip) {
                         let _ = socket.join_multicast_v4(MULTICAST_ADDR, i.ip);
@@ -147,6 +192,7 @@ pub async fn run(inner: Arc<Inner>) {
                 if r.is_err() { return; }
                 next = Instant::now();
             }
+            _ = inner.beacon_kick.notified() => next = Instant::now(),
             r = socket.recv_from(&mut buf) => {
                 if let Ok((n, src)) = r {
                     if let Ok(b) = rmp_serde::from_slice::<Beacon>(&buf[..n]) {
@@ -157,5 +203,38 @@ pub async fn run(inner: Arc<Inner>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_burst_beacons_fast_then_falls_back_to_the_interval() {
+        let t0 = Instant::now();
+        let mut b = BeaconBurst::default();
+        let eco = Duration::from_secs(30);
+        assert_eq!(b.gap(eco, t0), eco);
+        b.start(t0);
+        assert_eq!(b.gap(eco, t0 + Duration::from_secs(29)), BURST_GAP);
+        assert_eq!(b.gap(eco, t0 + BURST_FOR), eco);
+        // Never slower than a faster chosen interval.
+        b.start(t0);
+        assert_eq!(b.gap(Duration::from_secs(1), t0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn new_neighbours_start_a_burst_at_most_once_a_minute() {
+        let t0 = Instant::now();
+        let mut b = BeaconBurst::default();
+        assert!(b.peer_appeared(t0));
+        assert!(!b.peer_appeared(t0 + Duration::from_secs(59)));
+        assert_eq!(b.gap(Duration::from_secs(30), t0 + Duration::from_secs(40)), Duration::from_secs(30));
+        assert!(b.peer_appeared(t0 + PEER_BURST_GAP));
+        // A network change still starts one inside that minute.
+        b.start(t0 + Duration::from_secs(70));
+        assert_eq!(b.gap(Duration::from_secs(30), t0 + Duration::from_secs(71)), BURST_GAP);
     }
 }

@@ -288,6 +288,22 @@ pub fn understands_bye(app: &str) -> bool {
     app_at_least(app, V0_5_2)
 }
 
+/// From 0.5.3 several queued messages travel in one `SecurePayload::Batch`, answered by `Acks`.
+const V0_5_3: (u32, u32, u32) = (0, 5, 3);
+
+pub fn understands_batch(app: &str) -> bool {
+    app_at_least(app, V0_5_3)
+}
+
+/// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BatchedChat {
+    pub message_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub ts: u64,
+}
+
 /// Plaintext carried inside `Body::Secure`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SecurePayload {
@@ -301,6 +317,14 @@ pub enum SecurePayload {
         message_id: String,
     },
     Signal(CallSignal),
+    /// Queued messages sent together (0.5.3+; older builds drop unknown payloads).
+    Batch {
+        chats: Vec<BatchedChat>,
+    },
+    /// Receipts for a `Batch`.
+    Acks {
+        message_ids: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
