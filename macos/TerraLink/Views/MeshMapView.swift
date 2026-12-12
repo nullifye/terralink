@@ -110,9 +110,9 @@ private struct MeshGeometry {
         var pts: [String: CGPoint] = [:]
         var beside = Set<String>()
         for n in nodes {
-            if abs(sin(n.angle * .pi / 180)) > 0.6 { beside.insert(n.peer.peerId) }
+            let a = CGFloat(n.angle * .pi / 180)
+            if abs(sin(a)) > 0.6 { beside.insert(n.peer.peerId) }
             let r = outer * MeshLayout.ringFraction(n.ring, of: rings)
-            let a = n.angle * .pi / 180
             pts[n.peer.peerId] = CGPoint(x: center.x + cos(a) * r, y: center.y + sin(a) * r)
         }
         points = pts
@@ -247,7 +247,7 @@ private struct MeshBackdrop: View {
                 let r = g.outer * MeshLayout.ringFraction(ring, of: g.rings)
                 ctx.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
                            with: .color(Color(nsColor: .separatorColor)), lineWidth: 1)
-                let a = -38.0 * .pi / 180
+                let a: CGFloat = -38 * .pi / 180
                 let label = ring == 1 ? "1 hop" : "\(ring) hops"
                 ctx.draw(Text(label).font(.system(size: 10)).foregroundColor(.secondary),
                          at: CGPoint(x: c.x + cos(a) * r + 4, y: c.y + sin(a) * r - 4), anchor: .bottomLeading)
@@ -262,7 +262,7 @@ private struct MeshBackdrop: View {
                     .init(color: Color.accentColor.opacity(0.16), location: 1),
                 ])
                 ctx.fill(disc, with: .conicGradient(gradient, center: c, angle: .degrees(s)))
-                let a = s * .pi / 180
+                let a = CGFloat(s * .pi / 180)
                 var edge = Path()
                 edge.move(to: c)
                 edge.addLine(to: CGPoint(x: c.x + cos(a) * g.outer, y: c.y + sin(a) * g.outer))
@@ -283,10 +283,11 @@ private struct MeshBackdrop: View {
             if let s = sweep {
                 for n in nodes {
                     guard let p = g.points[n.peer.peerId] else { continue }
-                    let since = ((s - n.angle).truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 360
-                    let k = pow(1 - since, 3)
+                    let turn: Double = (s - n.angle).truncatingRemainder(dividingBy: 360) + 360
+                    let since: Double = turn.truncatingRemainder(dividingBy: 360) / 360
+                    let k: Double = pow(1 - since, 3)
                     guard k > 0.02 else { continue }
-                    let r = MeshGeometry.nodeRadius + 3 + 14 * (1 - k)
+                    let r: CGFloat = MeshGeometry.nodeRadius + 3 + 14 * CGFloat(1 - k)
                     ctx.stroke(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
                                with: .color(MeshLayout.color(n.peer).opacity(0.55 * k)), lineWidth: 2)
                 }
