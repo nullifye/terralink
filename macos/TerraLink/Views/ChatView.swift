@@ -159,14 +159,42 @@ struct MessageBubble: View {
             }
             .font(.caption2)
             .foregroundColor(.secondary)
-            Text(message.text)
-                .textSelection(.enabled)
+            let linked = MessageLinks.detect(message.text)
+            bubbleText(linked)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .background(message.isOutgoing ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
                 .cornerRadius(10)
+                .contextMenu {
+                    Button {
+                        MessageLinks.copy(message.text)
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                    // One entry per link (up to 3), e.g. "Copy Phone Number (+60 12-345 6789)".
+                    ForEach(linked.links.prefix(3), id: \.url) { link in
+                        Button {
+                            MessageLinks.copy(link.value)
+                        } label: {
+                            Label("\(link.kind.copyLabel) (\(link.value))", systemImage: link.kind.symbol)
+                        }
+                    }
+                }
         }
         .frame(maxWidth: .infinity, alignment: message.isOutgoing ? .trailing : .leading)
+    }
+}
+
+extension MessageBubble {
+    /// Links open on click. Selectable text can swallow link clicks on macOS, so messages with links rely
+    /// on the context menu for copying instead.
+    @ViewBuilder
+    func bubbleText(_ linked: MessageLinks.Result) -> some View {
+        if linked.links.isEmpty {
+            Text(message.text).textSelection(.enabled)
+        } else {
+            Text(linked.text)
+        }
     }
 }
 

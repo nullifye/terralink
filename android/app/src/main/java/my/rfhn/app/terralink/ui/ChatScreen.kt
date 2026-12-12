@@ -3,6 +3,15 @@ package my.rfhn.app.terralink.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -56,6 +65,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -237,9 +247,15 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
 
 private val timeFmt: DateFormat = DateFormat.getTimeInstance(DateFormat.SHORT)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(m: ChatMessage, showSender: Boolean) {
     val mine = m.isOutgoing
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    var menu by remember { mutableStateOf(false) }
+    val linkColor = if (mine) tl.text else tl.accent
+    val linked = remember(m.text, linkColor) { linkify(m.text, linkColor) { openLink(ctx, it) } }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -257,14 +273,52 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean) {
             }
             if (mine) StatusMark(m.status)
         }
-        Box(
-            Modifier.widthIn(max = 300.dp).clip(RoundedCornerShape(14.dp))
-                .background(if (mine) tl.accent.copy(alpha = 0.22f) else tl.secondary.copy(alpha = 0.16f))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            Text(m.text, color = tl.text, fontSize = 16.sp)
+        // Long-press for the message menu (Copy).
+        Box {
+            Box(
+                Modifier.widthIn(max = 300.dp).clip(RoundedCornerShape(14.dp))
+                    .background(if (mine) tl.accent.copy(alpha = 0.22f) else tl.secondary.copy(alpha = 0.16f))
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            menu = true
+                        },
+                        onLongClickLabel = "Message options",
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text(linked.text, color = tl.text, fontSize = 16.sp)
+            }
+            IosMenu(
+                expanded = menu,
+                onDismiss = { menu = false },
+                items = buildList {
+                    add(
+                        IosMenuItem("Copy", icon = Icons.Filled.ContentCopy) {
+                            menu = false
+                            copyToClipboard(ctx, m.text)
+                        },
+                    )
+                    // One entry per link (up to 3), e.g. "Copy Phone Number" with the number underneath.
+                    linked.links.distinctBy { it.uri }.take(3).forEach { link ->
+                        add(
+                            IosMenuItem(link.kind.copyLabel, subtitle = link.value, icon = Icons.Filled.ContentCopy) {
+                                menu = false
+                                copyToClipboard(ctx, link.value)
+                            },
+                        )
+                    }
+                },
+            )
         }
     }
+}
+
+private fun copyToClipboard(ctx: android.content.Context, text: String) {
+    ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("TerraLink message", text))
+    // Android 13+ shows its own "Copied" confirmation.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
 }
 
 /** Centered system-style row for a call event (completed, declined, missed …). */
