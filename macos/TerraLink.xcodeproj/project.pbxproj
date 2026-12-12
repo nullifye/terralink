@@ -28,6 +28,7 @@
 		C449861DAD5772CF412B2358 /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2DFE05B115FBDE8857BB5B6 /* CallView.swift */; };
 		D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */; };
 		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
+		F8A1E2783E335C9BF170254E /* MeshMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -55,6 +56,7 @@
 		DE4F75610BE153C206DCA206 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
 		E325387BC1A043695C613549 /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
 		F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerTelemetry.swift; sourceTree = "<group>"; };
+		FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeshMapView.swift; sourceTree = "<group>"; };
 		FEE5CC2B44F4033473AEFBF4 /* terralink_core.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = terralink_core.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -120,6 +122,7 @@
 				B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */,
 				6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */,
 				DE4F75610BE153C206DCA206 /* MainView.swift */,
+				FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */,
 				1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */,
 				41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */,
 				BB4B11BFBE5D80ADC8AEDF80 /* PeerInfoView.swift */,
@@ -279,6 +282,7 @@
 				A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */,
 				6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */,
 				8F19676EB599635DDCA9D4F9 /* MainView.swift in Sources */,
+				F8A1E2783E335C9BF170254E /* MeshMapView.swift in Sources */,
 				85A6C1E761156A4A41D9A191 /* MessageLinks.swift in Sources */,
 				0CC1C5527D4FC3CD6AE518B6 /* Notifier.swift in Sources */,
 				6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */,
@@ -422,7 +426,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -433,7 +437,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.4.4;
+				MARKETING_VERSION = 0.4.5;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;
 				PRODUCT_NAME = TerraLink;
@@ -451,7 +455,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -463,7 +467,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.4.4;
+				MARKETING_VERSION = 0.4.5;
 				ONLY_ACTIVE_ARCH = NO;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;

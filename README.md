@@ -112,6 +112,21 @@ publishes the release, and the apps find it on their next check.
   and port 45001.
 - Voice calls need a direct (1-hop) link. Text messages travel up to 5 hops.
 
+## Mesh map
+
+A sonar-style view of who is reachable and how. On Android, switch Nearby from list to map with the toggle beside its
+heading. On the Mac, the map fills the right-hand pane whenever no chat is open; *Mesh Map* in the sidebar returns
+to it.
+
+- You sit in the middle, with one ring per hop count. Green peers are direct; orange peers are reached through
+  relays. Tap or click a peer to open the chat.
+- The dotted lines are the routes messages actually take: each peer is joined to the node just before it on its
+  path. The map shows each peer's single best route, so a mesh with loops is drawn as a tree.
+- From 0.4.5, mesh announces carry that "node before" (`AnnouncedPeer::parent`). It is sent only to peers on 0.4.5
+  or later, which can decode it. Older peers get the old frame layout, so mixed versions keep routing. Peers that
+  can't report the full path are joined to their next hop instead.
+- The sweep stops when the system's reduce-motion setting is on (Android: *Remove animations*).
+
 ## Peer telemetry
 
 Tap a chat header (or click it on the Mac) to open the peer info screen.

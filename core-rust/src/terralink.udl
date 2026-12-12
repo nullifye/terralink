@@ -89,6 +89,7 @@ dictionary PeerInfo {
     string ip_address;   // empty for peers reached via relays
     u16 port;
     u8 hop_count;        // 1 = direct
+    string route_parent; // peer just before this one on its route; empty = direct
     u64 last_seen_epoch;
     u64 first_seen_epoch; // when this node first saw the peer (this run)
     string device_brand;

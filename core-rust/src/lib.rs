@@ -71,6 +71,8 @@ pub struct PeerInfo {
     pub ip_address: String,
     pub port: u16,
     pub hop_count: u8,
+    /// The peer just before this one on its route (empty = direct neighbour).
+    pub route_parent: String,
     pub last_seen_epoch: u64,
     pub first_seen_epoch: u64,
     pub device_brand: String,

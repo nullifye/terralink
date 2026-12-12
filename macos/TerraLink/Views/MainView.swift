@@ -50,9 +50,7 @@ struct MainView: View {
         if let sel = model.selection {
             ChatView(channel: sel)
         } else {
-            Text("Select a channel or a nearby peer")
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            MeshMapView()
         }
     }
 }
@@ -88,14 +86,30 @@ struct ConnectivityBadge: View {
     }
 }
 
+/// A sidebar row: the mesh map (shown whenever no chat is open) or a chat channel.
+enum SidebarItem: Hashable {
+    case map
+    case channel(Channel)
+}
+
 struct RadarSidebar: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showAddPeer: Bool
     @State private var showRename = false
     @State private var showAllKnown = false
 
+    /// The map is "no chat selected", so it needs no state of its own.
+    private var selection: Binding<SidebarItem?> {
+        Binding(
+            get: { model.selection.map(SidebarItem.channel) ?? .map },
+            set: { item in
+                if case .channel(let c) = item { model.selection = c } else { model.selection = nil }
+            }
+        )
+    }
+
     var body: some View {
-        List(selection: $model.selection) {
+        List(selection: selection) {
             Section("Pinned") {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
@@ -107,7 +121,17 @@ struct RadarSidebar: View {
                     UnreadBadge(count: model.unread[Channel.emergency.key] ?? 0, color: .red, inverted: model.selection == .emergency)
                 }
                 .padding(.vertical, 3)
-                .tag(Channel.emergency)
+                .tag(SidebarItem.channel(.emergency))
+                HStack {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .foregroundColor(model.selection == nil ? .primary : .accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mesh Map").font(.headline)
+                        Text("Who's reachable and how").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .padding(.vertical, 3)
+                .tag(SidebarItem.map)
             }
 
             Section("Nearby (\(model.peers.count))") {
@@ -122,7 +146,7 @@ struct RadarSidebar: View {
                 }
                 ForEach(model.sortedPeers, id: \.peerId) { peer in
                     PeerRow(peer: peer)
-                        .tag(Channel.peer(peer.peerId))
+                        .tag(SidebarItem.channel(.peer(peer.peerId)))
                         .contextMenu { PeerTrustMenu(peerId: peer.peerId) }
                 }
             }
@@ -132,7 +156,7 @@ struct RadarSidebar: View {
                 Section("Known Devices (\(offline.count))") {
                     ForEach(showAllKnown ? offline : Array(offline.prefix(8)), id: \.peerId) { k in
                         KnownPeerRow(record: k)
-                            .tag(Channel.peer(k.peerId))
+                            .tag(SidebarItem.channel(.peer(k.peerId)))
                             .contextMenu { PeerTrustMenu(peerId: k.peerId) }
                     }
                     if offline.count > 8 {

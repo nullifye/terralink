@@ -24,12 +24,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalContext
+import android.content.Context
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Eco
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Smartphone
@@ -88,6 +92,8 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
     val identity by NodeRepository.identity.collectAsStateWithLifecycle()
     val call by NodeRepository.call.collectAsStateWithLifecycle()
     var showAdd by remember { mutableStateOf(false) }
+    val prefs = LocalContext.current.getSharedPreferences("terralink", Context.MODE_PRIVATE)
+    var showMap by remember { mutableStateOf(prefs.getBoolean(MAP_PREF, false)) }
 
     val sorted = peers.values.sortedWith(compareBy<PeerInfo>({ it.hopCount.toInt() }, { it.displayName.lowercase() }))
 
@@ -136,8 +142,19 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
                 }
             }
             item {
-                SectionHeader("Nearby (${peers.size})")
-                GroupCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { SectionHeader("Nearby (${peers.size})") }
+                    NearbyViewToggle(showMap, Modifier.padding(end = 24.dp, top = 14.dp)) {
+                        showMap = it
+                        prefs.edit().putBoolean(MAP_PREF, it).apply()
+                    }
+                }
+                if (showMap) {
+                    GroupCard {
+                        MeshMap(peers.values, unread, onOpen = { onOpen(Channel.Peer(it)) }, Modifier.padding(6.dp))
+                    }
+                    SectionFooter("Dotted lines show the route messages take. Tap a peer to chat.")
+                } else GroupCard {
                     if (sorted.isEmpty()) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = tl.secondary)
@@ -167,6 +184,26 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
     }
 
     if (showAdd) AddPeerDialog { showAdd = false }
+}
+
+private const val MAP_PREF = "nearby_map"
+
+/** List / map switch for the Nearby section. */
+@Composable
+private fun NearbyViewToggle(showMap: Boolean, modifier: Modifier = Modifier, onChange: (Boolean) -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(50)).background(tl.card2).padding(2.dp)) {
+        listOf(false to Icons.AutoMirrored.Filled.List, true to MeshIcon).forEach { (map, icon) ->
+            val selected = map == showMap
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(if (selected) tl.card else Color.Transparent)
+                    .selectable(selected = selected, role = Role.Tab) { onChange(map) }
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Icon(icon, if (map) "Map view" else "List view", tint = if (selected) tl.accent else tl.secondary, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
 }
 
 @Composable
@@ -217,7 +254,7 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                 .padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(if (direct) Icons.Filled.Sensors else Icons.Filled.Hub, if (direct) tl.green else tl.orange)
+            IconTile(if (direct) Icons.Filled.Sensors else MeshIcon, if (direct) tl.green else tl.orange)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

@@ -24,6 +24,9 @@ const MAX_META_CHARS: usize = 48;
 pub const RSSI_STALE: Duration = Duration::from_secs(30);
 /// Minimum spacing between RSSI-driven UI updates for one peer.
 const RSSI_EMIT_INTERVAL: Duration = Duration::from_secs(2);
+/// First app version that accepts `AnnouncedPeer::parent`. Older builds reject the longer
+/// array, so they are sent the old layout.
+const ROUTE_PARENT_SINCE: (u32, u32, u32) = (0, 4, 5);
 
 /// One frame on a TCP link.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -179,6 +182,22 @@ pub struct AnnouncedPeer {
     pub meta: DeviceMeta,
     #[serde(default)]
     pub status: PeerStatus,
+    /// The node just before `id` on the sender's route; empty when `id` is the sender's own
+    /// neighbour or the route is unknown. Must stay the last field: it is left off the wire
+    /// when empty, and never sent to builds older than `ROUTE_PARENT_SINCE`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+}
+
+/// True when a peer running app version `app` ("0.4.5", "1.2") understands
+/// `AnnouncedPeer::parent`. Empty or unparsable versions count as old.
+pub fn supports_route_parent(app: &str) -> bool {
+    let mut parts = app.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty());
+    let mut next = || parts.next().and_then(|n| n.parse::<u32>().ok());
+    match next() {
+        Some(major) => (major, next().unwrap_or(0), next().unwrap_or(0)) >= ROUTE_PARENT_SINCE,
+        None => false,
+    }
 }
 
 /// Plaintext carried inside `Body::Secure`.
@@ -259,6 +278,8 @@ struct PeerEntry {
     addr: Option<SocketAddr>,
     /// Next-hop neighbour for routed peers (`None` = direct).
     via: Option<String>,
+    /// Node just before this peer on the route, when the next hop told us (routed peers only).
+    parent: Option<String>,
     hops: u8,
     last_seen: Instant,
     last_seen_epoch: u64,
@@ -281,6 +302,7 @@ impl PeerEntry {
             name,
             addr,
             via,
+            parent: None,
             hops,
             last_seen: now,
             last_seen_epoch: epoch,
@@ -334,6 +356,7 @@ impl RoutingTable {
             ip_address: ip,
             port,
             hop_count: e.hops,
+            route_parent: self.route_parent(e),
             last_seen_epoch: e.last_seen_epoch,
             first_seen_epoch: e.first_seen_epoch,
             device_brand: e.meta.brand.clone(),
@@ -360,6 +383,17 @@ impl RoutingTable {
             e.rssi_emitted_at = Some(now);
         }
         self.info_at(id, now)
+    }
+
+    /// The node just before `e` on its route: the reported parent while it is still a closer
+    /// peer we know (so the chain always ends at a direct neighbour), else the next hop.
+    fn route_parent(&self, e: &PeerEntry) -> String {
+        let Some(via) = &e.via else { return String::new() };
+        e.parent
+            .as_ref()
+            .filter(|p| self.peers.get(p.as_str()).is_some_and(|pe| pe.hops < e.hops))
+            .unwrap_or(via)
+            .clone()
     }
 
     /// Direct neighbours and all reachable peers (self-reported in our status).
@@ -493,6 +527,7 @@ impl RoutingTable {
                 // Previously relayed peer is now a direct neighbour: keep its history fields.
                 e.addr = Some(addr);
                 e.via = None;
+                e.parent = None;
                 e.hops = 1;
                 e.name = name;
                 e.meta = meta;
@@ -553,16 +588,27 @@ impl RoutingTable {
             let name = clean_name(&p.name);
             let meta = p.meta.sanitized();
             let status = p.status.sanitized();
+            // The announcer's own neighbours hang off the announcer; deeper peers off the
+            // node it named (unknown from older builds).
+            let parent = if p.hops <= 1 {
+                Some(via.to_string())
+            } else {
+                Some(p.parent.as_str())
+                    .filter(|q| valid_peer_id(q) && *q != self.local_id && *q != p.id)
+                    .map(str::to_string)
+            };
             match self.peers.get_mut(&p.id) {
                 Some(e) if e.via.is_none() => {}
                 Some(e) => {
                     if e.via.as_deref() == Some(via) || hops < e.hops {
                         let changed = e.hops != hops
                             || e.via.as_deref() != Some(via)
+                            || e.parent != parent
                             || e.name != name
                             || e.meta != meta
                             || e.status != status;
                         e.via = Some(via.to_string());
+                        e.parent = parent;
                         e.hops = hops;
                         e.name = name;
                         e.meta = meta;
@@ -576,6 +622,7 @@ impl RoutingTable {
                 }
                 None => {
                     let mut e = PeerEntry::new(name, None, Some(via.to_string()), hops, now, epoch);
+                    e.parent = parent;
                     e.meta = meta;
                     e.status = status;
                     self.peers.insert(p.id.clone(), e);
@@ -647,6 +694,7 @@ impl RoutingTable {
 
     /// Distance vector for `neighbor`, with split horizon (routes learned from it are omitted).
     pub fn announce_for(&self, neighbor: &str) -> Vec<AnnouncedPeer> {
+        let with_parent = self.peers.get(neighbor).is_some_and(|n| supports_route_parent(&n.meta.app));
         let mut v: Vec<AnnouncedPeer> = self
             .peers
             .iter()
@@ -657,6 +705,13 @@ impl RoutingTable {
                 hops: e.hops,
                 meta: e.meta.clone(),
                 status: e.status.clone(),
+                // Only what we actually know: a 2-hop peer's parent is its next hop; deeper
+                // ones need the parent our next hop reported (the next-hop fallback is a guess).
+                parent: match (&e.via, &e.parent) {
+                    (Some(v), _) if with_parent && e.hops == 2 => v.clone(),
+                    (Some(_), Some(p)) if with_parent => p.clone(),
+                    _ => String::new(),
+                },
             })
             .collect();
         v.sort_by_key(|p| p.hops);
@@ -801,6 +856,90 @@ mod tests {
         let bytes = rmp_serde::to_vec(&vec![OldAp { id: pid('c'), name: "C".into(), hops: 1 }]).unwrap();
         let l: Vec<AnnouncedPeer> = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(l[0].status.battery, 255);
+    }
+
+    #[test]
+    fn route_parent_version_gate() {
+        for v in ["0.4.5", "0.4.10", "0.5", "1.0.0", "v0.4.5", "0.4.5-debug"] {
+            assert!(supports_route_parent(v), "{v}");
+        }
+        for v in ["", "0.4.4", "0.3.9", "dev"] {
+            assert!(!supports_route_parent(v), "{v}");
+        }
+    }
+
+    fn with_app(t: &mut RoutingTable, id: &str, app: &str, a: SocketAddr, now: Instant) {
+        let meta = DeviceMeta { app: app.into(), ..Default::default() };
+        t.upsert_direct(id, "N", &meta, &PeerStatus::default(), a, now);
+    }
+
+    #[test]
+    fn route_parents_rebuild_the_path() {
+        // A — B — C — D — E in a line, seen from A.
+        let (a, b, c, d, e) = (pid('a'), pid('b'), pid('c'), pid('d'), pid('e'));
+        let now = Instant::now();
+        // C's view: D direct, E behind D.
+        let mut tc = RoutingTable::new(&c);
+        with_app(&mut tc, &b, "0.4.5", addr(2), now);
+        with_app(&mut tc, &d, "0.4.5", addr(4), now);
+        tc.apply_announce(&d, &[ap(&e, "E", 1)], None, now);
+        // B's view, from C's announce.
+        let mut tb = RoutingTable::new(&b);
+        with_app(&mut tb, &a, "0.4.5", addr(1), now);
+        with_app(&mut tb, &c, "0.4.5", addr(3), now);
+        tb.apply_announce(&c, &tc.announce_for(&b), None, now);
+        assert_eq!(tb.info(&e).unwrap().route_parent, d);
+        // A's view, from B's announce.
+        let mut ta = RoutingTable::new(&a);
+        with_app(&mut ta, &b, "0.4.5", addr(2), now);
+        ta.apply_announce(&b, &tb.announce_for(&a), None, now);
+        let parent = |id: &str| ta.info(id).unwrap().route_parent;
+        assert_eq!(parent(&b), "");
+        assert_eq!(parent(&c), b);
+        assert_eq!(parent(&d), c);
+        assert_eq!(parent(&e), d);
+        assert_eq!(ta.info(&e).unwrap().hop_count, 4);
+    }
+
+    #[test]
+    fn route_parent_falls_back_to_next_hop() {
+        let (a, b, c, d, x) = (pid('a'), pid('b'), pid('c'), pid('d'), pid('9'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        with_app(&mut t, &b, "0.4.4", addr(2), now);
+        // An old announcer names no parent; a bogus one names a peer we don't know.
+        let mut far = ap(&d, "D", 2);
+        far.parent = x.clone();
+        t.apply_announce(&b, &[ap(&c, "C", 2), far], None, now);
+        assert_eq!(t.info(&c).unwrap().route_parent, b);
+        assert_eq!(t.info(&d).unwrap().route_parent, b);
+    }
+
+    #[test]
+    fn old_neighbours_get_the_old_announce_layout() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldAp {
+            id: String,
+            name: String,
+            hops: u8,
+            meta: DeviceMeta,
+            status: PeerStatus,
+        }
+        let (a, b, c, d, e) = (pid('a'), pid('b'), pid('c'), pid('d'), pid('e'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        with_app(&mut t, &b, "0.4.4", addr(2), now);
+        with_app(&mut t, &c, "0.4.5", addr(3), now);
+        with_app(&mut t, &d, "0.4.5", addr(4), now);
+        t.apply_announce(&d, &[ap(&e, "E", 1)], None, now);
+        // 0.4.4 decodes what we send it; 0.4.5 also gets E's parent.
+        let old = rmp_serde::to_vec(&t.announce_for(&b)).unwrap();
+        let decoded: Vec<OldAp> = rmp_serde::from_slice(&old).expect("0.4.4 layout");
+        assert!(decoded.iter().any(|p| p.id == e));
+        let new: Vec<AnnouncedPeer> = rmp_serde::from_slice(&rmp_serde::to_vec(&t.announce_for(&c)).unwrap()).unwrap();
+        assert_eq!(new.iter().find(|p| p.id == e).unwrap().parent, d);
+        assert!(new.iter().filter(|p| p.hops == 1).all(|p| p.parent.is_empty()));
     }
 
     #[test]
