@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import Network
 import SwiftUI
 
 enum Channel: Hashable {
@@ -81,7 +82,10 @@ final class AppModel: ObservableObject {
     @Published var muted = false {
         didSet { setMicMuted(muted: muted) }
     }
-    @Published private(set) var connectivity = Connectivity.current(bluetooth: false)
+    @Published private(set) var connectivity = Connectivity.current(bluetooth: false, expensive: false)
+    /// The network path is expensive: macOS's sign of a phone's hotspot.
+    private var onExpensivePath = false
+    private var pathMonitor: NWPathMonitor?
     /// Bluetooth is on, so Bluetooth links can carry messages when no IP network is up.
     private var bluetoothOn = false
     /// Every peer seen before (trusted first, then most recent), including blocked ones.
@@ -229,6 +233,17 @@ final class AppModel: ObservableObject {
             battery?.start()
             sound = SoundMonitor { mode, volume in setSoundStatus(mode: mode, volumePercent: volume) }
             sound?.start()
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let expensive = path.isExpensive
+                Task { @MainActor in
+                    guard let self = self, self.onExpensivePath != expensive else { return }
+                    self.onExpensivePath = expensive
+                    self.refreshNetwork()
+                }
+            }
+            monitor.start(queue: DispatchQueue(label: "terralink.path"))
+            pathMonitor = monitor
             refreshNetwork()
             networkTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshNetwork() }
@@ -261,6 +276,8 @@ final class AppModel: ObservableObject {
         guard isRunning else { return }
         statsTimer?.invalidate()
         networkTimer?.invalidate()
+        pathMonitor?.cancel()
+        pathMonitor = nil
         battery?.stop()
         battery = nil
         sound?.stop()
@@ -273,7 +290,7 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshNetwork() {
-        let c = Connectivity.current(bluetooth: bluetoothOn)
+        let c = Connectivity.current(bluetooth: bluetoothOn, expensive: onExpensivePath)
         if c != connectivity { connectivity = c }
         if isRunning, c.mode != advertisedMode {
             advertisedMode = c.mode
@@ -580,15 +597,27 @@ struct Connectivity: Equatable {
     /// Shown when no IP network is up but Bluetooth links can still carry messages.
     static let bluetoothOnly = "Bluetooth only"
 
-    static func current(bluetooth: Bool) -> Connectivity {
-        let ifs = networkInterfaces().filter { !$0.name.hasPrefix("utun") && !$0.name.hasPrefix("bridge") }
+    /// Shown while this Mac shares its connection over Wi-Fi (Internet Sharing).
+    static let internetSharing = "Internet Sharing · host"
+
+    /// `expensive`: the network path is expensive, which macOS reports on a phone's hotspot.
+    static func current(bluetooth: Bool, expensive: Bool) -> Connectivity {
+        let all = networkInterfaces().filter { !$0.name.hasPrefix("utun") }
+        // Internet Sharing's network sits on a bridge, on 192.168.2.0/24 by default. Other bridges
+        // belong to virtual machines (192.168.64.x, 10.211.55.x …) and are skipped.
+        let sharing = all.first { $0.name.hasPrefix("bridge") && $0.ipAddress.hasPrefix("192.168.2.") }
+        let ifs = all.filter { !$0.name.hasPrefix("bridge") }
         func prefixed(_ p: String) -> NetInterface? { ifs.first { $0.ipAddress.hasPrefix(p) } }
         if let i = prefixed("192.168.49.") { return Connectivity(mode: "Wi-Fi Direct", address: i.ipAddress) }
+        // Phones joined to this Mac's shared Wi-Fi find it at this address, so advertise it first.
+        if let i = sharing { return Connectivity(mode: internetSharing, address: i.ipAddress) }
         if let i = prefixed("172.20.10.") ?? prefixed("192.168.43.") ?? prefixed("10.42.0.") {
             return Connectivity(mode: "Hotspot", address: i.ipAddress)
         }
         if let i = ifs.first(where: { $0.name.hasPrefix("en") }) ?? ifs.first {
-            return Connectivity(mode: "Local LAN", address: i.ipAddress)
+            // Android 11+ hotspots use random subnets; macOS marks them (and iPhone hotspots)
+            // as expensive when it can tell.
+            return Connectivity(mode: expensive ? "Hotspot" : "Local LAN", address: i.ipAddress)
         }
         return Connectivity(mode: bluetooth ? bluetoothOnly : "Offline", address: nil)
     }
