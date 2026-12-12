@@ -16,7 +16,6 @@ struct MainView: View {
                 HStack(spacing: 10) {
                     AppTitle(size: 15)
                     ConnectivityBadge(connectivity: model.connectivity)
-                    UpdateToolbarButton()
                 }
             }
             // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
@@ -40,6 +39,7 @@ struct MainView: View {
                 .help("Discovery beacon interval: Emergency for fastest discovery, Eco to save battery")
             }
         }
+        .background(UpdateToolbarHost())
         .sheet(isPresented: $showAddPeer) { AddPeerSheet() }
         .modifier(BlockConfirmation())
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }

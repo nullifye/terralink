@@ -44,8 +44,12 @@ android {
         applicationId = "my.rfhn.app.terralink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.4.3"
+        versionCode = 8
+        versionName = "0.4.4"
+        // Preview builds can pretend to be older to exercise the in-app updater:
+        // ./gradlew assembleRelease -Pterralink.versionName=0.4.2 -Pterralink.versionCode=6
+        (project.findProperty("terralink.versionCode") as String?)?.toIntOrNull()?.let { versionCode = it }
+        (project.findProperty("terralink.versionName") as String?)?.let { versionName = it }
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
         }

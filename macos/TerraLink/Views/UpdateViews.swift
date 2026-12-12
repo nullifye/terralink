@@ -16,33 +16,52 @@ extension Updater.State {
     }
 }
 
-/// Toolbar capsule shown while a newer version is available, downloading or downloaded.
+/// Adds the toolbar's update button only while there is something to show. Attached as a background
+/// (`.background(UpdateToolbarHost())`) because conditional toolbar items need macOS 13; swapping this
+/// background doesn't disturb the main view's state.
+struct UpdateToolbarHost: View {
+    @EnvironmentObject private var updater: Updater
+
+    private var visible: Bool {
+        let s = updater.state
+        guard let r = s.release else { return false }
+        return !(s == .available(r) && updater.dismissed == r.version)
+    }
+
+    var body: some View {
+        if visible {
+            Color.clear.toolbar {
+                ToolbarItem { UpdateToolbarButton() }
+            }
+        } else {
+            Color.clear
+        }
+    }
+}
+
+/// Standard toolbar button (same look as the other toolbar controls) tinted with the accent colour.
 struct UpdateToolbarButton: View {
     @EnvironmentObject private var updater: Updater
 
-    var body: some View {
-        let s = updater.state
-        if let r = s.release, !(s == .available(r) && updater.dismissed == r.version) {
-            Button {
-                updater.showSheet = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.down.circle.fill")
-                    if case .downloading(_, let p) = s {
-                        Text("\(Int(p * 100))%").monospacedDigit()
-                    } else {
-                        Text("Update \(r.version)")
-                    }
-                }
-                .font(.callout.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .foregroundColor(.white)
-                .background(Capsule().fill(Color.accentColor))
-            }
-            .buttonStyle(.plain)
-            .help("A new version of TerraLink is available")
+    private var title: String {
+        switch updater.state {
+        case .downloading(_, let p): return "\(Int(p * 100))%"
+        case .downloaded: return "Install Update"
+        case .failed: return "Update Failed"
+        default: return "Update"
         }
+    }
+
+    var body: some View {
+        Button {
+            updater.showSheet = true
+        } label: {
+            Label(title, systemImage: "arrow.down.circle")
+                .labelStyle(.titleAndIcon)
+                .monospacedDigit()
+                .foregroundColor(.accentColor)
+        }
+        .help(updater.state.release.map { "TerraLink \($0.version) is available (you have \(updater.currentVersion))" } ?? "Software update")
     }
 }
 
@@ -67,7 +86,7 @@ struct UpdateSheet: View {
 
             if let r = s.release, !r.notes.isEmpty {
                 ScrollView {
-                    Text(r.notes).font(.callout).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    Text(Self.markdown(r.notes)).font(.callout).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
                 .frame(maxHeight: 160)
                 .padding(8)
@@ -82,8 +101,8 @@ struct UpdateSheet: View {
                     Text("\(file.lastPathComponent) is in your Downloads folder. To install:").font(.callout)
                     Text("1. Click **Quit & Open Installer**. TerraLink quits, because macOS can't replace an app that's running.")
                     Text("2. In the installer window, drag **TerraLink** onto **Applications** and choose **Replace**.")
-                    Text("3. Open TerraLink \(r.version) from Applications. If macOS says it can't verify the app, open "
-                         + "**System Settings › Privacy & Security** and click **Open Anyway**.")
+                    // One literal (no "+"), so SwiftUI renders the **bold** markdown.
+                    Text("3. Open TerraLink \(r.version) from Applications. If macOS says it can't verify the app, open **System Settings › Privacy & Security** and click **Open Anyway**.")
                 }
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
@@ -108,6 +127,12 @@ struct UpdateSheet: View {
         .frame(width: 460)
     }
 
+    /// Release notes as inline markdown (bold, links), keeping line breaks.
+    static func markdown(_ notes: String) -> AttributedString {
+        (try? AttributedString(markdown: notes, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(notes)
+    }
+
     @ViewBuilder
     private func buttons(_ s: Updater.State) -> some View {
         switch s {
@@ -118,10 +143,14 @@ struct UpdateSheet: View {
             Button("Cancel Download") { updater.cancelDownload() }
             Button("Hide") { dismiss() }.keyboardShortcut(.defaultAction)
         case .downloaded:
+            Button("Later") { dismiss() }.keyboardShortcut(.cancelAction)
             Button("Show in Finder") { updater.revealInFinder() }
             Button("Quit & Open Installer") {
                 updater.openInstaller()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) }
+                // macOS won't quit while a sheet is open, so close it first, then quit.
+                updater.showSheet = false
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { NSApp.terminate(nil) }
             }
             .keyboardShortcut(.defaultAction)
         case .failed(_, let r):

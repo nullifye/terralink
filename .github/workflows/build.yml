@@ -146,6 +146,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Tag matches app version
         run: |
           VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' android/app/build.gradle.kts)
@@ -160,4 +162,16 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "TerraLink ${GITHUB_REF_NAME#v}" --generate-notes
+        run: |
+          # Plain-text notes (the apps show them as-is): commit subjects since the previous tag.
+          PREV=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          {
+            echo "What's new in ${GITHUB_REF_NAME#v}:"
+            git log --no-merges --format='• %s' ${PREV:+$PREV..}"$GITHUB_REF_NAME"
+            if [ -n "$PREV" ]; then
+              echo
+              echo "Full changelog: https://github.com/$GITHUB_REPOSITORY/compare/$PREV...$GITHUB_REF_NAME"
+            fi
+          } > notes.txt
+          cat notes.txt
+          gh release create "$GITHUB_REF_NAME" dist/* --title "TerraLink ${GITHUB_REF_NAME#v}" --notes-file notes.txt

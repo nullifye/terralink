@@ -23,6 +23,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -143,9 +144,11 @@ fun UpdatesSection() {
             else -> ""
         }
         if (notes.isNotBlank()) {
+            val accent = tl.accent
+            val rendered = remember(notes, accent) { Markdown.render(notes, accent) { openLink(ctx, it) } }
             Text(
-                notes.lineSequence().take(8).joinToString("\n"), color = tl.secondary, fontSize = 12.sp,
-                maxLines = 8, overflow = TextOverflow.Ellipsis,
+                rendered, color = tl.secondary, fontSize = 13.sp,
+                maxLines = 12, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 62.dp, end = 16.dp, bottom = 10.dp),
             )
         }
