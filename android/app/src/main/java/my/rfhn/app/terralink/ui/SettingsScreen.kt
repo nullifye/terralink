@@ -1,0 +1,189 @@
+package my.rfhn.app.terralink.ui
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Eco
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.BeaconMode
+import my.rfhn.app.terralink.core.NodeRepository
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
+import kotlinx.coroutines.delay
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(onBack: () -> Unit, onQuit: () -> Unit) {
+    val mode by NodeRepository.beaconMode.collectAsStateWithLifecycle()
+    val identity by NodeRepository.identity.collectAsStateWithLifecycle()
+    val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
+    val name by NodeRepository.displayName.collectAsStateWithLifecycle()
+    var renaming by remember { mutableStateOf(false) }
+    if (renaming) RenameDialog(identity?.displayName ?: name) { renaming = false }
+    Scaffold(
+        containerColor = tl.bg,
+        contentWindowInsets = WindowInsets(0),
+        topBar = {
+            TopAppBar(
+                windowInsets = WindowInsets(0),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = tl.bg),
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = tl.accent) }
+                },
+                title = { Text("Settings", fontWeight = FontWeight.SemiBold, color = tl.text) },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())) {
+            SectionHeader("Discovery")
+            GroupCard {
+                BeaconMode.entries.forEachIndexed { i, m ->
+                    if (i > 0) RowDivider()
+                    val emergency = m == BeaconMode.EMERGENCY
+                    ListRow(
+                        icon = if (emergency) Icons.Filled.Bolt else Icons.Filled.Eco,
+                        tint = if (emergency) tl.orange else tl.green,
+                        title = m.label,
+                        subtitle = if (emergency) "Fastest discovery, more battery" else "Saves battery, slower discovery",
+                        onClick = { NodeRepository.setBeaconMode(m) },
+                    ) { if (m == mode) Icon(Icons.Filled.Check, "Selected", tint = tl.accent) }
+                }
+            }
+            SectionFooter("Emergency mode finds peers fastest; Eco mode saves battery.")
+
+            SectionHeader("Identity")
+            GroupCard {
+                LabeledRow("Display name", identity?.displayName ?: name, editable = true) { renaming = true }
+                RowDivider(16.dp)
+                LabeledRow("Peer ID", identity?.peerId ?: "—", mono = true)
+                RowDivider(16.dp)
+                LabeledRow("Listen port", "${identity?.listenPort ?: NodeRepository.LISTEN_PORT}", mono = true)
+                RowDivider(16.dp)
+                LabeledRow("Network", listOfNotNull(conn.mode, conn.address).joinToString(" "))
+            }
+
+            SectionFooter("Tap your name to change it. Nearby devices see the new name within a few seconds.")
+
+            SectionHeader("Radio")
+            GroupCard {
+                ListRow(Icons.Filled.PowerSettingsNew, tl.red, "Stop radio & quit", titleColor = tl.red, onClick = onQuit)
+            }
+            SectionFooter("While running, TerraLink keeps a notification so peers can reach you with the screen off.")
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun LabeledRow(title: String, value: String, mono: Boolean = false, editable: Boolean = false, onClick: (() -> Unit)? = null) {
+    Row(
+        Modifier.fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, color = tl.secondary, fontSize = 15.sp, modifier = Modifier.width(110.dp))
+        if (editable) {
+            Text(value, color = tl.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
+            Icon(Icons.Filled.Edit, "Edit", tint = tl.accent, modifier = Modifier.size(18.dp))
+        } else {
+            SelectionContainer {
+                Text(value, color = tl.text, fontSize = if (mono) 13.sp else 15.sp, fontFamily = if (mono) FontFamily.Monospace else null)
+            }
+        }
+    }
+}
+
+/** iOS-style rename prompt. */
+@Composable
+private fun RenameDialog(current: String, onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf(TextFieldValue(current, TextRange(0, current.length))) }
+    val clean = text.text.trim()
+    val canSave = clean.isNotEmpty() && clean != current
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun save() {
+        if (canSave && NodeRepository.rename(clean)) onDismiss()
+    }
+    LaunchedEffect(Unit) {
+        delay(150) // let the dialog window gain focus first
+        focus.requestFocus()
+        keyboard?.show()
+    }
+    IosAlert(
+        title = "Display Name",
+        message = "This is how you appear to nearby TerraLink devices.",
+        onDismiss = onDismiss,
+        actions = listOf(
+            AlertAction("Cancel", onClick = onDismiss),
+            AlertAction("Save", bold = true, enabled = canSave, onClick = ::save),
+        ),
+    ) {
+        val shape = RoundedCornerShape(8.dp)
+        BasicTextField(
+            value = text,
+            onValueChange = { if (it.text.length <= 48) text = it },
+            singleLine = true,
+            textStyle = TextStyle(color = tl.text, fontSize = 16.sp),
+            cursorBrush = SolidColor(tl.accent),
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { save() }),
+            modifier = Modifier.fillMaxWidth().focusRequester(focus)
+                .clip(shape)
+                .background(if (tl.dark) Color(0xFF1C1C1E) else Color.White)
+                .border(0.5.dp, tl.separator, shape)
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+        )
+    }
+}

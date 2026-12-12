@@ -5,4 +5,4 @@
 -dontwarn java.awt.**
 -dontwarn com.sun.jna.**
 # JNI entry points of the AAudio bridge
--keep class com.terralink.app.audio.NativeAudio { native <methods>; }
+-keep class my.rfhn.app.terralink.audio.NativeAudio { native <methods>; }

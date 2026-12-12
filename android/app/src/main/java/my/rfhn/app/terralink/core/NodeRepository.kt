@@ -1,0 +1,444 @@
+package my.rfhn.app.terralink.core
+
+import android.content.Context
+import android.util.Log
+import my.rfhn.app.terralink.audio.CallAudio
+import my.rfhn.app.terralink.audio.Ringer
+import my.rfhn.app.terralink.net.WifiDirect
+import my.rfhn.app.terralink.service.Notifications
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import uniffi.terralink_core.CallMode
+import uniffi.terralink_core.CallOutcome
+import uniffi.terralink_core.CallState
+import uniffi.terralink_core.CallStats
+import uniffi.terralink_core.ChatMessage
+import uniffi.terralink_core.DeliveryStatus
+import uniffi.terralink_core.LocalIdentity
+import uniffi.terralink_core.NodeConfig
+import uniffi.terralink_core.NodeEventHandler
+import uniffi.terralink_core.PeerDetails
+import uniffi.terralink_core.PeerInfo
+import uniffi.terralink_core.SoundMode
+import uniffi.terralink_core.TerraLinkException
+import java.io.File
+
+/**
+ * App-wide state holder around the Rust core. Core callbacks arrive on the core's
+ * network thread; every update goes through thread-safe StateFlows.
+ */
+object NodeRepository {
+    const val LISTEN_PORT: UShort = 45001u
+    private const val TAG = "TerraLink"
+
+    private lateinit var app: Context
+    private val prefs by lazy { app.getSharedPreferences("terralink", Context.MODE_PRIVATE) }
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    lateinit var wifiDirect: WifiDirect
+        private set
+    private lateinit var callAudio: CallAudio
+    private lateinit var ringer: Ringer
+
+    private val _running = MutableStateFlow(false)
+    val running: StateFlow<Boolean> = _running.asStateFlow()
+
+    private val _displayName = MutableStateFlow("")
+    val displayName: StateFlow<String> = _displayName.asStateFlow()
+
+    private val _identity = MutableStateFlow<LocalIdentity?>(null)
+    val identity: StateFlow<LocalIdentity?> = _identity.asStateFlow()
+
+    private val _peers = MutableStateFlow<Map<String, PeerInfo>>(emptyMap())
+    val peers: StateFlow<Map<String, PeerInfo>> = _peers.asStateFlow()
+
+    private val _messages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
+    val messages: StateFlow<Map<String, List<ChatMessage>>> = _messages.asStateFlow()
+
+    private val _unread = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val unread: StateFlow<Map<String, Int>> = _unread.asStateFlow()
+
+    private val _call = MutableStateFlow<ActiveCall?>(null)
+    val call: StateFlow<ActiveCall?> = _call.asStateFlow()
+
+    private val _stats = MutableStateFlow<CallStats?>(null)
+    val stats: StateFlow<CallStats?> = _stats.asStateFlow()
+
+    private val _remoteTalking = MutableStateFlow(false)
+    val remoteTalking: StateFlow<Boolean> = _remoteTalking.asStateFlow()
+
+    private val _pttActive = MutableStateFlow(false)
+    val pttActive: StateFlow<Boolean> = _pttActive.asStateFlow()
+
+    private val _muted = MutableStateFlow(false)
+    val muted: StateFlow<Boolean> = _muted.asStateFlow()
+
+    private val _speaker = MutableStateFlow(false)
+    val speaker: StateFlow<Boolean> = _speaker.asStateFlow()
+
+    private val _beaconMode = MutableStateFlow(BeaconMode.EMERGENCY)
+    val beaconMode: StateFlow<BeaconMode> = _beaconMode.asStateFlow()
+
+    private val _connectivity = MutableStateFlow(ConnectivityInfo("Offline", null))
+    val connectivity: StateFlow<ConnectivityInfo> = _connectivity.asStateFlow()
+
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error.asStateFlow()
+
+    /** Channel currently on screen (suppresses unread counts & notifications). */
+    @Volatile var openChannelKey: String? = null
+    @Volatile var uiVisible = false
+
+    private var statsJob: Job? = null
+    private var netJob: Job? = null
+    @Volatile private var advertisedMode: String? = null
+    @Volatile private var battery: Pair<UByte, Boolean>? = null
+    @Volatile private var sound: Pair<SoundMode, UByte>? = null
+
+    fun init(context: Context) {
+        app = context.applicationContext
+        _displayName.value = prefs.getString("name", "") ?: ""
+        _beaconMode.value = runCatching { BeaconMode.valueOf(prefs.getString("beacon", "") ?: "") }
+            .getOrDefault(BeaconMode.EMERGENCY)
+        wifiDirect = WifiDirect(app) { refreshConnectivity() }
+        callAudio = CallAudio(app)
+        ringer = Ringer(app)
+    }
+
+    fun hasIdentity() = _displayName.value.isNotBlank()
+
+    fun setDisplayName(name: String) {
+        val clean = name.trim().take(48)
+        _displayName.value = clean
+        prefs.edit().putString("name", clean).apply()
+    }
+
+    /** Renames this device while the radio runs; peers pick up the new name within a beacon. */
+    fun rename(name: String): Boolean {
+        val clean = name.trim().take(48)
+        if (clean.isEmpty()) return false
+        if (_running.value) {
+            try {
+                uniffi.terralink_core.setDisplayName(clean)
+            } catch (e: Exception) {
+                _error.value = "Could not rename: ${describe(e)}"
+                return false
+            }
+            _identity.value = uniffi.terralink_core.localIdentity()
+        }
+        setDisplayName(clean)
+        return true
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    /** Called by the foreground service. */
+    @Synchronized
+    fun startNodeIfNeeded(): Boolean {
+        if (_running.value) return true
+        val name = _displayName.value.ifBlank { android.os.Build.MODEL }
+        val dir = File(app.filesDir, "terralink").apply { mkdirs() }
+        try {
+            uniffi.terralink_core.startNode(
+                NodeConfig(
+                    displayName = name,
+                    storageDir = dir.absolutePath,
+                    listenPort = LISTEN_PORT,
+                    beaconIntervalSecs = _beaconMode.value.seconds,
+                    enableDiscovery = true,
+                    deviceBrand = android.os.Build.MANUFACTURER.replaceFirstChar { it.titlecase() },
+                    deviceModel = android.os.Build.MODEL,
+                    osVersion = "Android ${android.os.Build.VERSION.RELEASE}",
+                    appVersion = appVersion,
+                ),
+                EventBridge,
+            )
+        } catch (_: TerraLinkException.AlreadyRunning) {
+        } catch (e: Exception) {
+            Log.e(TAG, "startNode failed", e)
+            _error.value = "Could not start the radio node: ${describe(e)}"
+            return false
+        }
+        _identity.value = uniffi.terralink_core.localIdentity()
+        _peers.value = uniffi.terralink_core.listPeers().associateBy { it.peerId }
+        _running.value = true
+        advertisedMode = null
+        battery?.let { (p, c) -> uniffi.terralink_core.setBatteryStatus(p, c) }
+        sound?.let { (m, v) -> uniffi.terralink_core.setSoundStatus(m, v) }
+        loadChannel(Channel.Emergency)
+        netJob?.cancel()
+        wifiDirect.refresh()
+        netJob = scope.launch {
+            while (isActive) {
+                refreshConnectivity()
+                delay(10_000)
+            }
+        }
+        return true
+    }
+
+    @Synchronized
+    fun stopNode() {
+        if (!_running.value) return
+        netJob?.cancel()
+        statsJob?.cancel()
+        callAudio.stop()
+        uniffi.terralink_core.stopNode()
+        _running.value = false
+        _peers.value = emptyMap()
+        _call.value = null
+    }
+
+    fun refreshConnectivity() {
+        if (!::app.isInitialized) return
+        val conn = Connectivity.current(wifiDirect.state.value)
+        _connectivity.value = conn
+        if (_running.value && conn.mode != advertisedMode) {
+            advertisedMode = conn.mode
+            uniffi.terralink_core.setNetworkMode(conn.mode)
+        }
+    }
+
+    /** From [BatteryMonitor]; called only when the level or charging state changes. */
+    fun setBattery(percent: UByte, charging: Boolean) {
+        battery = percent to charging
+        if (_running.value) uniffi.terralink_core.setBatteryStatus(percent, charging)
+    }
+
+    /** From [SoundMonitor]; called only when the alert mode or ring volume changes. */
+    fun setSound(mode: SoundMode, volume: UByte) {
+        sound = mode to volume
+        if (_running.value) uniffi.terralink_core.setSoundStatus(mode, volume)
+    }
+
+    /** BLE sighting of a peer (by PeerID prefix); the core smooths and throttles. */
+    fun updateRssi(peerRef: String, rssi: Int) {
+        if (_running.value) uniffi.terralink_core.updatePeerRssi(peerRef, rssi.coerceIn(-127, 20).toShort())
+    }
+
+    fun peerDetails(peerId: String): PeerDetails? =
+        if (_running.value) uniffi.terralink_core.getPeerDetails(peerId) else null
+
+    fun setPeerVerified(peerId: String, verified: Boolean): Boolean = try {
+        uniffi.terralink_core.setPeerVerified(peerId, verified)
+        true
+    } catch (e: Exception) {
+        _error.value = "Could not update verification: ${describe(e)}"
+        false
+    }
+
+    /** This build's versionName (e.g. "0.3.0"). */
+    val appVersion: String by lazy {
+        runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull() ?: ""
+    }
+
+    fun setBeaconMode(mode: BeaconMode) {
+        _beaconMode.value = mode
+        prefs.edit().putString("beacon", mode.name).apply()
+        uniffi.terralink_core.setBeaconInterval(mode.seconds)
+    }
+
+    fun clearError() {
+        _error.value = null
+    }
+
+    fun reportError(msg: String) {
+        _error.value = msg
+    }
+
+    // ---------------------------------------------------------------- messaging
+
+    fun loadChannel(channel: Channel) {
+        scope.launch {
+            val peerId = (channel as? Channel.Peer)?.peerId
+            val history = uniffi.terralink_core.getMessageHistory(peerId, 300u)
+            _messages.update { it + (channel.key to history) }
+        }
+        _unread.update { it - channel.key }
+        Notifications.cancelMessages(app, channel.key)
+    }
+
+    fun send(channel: Channel, text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        scope.launch {
+            try {
+                when (channel) {
+                    Channel.Emergency -> uniffi.terralink_core.sendBroadcastMessage(t)
+                    is Channel.Peer -> uniffi.terralink_core.sendDirectMessage(channel.peerId, t)
+                }
+            } catch (e: Exception) {
+                _error.value = "Message not sent: ${describe(e)}"
+            }
+        }
+    }
+
+    fun addPeer(ip: String, port: UShort = LISTEN_PORT) {
+        try {
+            uniffi.terralink_core.registerExternalPeer(ip, port)
+        } catch (e: Exception) {
+            Log.w(TAG, "registerExternalPeer($ip) failed: ${describe(e)}")
+        }
+    }
+
+    fun peerName(id: String): String = _peers.value[id]?.displayName ?: "Peer ${id.take(6)}"
+
+    private fun channelKey(m: ChatMessage): String = when {
+        m.recipientId == null -> Channel.Emergency.key
+        m.isOutgoing -> m.recipientId!!
+        else -> m.senderId
+    }
+
+    // ---------------------------------------------------------------- calls
+
+    fun placeCall(peerId: String, mode: CallMode) {
+        try {
+            uniffi.terralink_core.startCall(peerId, mode)
+        } catch (e: Exception) {
+            _error.value = "Call failed: ${describe(e)}"
+        }
+    }
+
+    fun acceptCall() {
+        // Answer can arrive twice (in-app button + notification action); only the first one counts.
+        if (_call.value?.state != CallState.RINGING_INCOMING) return
+        try {
+            uniffi.terralink_core.acceptCall()
+        } catch (e: TerraLinkException.NoActiveCall) {
+            // Already answered or the caller hung up meanwhile.
+        } catch (e: Exception) {
+            _error.value = "Could not answer: ${describe(e)}"
+        }
+    }
+
+    fun declineCall() = uniffi.terralink_core.rejectCall()
+
+    fun hangUp() = uniffi.terralink_core.endCall()
+
+    fun setPtt(active: Boolean) {
+        val c = _call.value ?: return
+        if (c.mode != CallMode.PUSH_TO_TALK || c.state != CallState.CONNECTED || _pttActive.value == active) return
+        _pttActive.value = active
+        uniffi.terralink_core.setPttTransmitting(active)
+    }
+
+    fun setMuted(m: Boolean) {
+        _muted.value = m
+        uniffi.terralink_core.setMicMuted(m)
+    }
+
+    fun setSpeaker(on: Boolean) {
+        _speaker.value = on
+        callAudio.setSpeaker(on)
+    }
+
+    // ---------------------------------------------------------------- core events
+
+    private object EventBridge : NodeEventHandler {
+        override fun onPeerUpserted(peer: PeerInfo) {
+            _peers.update { it + (peer.peerId to peer) }
+        }
+
+        override fun onPeerLost(peerId: String) {
+            _peers.update { it - peerId }
+        }
+
+        override fun onMessageReceived(message: ChatMessage) {
+            val key = channelKey(message)
+            _messages.update { all ->
+                val list = all[key] ?: return@update all
+                if (list.any { it.messageId == message.messageId }) all else all + (key to (list + message))
+            }
+            // Call-history entries only alert for calls the user missed.
+            val call = message.call
+            val alerts = !message.isOutgoing && (call == null || call.outcome == CallOutcome.MISSED)
+            if (alerts) {
+                val visible = uiVisible && openChannelKey == key
+                if (!visible) {
+                    _unread.update { it + (key to ((it[key] ?: 0) + 1)) }
+                }
+                if (!uiVisible) {
+                    Notifications.showMessage(app, key, message)
+                }
+            }
+        }
+
+        override fun onMessageStatus(messageId: String, status: DeliveryStatus) {
+            _messages.update { all ->
+                all.mapValues { (_, list) ->
+                    if (list.none { it.messageId == messageId }) list
+                    else list.map { if (it.messageId == messageId) it.copy(status = status) else it }
+                }
+            }
+        }
+
+        override fun onCallStateChanged(peerId: String, state: CallState, mode: CallMode) {
+            when (state) {
+                CallState.RINGING_INCOMING, CallState.RINGING_OUTGOING -> {
+                    _call.value = ActiveCall(peerId, state, mode)
+                    if (state == CallState.RINGING_INCOMING) {
+                        // On screen: ring in-app. In background: the insistent notification rings.
+                        if (uiVisible) ringer.start() else Notifications.showIncomingCall(app, peerName(peerId), mode)
+                    }
+                }
+                CallState.CONNECTED -> {
+                    ringer.stop()
+                    _call.value = ActiveCall(peerId, state, mode)
+                    Notifications.cancelIncomingCall(app)
+                    _muted.value = false
+                    _pttActive.value = false
+                    // Walkie-talkie defaults to loudspeaker, phone calls to the earpiece.
+                    _speaker.value = mode == CallMode.PUSH_TO_TALK
+                    if (!callAudio.start(_speaker.value)) {
+                        _error.value = "Audio unavailable (microphone permission?)"
+                    }
+                    statsJob?.cancel()
+                    statsJob = scope.launch {
+                        while (isActive) {
+                            _stats.value = uniffi.terralink_core.getCallStats()
+                            delay(1000)
+                        }
+                    }
+                }
+                CallState.ENDED, CallState.REJECTED -> {
+                    ringer.stop()
+                    Notifications.cancelIncomingCall(app)
+                    statsJob?.cancel()
+                    callAudio.stop()
+                    _call.value = null
+                    _stats.value = null
+                    _remoteTalking.value = false
+                    _pttActive.value = false
+                }
+            }
+        }
+
+        override fun onRemotePtt(peerId: String, talking: Boolean) {
+            _remoteTalking.value = talking
+        }
+    }
+}
+
+fun describe(e: Throwable): String = when (e) {
+    is TerraLinkException.NetworkFailure -> "network unavailable (port ${NodeRepository.LISTEN_PORT} busy?)"
+    is TerraLinkException.CryptoFailure -> "secure session could not be established"
+    is TerraLinkException.PeerNotFound -> "peer not reachable"
+    is TerraLinkException.PeerNotDirect -> "voice calls need a direct (1-hop) link"
+    is TerraLinkException.CallInProgress -> "another call is in progress"
+    is TerraLinkException.NoActiveCall -> "no active call"
+    is TerraLinkException.InvalidInput -> "invalid input"
+    is TerraLinkException.NotRunning -> "the radio is not running"
+    is TerraLinkException.StorageFailure -> "storage failure"
+    is TerraLinkException.AudioCodecFailure -> "audio codec failure"
+    is TerraLinkException.AlreadyRunning -> "already running"
+    else -> e.message ?: e.javaClass.simpleName
+}

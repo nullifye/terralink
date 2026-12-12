@@ -90,7 +90,7 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
   - the sound mode changes, or the volume goes to or from 0;
   - the network mode changes.
 
-  Otherwise the change rides on the next beacon. Builds before 0.2.0 ignore these fields. Update all devices together, because older builds may
+  Otherwise the change rides on the next beacon. Builds before 0.3.0 ignore these fields. Update all devices together, because older builds may
   reject the longer frames.
 - **Computed locally, never sent:**
   - **Distance:** from Bluetooth RSSI, using the log-distance model in `core-rust/src/telemetry.rs`

@@ -76,7 +76,7 @@ struct PeerInfoView: View {
         InfoSection("Device") {
             InfoRow("Device", PeerTelemetry.deviceName(p))
             InfoRow("System", p.osVersion.isEmpty ? "Unknown" : p.osVersion)
-            InfoRow("TerraLink", p.appVersion.isEmpty ? "Older version" : "v\(p.appVersion)")
+            InfoRow("TerraLink", p.appVersion.isEmpty ? "Older version" : p.appVersion)
             InfoRow("Battery", PeerTelemetry.batteryLabel(p),
                     color: p.batteryPercent <= 100 ? PeerTelemetry.batteryColor(p) : .secondary)
             InfoRow("Sound", PeerTelemetry.soundLabel(p), color: PeerTelemetry.isQuiet(p) ? .orange : .secondary)

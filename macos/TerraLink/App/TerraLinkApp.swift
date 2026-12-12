@@ -20,6 +20,8 @@ struct TerraLinkApp: App {
                     model.appResignedActive()
                 }
         }
+        // The title is drawn in the toolbar (with its superscript version) instead.
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {}
         }

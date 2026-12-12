@@ -14,16 +14,16 @@ val abis: List<String> = (project.findProperty("terralink.abis") as String? ?: "
     .split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
 android {
-    namespace = "com.terralink.app"
+    namespace = "my.rfhn.app.terralink"
     compileSdk = 36
     ndkVersion = ndkVer
 
     defaultConfig {
-        applicationId = "com.terralink.app"
+        applicationId = "my.rfhn.app.terralink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
         }

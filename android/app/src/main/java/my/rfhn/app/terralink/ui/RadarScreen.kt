@@ -1,0 +1,427 @@
+package my.rfhn.app.terralink.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Eco
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import kotlinx.coroutines.delay
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.BeaconMode
+import my.rfhn.app.terralink.core.Channel
+import my.rfhn.app.terralink.core.NodeRepository
+import my.rfhn.app.terralink.net.P2pRole
+import uniffi.terralink_core.CallMode
+import uniffi.terralink_core.PeerInfo
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
+    val peers by NodeRepository.peers.collectAsStateWithLifecycle()
+    val unread by NodeRepository.unread.collectAsStateWithLifecycle()
+    val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
+    val identity by NodeRepository.identity.collectAsStateWithLifecycle()
+    val call by NodeRepository.call.collectAsStateWithLifecycle()
+    var showAdd by remember { mutableStateOf(false) }
+
+    val sorted = peers.values.sortedWith(compareBy<PeerInfo>({ it.hopCount.toInt() }, { it.displayName.lowercase() }))
+
+    Scaffold(
+        containerColor = tl.bg,
+        contentWindowInsets = WindowInsets(0),
+        topBar = {
+            TopAppBar(
+                windowInsets = WindowInsets(0),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = tl.bg),
+                title = {
+                    Column {
+                        AppTitle(24.sp)
+                        ConnectivityBadge(conn)
+                    }
+                },
+                actions = {
+                    BeaconMenu()
+                    IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, "Settings", tint = tl.accent) }
+                },
+            )
+        },
+        bottomBar = {
+            IdentityBar(
+                name = identity?.displayName ?: "",
+                peerId = identity?.peerId ?: "",
+                port = identity?.listenPort?.toInt() ?: 0,
+                onProfile = onSettings,
+                onAddPeer = { showAdd = true },
+            )
+        },
+    ) { pad ->
+        LazyColumn(Modifier.fillMaxSize().padding(pad)) {
+            item {
+                SectionHeader("Pinned")
+                GroupCard {
+                    ListRow(
+                        icon = Icons.Filled.Warning, tint = tl.red,
+                        title = "Emergency Broadcast", subtitle = "All reachable nodes",
+                        onClick = { onOpen(Channel.Emergency) },
+                    ) {
+                        UnreadBadge(unread[Channel.Emergency.key] ?: 0, tl.red)
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary)
+                    }
+                }
+            }
+            item {
+                SectionHeader("Nearby (${peers.size})")
+                GroupCard {
+                    if (sorted.isEmpty()) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = tl.secondary)
+                            Spacer(Modifier.width(14.dp))
+                            Column {
+                                Text("Scanning…", color = tl.text)
+                                Text(
+                                    "Peers on the same Wi-Fi, hotspot or Wi-Fi Direct group appear automatically.",
+                                    color = tl.secondary, fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+                    sorted.forEachIndexed { i, p ->
+                        if (i > 0) RowDivider()
+                        PeerRow(p, unread[p.peerId] ?: 0, inCall = call != null, onMessage = { onOpen(Channel.Peer(p.peerId)) })
+                    }
+                }
+            }
+            item {
+                SectionHeader("Wi-Fi Direct")
+                WifiDirectCard()
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+
+    if (showAdd) AddPeerDialog { showAdd = false }
+}
+
+@Composable
+fun ListRow(
+    icon: ImageVector,
+    tint: androidx.compose.ui.graphics.Color,
+    title: String,
+    subtitle: String? = null,
+    titleColor: androidx.compose.ui.graphics.Color = tl.text,
+    onClick: (() -> Unit)? = null,
+    trailing: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconTile(icon, tint)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = titleColor, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) Text(subtitle, color = tl.secondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) { trailing() }
+    }
+}
+
+@Composable
+private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> Unit) {
+    val direct = p.hopCount.toInt() <= 1
+    var menu by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onMessage).padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconTile(if (direct) Icons.Filled.Sensors else Icons.Filled.Hub, if (direct) tl.green else tl.orange)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    p.displayName, color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(6.dp))
+                HopBadge(p.hopCount.toInt())
+                Spacer(Modifier.width(6.dp))
+                BatteryIndicator(p)
+                Spacer(Modifier.width(4.dp))
+                SoundIndicator(p)
+            }
+            val where = if (direct) PeerTelemetry.shortDistance(p) ?: p.ipAddress else "via mesh relay"
+            Text(
+                listOf(PeerTelemetry.deviceLabel(p), where).filter { it.isNotBlank() }.joinToString(" · "),
+                color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        UnreadBadge(unread)
+        IconButton(onClick = onMessage) { Icon(Icons.Filled.ChatBubble, "Message", tint = tl.accent) }
+        Box {
+            val enabled = direct && !inCall
+            IconButton(onClick = { menu = true }, enabled = enabled) {
+                Icon(Icons.Filled.Call, if (direct) "Call" else "Voice calls need a direct link", tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f))
+            }
+            IosMenu(
+                expanded = menu,
+                onDismiss = { menu = false },
+                items = listOf(
+                    IosMenuItem("Voice call", "Full duplex", Icons.Filled.Call) {
+                        NodeRepository.placeCall(p.peerId, CallMode.FULL_DUPLEX)
+                    },
+                    IosMenuItem("Walkie-talkie", "Push-to-talk", Icons.Filled.Sensors) {
+                        NodeRepository.placeCall(p.peerId, CallMode.PUSH_TO_TALK)
+                    },
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BeaconMenu() {
+    val mode by NodeRepository.beaconMode.collectAsStateWithLifecycle()
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(
+                if (mode == BeaconMode.EMERGENCY) Icons.Filled.Bolt else Icons.Filled.Eco,
+                "Discovery beacon: ${mode.label}",
+                tint = if (mode == BeaconMode.EMERGENCY) tl.orange else tl.green,
+            )
+        }
+        IosMenu(
+            expanded = open,
+            onDismiss = { open = false },
+            items = BeaconMode.entries.map { m ->
+                val emergency = m == BeaconMode.EMERGENCY
+                IosMenuItem(
+                    title = m.label,
+                    subtitle = if (emergency) "Fastest discovery" else "Saves battery",
+                    icon = if (emergency) Icons.Filled.Bolt else Icons.Filled.Eco,
+                    iconTint = if (emergency) tl.orange else tl.green,
+                    checked = m == mode,
+                ) { NodeRepository.setBeaconMode(m) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun WifiDirectCard() {
+    val p2p by NodeRepository.wifiDirect.state.collectAsStateWithLifecycle()
+    GroupCard {
+        if (!p2p.supported) {
+            ListRow(Icons.Filled.WifiTethering, tl.secondary, "Not supported on this device")
+            return@GroupCard
+        }
+        when (p2p.role) {
+            P2pRole.HOST -> {
+                ListRow(Icons.Filled.WifiTethering, tl.green, "Hosting a group", "Phones and Macs join it from their Wi-Fi menu")
+                RowDivider()
+                ValueRow("Network", p2p.networkName ?: "…")
+                RowDivider()
+                ValueRow("Password", p2p.passphrase ?: "…")
+                RowDivider()
+                ListRow(Icons.Filled.Close, tl.red, "Stop hosting", titleColor = tl.red, onClick = { NodeRepository.wifiDirect.leave() })
+            }
+            P2pRole.CLIENT -> {
+                ListRow(Icons.Filled.Wifi, tl.green, "Joined ${p2p.networkName ?: "group"}", "Group owner ${p2p.ownerAddress ?: ""}")
+                RowDivider()
+                ListRow(Icons.Filled.Close, tl.red, "Leave group", titleColor = tl.red, onClick = { NodeRepository.wifiDirect.leave() })
+            }
+            P2pRole.NONE -> {
+                ListRow(
+                    Icons.Filled.WifiTethering, tl.accent, "Host a group", "Create an off-grid network others can join",
+                    onClick = { NodeRepository.wifiDirect.host() },
+                )
+                RowDivider()
+                ListRow(
+                    Icons.Filled.Search, tl.accent, if (p2p.discovering) "Searching…" else "Find hosts",
+                    if (p2p.discovering) "Looking for nearby hosts" else "Join another phone's Wi-Fi Direct group",
+                    onClick = {
+                        if (p2p.discovering) NodeRepository.wifiDirect.stopDiscovery() else NodeRepository.wifiDirect.discover()
+                    },
+                ) {
+                    if (p2p.discovering) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = tl.secondary)
+                        Icon(Icons.Filled.StopCircle, "Stop searching", tint = tl.red, modifier = Modifier.size(28.dp))
+                    }
+                }
+                p2p.devices.forEach { d ->
+                    RowDivider()
+                    ListRow(
+                        Icons.Filled.Smartphone, tl.secondary, d.deviceName.ifBlank { d.deviceAddress },
+                        if (d.isGroupOwner) "Hosting a group" else null,
+                        onClick = { NodeRepository.wifiDirect.connect(d) },
+                    ) { Text("Join", color = tl.accent, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+        }
+    }
+    p2p.message?.let { SectionFooter(it, tl.orange) }
+}
+
+@Composable
+private fun ValueRow(title: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(start = 62.dp, end = 16.dp, top = 10.dp, bottom = 10.dp)) {
+        Text(title, color = tl.secondary, modifier = Modifier.width(96.dp))
+        Text(value, color = tl.text, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun AddPeerDialog(onDismiss: () -> Unit) {
+    var ip by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("") }
+    val ipOk = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(ip.trim())
+        ?.groupValues?.drop(1)?.all { it.toInt() in 0..255 } == true
+    val portVal = if (port.isBlank()) NodeRepository.LISTEN_PORT.toInt() else port.toIntOrNull()?.takeIf { it in 1..65535 }
+    val canConnect = ipOk && portVal != null
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun connect() {
+        if (!canConnect) return
+        NodeRepository.addPeer(ip.trim(), portVal!!.toUShort())
+        onDismiss()
+    }
+    LaunchedEffect(Unit) {
+        delay(150) // let the dialog window gain focus first
+        focus.requestFocus()
+        keyboard?.show()
+    }
+
+    IosAlert(
+        title = "Connect by IP Address",
+        message = "Use this when multicast discovery is blocked, e.g. on some hotspots.",
+        onDismiss = onDismiss,
+        actions = listOf(
+            AlertAction("Cancel", onClick = onDismiss),
+            AlertAction("Connect", bold = true, enabled = canConnect, onClick = ::connect),
+        ),
+    ) {
+        IosFieldGroup(
+            listOf(
+                IosField(
+                    ip, { ip = it.replace(',', '.').filter { c -> c.isDigit() || c == '.' }.take(15) }, "IP address (192.168.49.1)",
+                    // Uri keyboard always has a "." key (some number pads only offer ",").
+                    keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next, autoCorrectEnabled = false),
+                    modifier = Modifier.focusRequester(focus),
+                ),
+                IosField(
+                    port, { port = it.filter(Char::isDigit).take(5) }, "Port (${NodeRepository.LISTEN_PORT})",
+                    keyboard = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    actions = KeyboardActions(onDone = { connect() }),
+                ),
+            ),
+        )
+        if (ip.isNotBlank() && !ipOk && ip.count { it == '.' } == 3 && !ip.endsWith(".")) {
+            Text("Not a valid IPv4 address", color = tl.red, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        }
+    }
+}
+
+/** Bottom bar: who you are on the mesh (tap for Settings) and a quick “Add peer” action. */
+@Composable
+private fun IdentityBar(name: String, peerId: String, port: Int, onProfile: () -> Unit, onAddPeer: () -> Unit) {
+    Surface(color = tl.card) {
+        Column {
+            HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
+            Row(
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = onProfile)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(38.dp).clip(CircleShape).background(tl.accent),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            name.trim().take(1).uppercase().ifEmpty { "?" },
+                            color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(name, color = tl.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${peerId.take(8)} · port $port",
+                            color = tl.secondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace, maxLines = 1,
+                        )
+                    }
+                }
+                IconButton(onClick = onAddPeer, modifier = Modifier.size(52.dp)) {
+                    Icon(Icons.Outlined.AddCircleOutline, "Add peer by IP address", tint = tl.accent, modifier = Modifier.size(36.dp))
+                }
+            }
+        }
+    }
+}

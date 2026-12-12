@@ -1,6 +1,6 @@
 name: TerraLink
 options:
-  bundleIdPrefix: com.terralink
+  bundleIdPrefix: my.rfhn.app
   deploymentTarget:
     macOS: "12.0"
   createIntermediateGroups: true
@@ -27,10 +27,10 @@ targets:
         basedOnDependencyAnalysis: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.terralink.mac
+        PRODUCT_BUNDLE_IDENTIFIER: my.rfhn.app.terralink
         PRODUCT_NAME: TerraLink
-        MARKETING_VERSION: "0.2.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.3.0"
+        CURRENT_PROJECT_VERSION: "3"
         INFOPLIST_FILE: TerraLink/Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_ENTITLEMENTS: TerraLink/Resources/TerraLink.entitlements

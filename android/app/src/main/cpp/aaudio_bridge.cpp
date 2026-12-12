@@ -138,7 +138,7 @@ static void onError(AAudioStream*, void*, aaudio_result_t error) {
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_terralink_app_audio_NativeAudio_start(JNIEnv*, jobject) {
+Java_my_rfhn_app_terralink_audio_NativeAudio_start(JNIEnv*, jobject) {
     if (!resolveRust()) return JNI_FALSE;
     pthread_mutex_lock(&gLock);
     gWanted.store(true);
@@ -148,7 +148,7 @@ Java_com_terralink_app_audio_NativeAudio_start(JNIEnv*, jobject) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_terralink_app_audio_NativeAudio_stop(JNIEnv*, jobject) {
+Java_my_rfhn_app_terralink_audio_NativeAudio_stop(JNIEnv*, jobject) {
     pthread_mutex_lock(&gLock);
     gWanted.store(false);
     closeStreamsLocked();

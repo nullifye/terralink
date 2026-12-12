@@ -13,7 +13,10 @@ struct MainView: View {
         }
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                ConnectivityBadge(connectivity: model.connectivity)
+                HStack(spacing: 10) {
+                    AppTitle(size: 15)
+                    ConnectivityBadge(connectivity: model.connectivity)
+                }
             }
             ToolbarItem {
                 Picker("Beacons", selection: $model.beaconMode) {
@@ -36,6 +39,20 @@ struct MainView: View {
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// "TerraLink" with the version as a small superscript.
+struct AppTitle: View {
+    let size: CGFloat
+
+    var body: some View {
+        let version = DeviceInfo.appVersion
+        Text("TerraLink").font(.system(size: size, weight: .bold))
+            + Text(version.isEmpty ? "" : " \(version)")
+            .font(.system(size: max(9, size * 0.42), weight: .medium))
+            .baselineOffset(size * 0.45)
+            .foregroundColor(.secondary)
     }
 }
 
