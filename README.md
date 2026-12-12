@@ -79,6 +79,28 @@ also publishes a GitHub Release with the APKs and DMG.
   *Open*, or run `xattr -dr com.apple.quarantine /Applications/TerraLink.app`. Signing and notarizing need a
   Developer ID certificate.
 
+### Updates
+
+Both apps check the latest GitHub Release
+([nullifye/terralink](https://github.com/nullifye/terralink/releases)) when they open, at most every 12 hours.
+You can turn this off in Settings, or check by hand (Settings, or *TerraLink › Check for Updates…* on the Mac). The
+check is one plain HTTPS request to the GitHub API, and nothing about you or your peers is sent. Off-grid it fails
+silently; messaging never needs internet.
+
+- **Android:** a banner on the home screen and an Updates section in Settings.
+  - *Download* fetches the APK for the phone's CPU (arm64-v8a or armeabi-v7a) into the app cache and checks its
+    package name and version.
+  - *Install* opens the system installer. The first time, Android asks you to allow TerraLink to install apps.
+  - Android only accepts an update signed with the same release key as the installed app.
+- **macOS:** an *Update* button in the toolbar, and an Updates row in Settings.
+  - The DMG is downloaded to Downloads.
+  - *Quit & Open Installer* opens it. Drag TerraLink onto Applications and choose Replace. The app is sandboxed,
+    so it can't replace itself.
+
+Publishing an update: bump the versions (Android `versionName`/`versionCode`, macOS `MARKETING_VERSION`/
+`CURRENT_PROJECT_VERSION`, the core crate), commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI builds and
+publishes the release, and the apps find it on their next check.
+
 ## Using it off-grid
 
 - **Same Wi-Fi / hotspot:** devices find each other automatically within one beacon interval (5 s Emergency mode,

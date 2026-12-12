@@ -13,6 +13,7 @@
 		18658C48B18A41AB5A4B9F9A /* BleBeacon.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */; };
 		1CB1477EC796E249FF0F7E35 /* DeviceTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */; };
 		4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */; };
+		42CF90092A76A9C33536A975 /* Updater.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E8BB4A32D02487A770B01E /* Updater.swift */; };
 		49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */; };
 		53DA69A3AA655AF91EA95A75 /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 120685FB0C66D825454CA20B /* IOKit.framework */; };
 		6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B77C24A9E07419B17F427520 /* MacAudioEngine.swift */; };
@@ -24,6 +25,7 @@
 		A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */; };
 		B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */; };
 		C449861DAD5772CF412B2358 /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2DFE05B115FBDE8857BB5B6 /* CallView.swift */; };
+		D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */; };
 		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
 /* End PBXBuildFile section */
 
@@ -40,7 +42,9 @@
 		6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnownPeers.swift; sourceTree = "<group>"; };
 		783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TerraLink-Bridging-Header.h"; sourceTree = "<group>"; };
+		7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateViews.swift; sourceTree = "<group>"; };
 		ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B0E8BB4A32D02487A770B01E /* Updater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Updater.swift; sourceTree = "<group>"; };
 		B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingCallPanel.swift; sourceTree = "<group>"; };
 		B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BleBeacon.swift; sourceTree = "<group>"; };
 		B77C24A9E07419B17F427520 /* MacAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAudioEngine.swift; sourceTree = "<group>"; };
@@ -93,6 +97,7 @@
 				E325387BC1A043695C613549 /* Notifier.swift */,
 				783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */,
 				0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */,
+				B0E8BB4A32D02487A770B01E /* Updater.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -117,6 +122,7 @@
 				BB4B11BFBE5D80ADC8AEDF80 /* PeerInfoView.swift */,
 				F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */,
 				0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */,
+				7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -276,6 +282,8 @@
 				49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */,
 				4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */,
 				A0433D643AC53B0D7E603F47 /* TerraLinkApp.swift in Sources */,
+				D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */,
+				42CF90092A76A9C33536A975 /* Updater.swift in Sources */,
 				10D4C5F7D0C894126E3C1F0B /* terralink_core.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -410,7 +418,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -421,7 +429,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.4.1;
+				MARKETING_VERSION = 0.4.2;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;
 				PRODUCT_NAME = TerraLink;
@@ -439,7 +447,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -451,7 +459,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.4.1;
+				MARKETING_VERSION = 0.4.2;
 				ONLY_ACTIVE_ARCH = NO;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;

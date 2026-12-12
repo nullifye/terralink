@@ -121,6 +121,7 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
         },
     ) { pad ->
         LazyColumn(Modifier.fillMaxSize().padding(pad)) {
+            item { UpdateBanner() }
             item {
                 SectionHeader("Pinned")
                 GroupCard {

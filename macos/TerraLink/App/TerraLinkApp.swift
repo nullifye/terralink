@@ -4,17 +4,20 @@ import SwiftUI
 @main
 struct TerraLinkApp: App {
     @StateObject private var model = AppModel()
+    @StateObject private var updater = Updater()
 
     var body: some Scene {
         WindowGroup("TerraLink") {
             RootView()
                 .environmentObject(model)
+                .environmentObject(updater)
                 .frame(minWidth: 780, minHeight: 520)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.shutdown()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     model.appBecameActive()
+                    updater.checkIfDue()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                     model.appResignedActive()
@@ -24,17 +27,25 @@ struct TerraLinkApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updater.check()
+                    updater.showSheet = true
+                }
+            }
         }
 
         Settings {
             SettingsView()
                 .environmentObject(model)
+                .environmentObject(updater)
         }
     }
 }
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var updater: Updater
 
     var body: some View {
         Group {
@@ -44,6 +55,10 @@ struct RootView: View {
                 OnboardingView()
             }
         }
+        // In a background so it doesn't clash with the call sheet below (one .sheet per view on macOS 12).
+        .background(EmptyView().sheet(isPresented: $updater.showSheet) {
+            UpdateSheet().environmentObject(updater)
+        })
         .sheet(isPresented: Binding(
             get: { model.call != nil },
             set: { _ in }
@@ -51,6 +66,9 @@ struct RootView: View {
             CallView()
                 .environmentObject(model)
         }
-        .onAppear { model.autoStartIfConfigured() }
+        .onAppear {
+            model.autoStartIfConfigured()
+            updater.checkIfDue()
+        }
     }
 }

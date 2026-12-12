@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var updater: Updater
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -25,6 +26,25 @@ struct SettingsView: View {
                     .disabled(!model.isRunning)
             }
             note("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
+
+            Divider().padding(.vertical, 4)
+
+            sectionTitle("Updates")
+            row("Version") {
+                Text(updater.currentVersion).font(.system(.body, design: .monospaced))
+                Text(updater.state.statusText).foregroundColor(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+                if updater.state.release != nil {
+                    Button("Update…") { updater.showSheet = true }
+                } else {
+                    Button("Check Now") { updater.check() }
+                        .disabled(updater.state == .checking)
+                }
+            }
+            row("Automatically") {
+                Toggle("Check for updates daily", isOn: $updater.autoCheck).toggleStyle(.checkbox)
+            }
+            note("Updates come from github.com/\(Updater.repo) releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.")
 
             Divider().padding(.vertical, 4)
 

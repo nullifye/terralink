@@ -144,6 +144,8 @@ fun SettingsScreen(onBack: () -> Unit, onQuit: () -> Unit) {
 
             SectionFooter("Tap your name to change it. Nearby devices see the new name within a few seconds.")
 
+            UpdatesSection()
+
             SectionHeader("Radio")
             GroupCard {
                 ListRow(Icons.Filled.PowerSettingsNew, tl.red, "Stop radio & quit", titleColor = tl.red, onClick = onQuit)

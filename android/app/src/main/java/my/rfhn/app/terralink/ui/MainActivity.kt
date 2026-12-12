@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         NodeRepository.uiVisible = true
+        my.rfhn.app.terralink.core.Updater.checkIfDue()
     }
 
     override fun onStop() {

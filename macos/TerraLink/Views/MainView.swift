@@ -16,6 +16,7 @@ struct MainView: View {
                 HStack(spacing: 10) {
                     AppTitle(size: 15)
                     ConnectivityBadge(connectivity: model.connectivity)
+                    UpdateToolbarButton()
                 }
             }
             // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
