@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -12,6 +13,27 @@ val rustJniDir = layout.buildDirectory.dir("rustJniLibs")
 val uniffiDir = layout.buildDirectory.dir("generated/uniffi/kotlin")
 val abis: List<String> = (project.findProperty("terralink.abis") as String? ?: "arm64-v8a")
     .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
+// Release signing key, first match wins:
+// 1. CI: TERRALINK_KEYSTORE_FILE + TERRALINK_KEYSTORE_PASSWORD + TERRALINK_KEY_ALIAS + TERRALINK_KEY_PASSWORD;
+// 2. android/keystore.properties (git-ignored);
+// 3. ~/.terralink-signing/keystore.properties.
+// Keys: storeFile, storePassword, keyAlias, keyPassword. Without one, release builds use the debug key.
+val releaseKey: Properties? = run {
+    val envFile = System.getenv("TERRALINK_KEYSTORE_FILE")
+    if (!envFile.isNullOrBlank() && File(envFile).isFile) {
+        return@run Properties().apply {
+            setProperty("storeFile", envFile)
+            setProperty("storePassword", System.getenv("TERRALINK_KEYSTORE_PASSWORD") ?: "")
+            setProperty("keyAlias", System.getenv("TERRALINK_KEY_ALIAS") ?: "terralink")
+            setProperty("keyPassword", System.getenv("TERRALINK_KEY_PASSWORD") ?: System.getenv("TERRALINK_KEYSTORE_PASSWORD") ?: "")
+        }
+    }
+    listOf(rootProject.file("keystore.properties"), File(System.getProperty("user.home"), ".terralink-signing/keystore.properties"))
+        .firstOrNull { it.isFile }
+        ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
+        ?.takeIf { File(it.getProperty("storeFile", "")).isFile }
+}
 
 android {
     namespace = "my.rfhn.app.terralink"
@@ -29,13 +51,24 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseKey != null) {
+            create("release") {
+                storeFile = File(releaseKey.getProperty("storeFile"))
+                storePassword = releaseKey.getProperty("storePassword")
+                keyAlias = releaseKey.getProperty("keyAlias")
+                keyPassword = releaseKey.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with the debug key so the APK installs for testing; replace for distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            // Debug key only when no release key is configured (e.g. forks without the CI secrets).
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 

@@ -1,0 +1,163 @@
+# Builds the Rust core tests, the Android APKs and the macOS DMG on every push and pull request.
+# Pushing a tag like v0.4.1 also publishes a GitHub Release with the APKs and DMG attached.
+#
+# Android release signing needs these repository secrets (without them, APKs use a throwaway debug key):
+#   ANDROID_KEYSTORE_BASE64    base64 of the release .jks
+#   ANDROID_KEYSTORE_PASSWORD  keystore (and key) password
+#   ANDROID_KEY_ALIAS          key alias
+name: Build
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "28.2.13676358"
+  CMAKE_VERSION: "3.22.1"
+
+jobs:
+  core:
+    name: Rust core tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rust
+          key: core
+      - name: cargo test
+        working-directory: core-rust
+        run: cargo test
+
+  android:
+    name: Android APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Rust toolchain and Android targets
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rust
+          key: android
+      - name: cargo-ndk
+        run: command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
+      - name: Android NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" >/dev/null
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Release key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              echo "::error::Release tags need the ANDROID_KEYSTORE_* secrets"; exit 1
+            fi
+            echo "::warning::No release key: APKs are signed with a throwaway debug key"
+            exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "TERRALINK_KEYSTORE_FILE=$RUNNER_TEMP/release.jks"
+            echo "TERRALINK_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "TERRALINK_KEY_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "TERRALINK_KEY_ALIAS=${KEY_ALIAS:-terralink}"
+          } >> "$GITHUB_ENV"
+      - name: Build release APKs
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Name APKs and show signer
+        run: |
+          VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' android/app/build.gradle.kts)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          mkdir -p out
+          for f in android/app/build/outputs/apk/release/app-*-release.apk; do
+            abi=$(basename "$f" | sed 's/^app-\(.*\)-release\.apk$/\1/')
+            cp "$f" "out/TerraLink-$VERSION-$abi.apk"
+          done
+          for f in out/*.apk; do echo "$f"; "$BT/apksigner" verify --print-certs "$f" | grep -m1 "SHA-256"; done
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: out/*.apk
+          if-no-files-found: error
+
+  macos:
+    name: macOS DMG
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain and macOS targets
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rust
+          key: macos
+      - name: XcodeGen
+        run: brew install xcodegen
+      - name: Build universal app and DMG
+        # No signing certificate on the runner, so the app is ad-hoc signed.
+        run: ./macos/package_dmg.sh
+      - name: Name DMG
+        run: |
+          VERSION=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)".*/\1/p' macos/project.yml)
+          mkdir -p out
+          cp macos/dist/TerraLink.dmg "out/TerraLink-$VERSION-macOS.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: out/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [core, android, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches app version
+        run: |
+          VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' android/app/build.gradle.kts)
+          MAC=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)".*/\1/p' macos/project.yml)
+          TAG="${GITHUB_REF_NAME#v}"
+          [ "$TAG" = "$VERSION" ] && [ "$TAG" = "$MAC" ] || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match Android $VERSION / macOS $MAC"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "TerraLink ${GITHUB_REF_NAME#v}" --generate-notes

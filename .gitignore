@@ -23,3 +23,9 @@ xcuserdata/
 .DS_Store
 macos/dist/
 .vscode
+
+# Signing (never commit keys)
+android/keystore.properties
+*.jks
+*.keystore
+*.p12

@@ -61,6 +61,24 @@ open TerraLink.xcodeproj        # Run; the pre-build phase calls build_rust.sh
 ./package_dmg.sh                # universal Release app -> dist/TerraLink.dmg
 ```
 
+### CI (GitHub Actions)
+
+`.github/workflows/build.yml` runs on every push and pull request:
+- Rust core tests;
+- Android APKs on Linux (arm64-v8a and armeabi-v7a);
+- the universal macOS DMG on macOS.
+
+Builds are attached to each run as artifacts. Pushing a tag that matches the app version (for example `v0.4.1`)
+also publishes a GitHub Release with the APKs and DMG.
+
+- **Android signing:** APKs are signed with the release key from the `ANDROID_KEYSTORE_BASE64`,
+  `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS` secrets. Local release builds use the same key through
+  `~/.terralink-signing/keystore.properties` or `android/keystore.properties` (git-ignored). Without a key they
+  fall back to the debug key. Keep a backup of the keystore: Android only installs updates signed with the same key.
+- **macOS signing:** CI builds are ad-hoc signed, so macOS warns the first time. Right-click the app, choose
+  *Open*, or run `xattr -dr com.apple.quarantine /Applications/TerraLink.app`. Signing and notarizing need a
+  Developer ID certificate.
+
 ## Using it off-grid
 
 - **Same Wi-Fi / hotspot:** devices find each other automatically within one beacon interval (5 s Emergency mode,
