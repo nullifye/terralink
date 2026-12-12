@@ -39,8 +39,14 @@ object PeerTelemetry {
     /** A direct neighbour reached over a Bluetooth link: messages work, voice doesn't. */
     fun isBluetooth(p: PeerInfo) = isDirect(p) && p.linkKind == LinkKind.BLUETOOTH
 
+    /** A direct neighbour reached over a LoRa radio. */
+    fun isLora(p: PeerInfo) = isDirect(p) && p.linkKind == LinkKind.LORA
+
+    /** The route crosses LoRa: short texts only, and replies can take a minute. */
+    fun isSlow(p: PeerInfo) = p.slowRoute
+
     /** Voice needs a direct IP link (Wi-Fi, a hotspot or Wi-Fi Direct). */
-    fun canCall(p: PeerInfo) = isDirect(p) && !isBluetooth(p)
+    fun canCall(p: PeerInfo) = isDirect(p) && p.linkKind == LinkKind.IP
 
     const val VOICE_NEEDS_WIFI = "Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
 
@@ -56,9 +62,13 @@ object PeerTelemetry {
     }
 
     fun distanceLabel(p: PeerInfo): String {
-        if (!isDirect(p)) return "${p.hopCount} hops · out of direct range"
+        if (!isDirect(p)) return "${p.hopCount} hops · " + if (p.slowRoute) "via LoRa" else "out of direct range"
         return when (val d = shortDistance(p)) {
-            null -> if (isBluetooth(p)) "Bluetooth · no signal reading" else "Direct · no signal reading"
+            null -> when {
+                isBluetooth(p) -> "Bluetooth · no signal reading"
+                isLora(p) -> "LoRa radio link"
+                else -> "Direct · no signal reading"
+            }
             "very close" -> "Very close (under 1 m)"
             else -> d
         }

@@ -218,12 +218,27 @@ struct HopBadge: View {
     let hops: UInt8
     /// Direct over a Bluetooth link.
     var bluetooth = false
+    /// Direct over a LoRa radio.
+    var lora = false
+    /// The route crosses LoRa.
+    var slow = false
     /// Solid style for rows drawn on a selection highlight, where the tinted style disappears.
     var solid = false
 
+    init(hops: UInt8, bluetooth: Bool = false, lora: Bool = false, slow: Bool = false, solid: Bool = false) {
+        (self.hops, self.bluetooth, self.lora, self.slow, self.solid) = (hops, bluetooth, lora, slow, solid)
+    }
+
+    /// The badge for a peer.
+    init(peer p: PeerInfo, solid: Bool = false) {
+        self.init(hops: p.hopCount, bluetooth: PeerTelemetry.isBluetooth(p), lora: PeerTelemetry.isLora(p),
+                  slow: p.slowRoute, solid: solid)
+    }
+
     var body: some View {
-        let color = hops > 1 ? Color.orange : bluetooth ? PeerTelemetry.bluetoothColor : Color.green
-        Text(hops > 1 ? "\(hops) Hops" : bluetooth ? "Bluetooth" : "Direct")
+        let color = lora || (hops > 1 && slow) ? PeerTelemetry.loraColor
+            : hops > 1 ? Color.orange : bluetooth ? PeerTelemetry.bluetoothColor : Color.green
+        Text(lora ? "LoRa" : hops > 1 ? (slow ? "\(hops) Hops · LoRa" : "\(hops) Hops") : bluetooth ? "Bluetooth" : "Direct")
             .modifier(BadgeText())
             .background(solid ? color : color.opacity(0.2))
             .foregroundColor(solid ? .white : color)
@@ -257,13 +272,16 @@ struct PeerRow: View {
     /// "realme · Android 16 · ~3 m" (falls back to the address for peers on older versions).
     private var subtitle: String {
         let place = PeerTelemetry.isBluetooth(peer) ? (PeerTelemetry.shortDistance(peer) ?? "Bluetooth link")
-            : peer.hopCount <= 1 ? (PeerTelemetry.shortDistance(peer) ?? peer.ipAddress) : "via mesh relay"
+            : PeerTelemetry.isLora(peer) ? "LoRa radio link"
+            : peer.hopCount <= 1 ? (PeerTelemetry.shortDistance(peer) ?? peer.ipAddress)
+            : peer.slowRoute ? "via LoRa" : "via mesh relay"
         return [PeerTelemetry.deviceLabel(peer), place].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
+            Image(systemName: PeerTelemetry.isLora(peer) ? "antenna.radiowaves.left.and.right"
+                  : peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
                 // .primary follows the selection highlight (white on blue, dark on grey).
                 .foregroundColor(selected ? .primary : MeshLayout.color(peer))
                 .frame(width: 18)
@@ -276,7 +294,7 @@ struct PeerRow: View {
                             .foregroundColor(selected ? .primary : .green)
                             .help("Trusted peer")
                     }
-                    HopBadge(hops: peer.hopCount, bluetooth: PeerTelemetry.isBluetooth(peer), solid: selected)
+                    HopBadge(peer: peer, solid: selected)
                     BatteryIndicator(peer: peer, onHighlight: selected)
                     SoundIndicator(peer: peer, onHighlight: selected)
                 }
@@ -307,7 +325,7 @@ struct PeerRow: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .disabled(!PeerTelemetry.canCall(peer) || model.call != nil)
-            .help(PeerTelemetry.isBluetooth(peer) ? PeerTelemetry.voiceNeedsWifi
+            .help(PeerTelemetry.isBluetooth(peer) || PeerTelemetry.isLora(peer) || peer.slowRoute ? PeerTelemetry.voiceNeedsWifi
                   : peer.hopCount > 1 ? "Voice calls need a direct link" : "Call")
         }
         .padding(.vertical, 3)
@@ -319,6 +337,7 @@ struct AddPeerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var ip = ""
     @State private var port = String(AppModel.listenPort)
+    @State private var keep = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -330,12 +349,21 @@ struct AddPeerSheet: View {
                 TextField("192.168.49.1", text: $ip).textFieldStyle(.roundedBorder)
                 TextField("Port", text: $port).textFieldStyle(.roundedBorder).frame(width: 80)
             }
+            Toggle("Keep reconnecting (a device across a long-range Wi-Fi link)", isOn: $keep)
+                .toggleStyle(.checkbox)
+                .font(.callout)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Connect") {
-                    model.addPeer(ip: ip, port: UInt16(port) ?? AppModel.listenPort)
-                    dismiss()
+                    let ip = ip.trimmingCharacters(in: .whitespaces)
+                    let port = UInt16(port) ?? AppModel.listenPort
+                    if keep {
+                        if model.pinSite(ip: ip, port: port, label: "") { dismiss() }
+                    } else {
+                        model.addPeer(ip: ip, port: port)
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(ip.isEmpty)

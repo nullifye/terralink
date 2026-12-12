@@ -8,6 +8,9 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -30,14 +33,18 @@ import androidx.core.content.ContextCompat
  * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
  * Android advertises it as Service Data on UUID 0x4460; macOS advertises the
  * Local Name "T" + base64url(payload). Both forms are parsed here.
+ *
+ * Bluetooth Long Range: phones with LE Coded PHY also send the same advert as an extended,
+ * Coded-PHY advertising set (up to about 1 km in the open, phone to phone) and scan on every PHY;
+ * a sighting on Coded PHY is reported so links to that peer are opened over Coded PHY too.
  */
 class BleBeacon(
     private val context: Context,
     private val onAddress: (String, Int) -> Unit,
     /** (PeerID prefix as 8 hex chars, RSSI dBm), at most once per second per peer. */
     private val onRssi: (String, Int) -> Unit = { _, _ -> },
-    /** A peer that accepts Bluetooth links: (PeerID prefix, device, PSM, both sides have an IP). */
-    private val onLinkCandidate: (String, BluetoothDevice, Int, Boolean) -> Unit = { _, _, _, _ -> },
+    /** A peer that accepts Bluetooth links: (PeerID prefix, device, PSM, both sides have an IP, seen on Coded PHY). */
+    private val onLinkCandidate: (String, BluetoothDevice, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
     /** Bluetooth was switched on (true) or off (false). */
     private val onBluetoothState: (Boolean) -> Unit = {},
 ) {
@@ -82,6 +89,16 @@ class BleBeacon(
     }
 
     private val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+    /** This phone can send and receive Bluetooth Long Range (LE Coded PHY) adverts. */
+    val longRangeSupported: Boolean = runCatching {
+        adapter?.isLeCodedPhySupported == true && adapter.isLeExtendedAdvertisingSupported
+    }.getOrDefault(false)
+
+    /** Long Range adverts and scanning (when supported); set from Settings. */
+    @Volatile private var longRange = false
+    /** The Coded-PHY advertising set's payload while it runs. */
+    private var codedAdvertising: ByteArray? = null
     private var ownPrefix = ByteArray(4)
     private var advertising: ByteArray? = null
     private var scanning = false
@@ -100,6 +117,7 @@ class BleBeacon(
                     // The stack drops scans and adverts with the radio; start both again when it is back.
                     scanning = false
                     advertising = null
+                    codedAdvertising = null
                     onBluetoothState(false)
                 }
             }
@@ -107,6 +125,12 @@ class BleBeacon(
     }
 
     init {
+        Log.i(
+            TAG,
+            "Bluetooth Long Range: coded=${runCatching { adapter?.isLeCodedPhySupported }.getOrNull()} " +
+                "extended=${runCatching { adapter?.isLeExtendedAdvertisingSupported }.getOrNull()} " +
+                "maxAdv=${runCatching { adapter?.leMaximumAdvertisingDataLength }.getOrNull()}",
+        )
         ContextCompat.registerReceiver(
             context, stateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -118,6 +142,23 @@ class BleBeacon(
         if (psm == value) return
         psm = value
         refresh()
+    }
+
+    /** Turns Long Range adverts and scanning on or off (no effect when unsupported). */
+    @Synchronized
+    fun setLongRange(on: Boolean) {
+        val want = on && longRangeSupported
+        if (longRange == want) return
+        longRange = want
+        restartScan()
+        refresh()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun restartScan() {
+        if (!scanning) return
+        runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
+        scanning = false
     }
 
     private fun refresh() {
@@ -140,6 +181,13 @@ class BleBeacon(
         }
     }
 
+    private val codedCallback = object : AdvertisingSetCallback() {
+        override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+            if (status == ADVERTISE_SUCCESS) Log.i(TAG, "Long Range advert on (tx $txPower dBm)")
+            else Log.w(TAG, "Long Range advert failed: $status")
+        }
+    }
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val record = result.scanRecord ?: return
@@ -152,7 +200,10 @@ class BleBeacon(
                 lastRssi[hex] = now
                 onRssi(hex, result.rssi)
             }
-            if (ad.psm != 0) onLinkCandidate(hex, result.device, ad.psm, ad.ip != null && last?.first != null)
+            if (ad.psm != 0) {
+                val coded = result.primaryPhy == BluetoothDevice.PHY_LE_CODED
+                onLinkCandidate(hex, result.device, ad.psm, ad.ip != null && last?.first != null, coded)
+            }
             val ip = ad.ip ?: return
             val key = "$ip:${ad.port}"
             if (now - (lastReported[key] ?: 0L) < 30_000) return
@@ -170,9 +221,12 @@ class BleBeacon(
         if (!adapter.isEnabled) return
         try {
             if (!scanning && canScan()) {
+                val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+                // Extended adverts on every PHY the radio has, Coded (Long Range) included.
+                if (longRange) settings.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
                 adapter.bluetoothLeScanner?.startScan(
                     listOf(ScanFilter.Builder().setServiceUuid(SERVICE).build()),
-                    ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build(),
+                    settings.build(),
                     scanCallback,
                 )
                 scanning = true
@@ -199,11 +253,40 @@ class BleBeacon(
                     )
                 }
             }
+            // A Long Range failure must not stop the normal advert.
+            runCatching { updateCoded(if (longRange) payload else null) }
+                .onFailure { Log.w(TAG, "Long Range advert unavailable", it) }
         } catch (e: SecurityException) {
             Log.w(TAG, "BLE permission missing", e)
         } catch (e: IllegalStateException) {
             Log.w(TAG, "BLE unavailable", e)
         }
+    }
+
+    /** Runs the Coded-PHY advertising set with `payload` (null stops it). */
+    @SuppressLint("MissingPermission")
+    private fun updateCoded(payload: ByteArray?) {
+        if (payload.contentEquals(codedAdvertising) || !canAdvertise()) return
+        val adv = adapter?.bluetoothLeAdvertiser ?: return
+        if (codedAdvertising != null) adv.stopAdvertisingSet(codedCallback)
+        codedAdvertising = payload
+        if (payload == null) return
+        adv.startAdvertisingSet(
+            AdvertisingSetParameters.Builder()
+                .setLegacyMode(false)
+                .setConnectable(psm != 0)
+                .setScannable(false)
+                .setPrimaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .setSecondaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .setInterval(AdvertisingSetParameters.INTERVAL_HIGH)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+                .build(),
+            AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addServiceData(SERVICE, payload)
+                .build(),
+            null, null, null, codedCallback,
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -213,9 +296,11 @@ class BleBeacon(
         try {
             if (scanning) adapter?.bluetoothLeScanner?.stopScan(scanCallback)
             adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
+            if (codedAdvertising != null) adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(codedCallback)
         } catch (_: Exception) {
         }
         scanning = false
         advertising = null
+        codedAdvertising = null
     }
 }

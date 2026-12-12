@@ -23,7 +23,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if let p = peer, PeerTelemetry.isBluetooth(p) { BluetoothBanner() }
+            if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, PeerTelemetry.isBluetooth(p) { BluetoothBanner() }
             if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -84,7 +84,7 @@ struct ChatView: View {
                             HStack(spacing: 6) {
                                 Text(model.peerName(id)).font(.headline)
                                 if let p = peer {
-                                    HopBadge(hops: p.hopCount, bluetooth: PeerTelemetry.isBluetooth(p))
+                                    HopBadge(peer: p)
                                     BatteryIndicator(peer: p)
                                     SoundIndicator(peer: p)
                                 }
@@ -430,6 +430,20 @@ struct GrowingTextView: NSViewRepresentable {
 }
 
 /// Shown in a chat whose peer is reached over a Bluetooth link.
+struct LoraBanner: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "antenna.radiowaves.left.and.right").foregroundColor(PeerTelemetry.loraColor)
+            Text("LoRa link: text only, and messages can take a minute. Keep them short.")
+                .font(.callout)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(PeerTelemetry.loraColor.opacity(0.14))
+    }
+}
+
 struct BluetoothBanner: View {
     var body: some View {
         HStack(spacing: 8) {

@@ -2,7 +2,10 @@ package my.rfhn.app.terralink.ble
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.Context
@@ -12,6 +15,7 @@ import androidx.annotation.RequiresApi
 import uniffi.terralink_core.LinkDelegate
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -26,10 +30,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * no IP path reaches a peer. This class only moves bytes; the core frames, identifies, encrypts
  * and routes. The listening channel's PSM goes into the BLE advert so peers can connect without
  * pairing; a link is opened only when the core says IP doesn't reach that peer.
+ *
+ * A peer seen over Bluetooth Long Range (LE Coded PHY) is dialled over Coded PHY: a GATT
+ * connection on Coded PHY comes up first and the L2CAP channel rides on it; it stays open as long
+ * as the link.
  */
 @RequiresApi(Build.VERSION_CODES.Q)
 class BleLinks(
-    context: Context,
+    private val context: Context,
     /** The listening PSM changed (0 = not listening). */
     private val onPsm: (Int) -> Unit,
 ) : LinkDelegate {
@@ -41,8 +49,9 @@ class BleLinks(
         /** The side with the higher PeerID prefix waits this long, so usually only one side dials. */
         private const val DEFER_MS = 8_000L
         /** When both sides have an IP, Wi-Fi usually connects them within a beacon: give it time. */
-        private const val IP_GRACE_MS = 10_000L
+        private const val IP_GRACE_MS = 30_000L
         private const val READ_BUFFER = 4096
+        private const val CODED_CONNECT_MS = 15_000L
 
         val supported get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
@@ -63,7 +72,7 @@ class BleLinks(
     @Volatile private var running = false
     @Volatile var ownPrefix: String = ""
 
-    private inner class Link(val id: Int, val socket: BluetoothSocket) {
+    private inner class Link(val id: Int, val socket: BluetoothSocket, val gatt: BluetoothGatt?) {
         val closed = AtomicBoolean(false)
         val writer = ThreadPoolExecutor(
             1, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue(WRITE_QUEUE),
@@ -104,6 +113,7 @@ class BleLinks(
             links.remove(id)
             writer.shutdownNow()
             runCatching { socket.close() }
+            closeGatt(gatt)
             if (notifyCore) uniffi.terralink_core.linkClosed(id.toUInt())
         }
     }
@@ -147,7 +157,7 @@ class BleLinks(
                     break
                 }
                 Log.i(TAG, "incoming Bluetooth link open")
-                register(socket, outgoing = false)
+                register(socket, outgoing = false, gatt = null)
             }
         }, "tl-ble-accept").apply { isDaemon = true }.start()
     }
@@ -169,9 +179,9 @@ class BleLinks(
         dialer.shutdownNow()
     }
 
-    private fun register(socket: BluetoothSocket, outgoing: Boolean) {
+    private fun register(socket: BluetoothSocket, outgoing: Boolean, gatt: BluetoothGatt?) {
         val id = nextId.getAndIncrement()
-        val link = Link(id, socket)
+        val link = Link(id, socket, gatt)
         links[id] = link
         // The core must know the link before any bytes arrive from it.
         uniffi.terralink_core.linkOpened(id.toUInt(), outgoing)
@@ -182,7 +192,7 @@ class BleLinks(
 
     /** A TerraLink advert with a PSM was seen: connect if the core wants a link to that peer. */
     @SuppressLint("MissingPermission")
-    fun onSighting(prefix: String, device: BluetoothDevice, psm: Int, bothHaveIp: Boolean) {
+    fun onSighting(prefix: String, device: BluetoothDevice, psm: Int, bothHaveIp: Boolean, coded: Boolean = false) {
         if (psm <= 0 || !running || prefix in dialing) return
         val now = System.currentTimeMillis()
         val s = sightings.getOrPut(prefix) { longArrayOf(now, 0L) }
@@ -198,22 +208,66 @@ class BleLinks(
         if (!dialing.add(prefix)) return
         try {
             dialer.execute {
+                var gatt: BluetoothGatt? = null
                 try {
-                    Log.i(TAG, "dialing $prefix on PSM $psm")
+                    Log.i(TAG, "dialing $prefix on PSM $psm${if (coded) " over Long Range" else ""}")
+                    if (coded) {
+                        gatt = connectCoded(device)
+                        if (gatt == null) Log.i(TAG, "Long Range connection to $prefix failed; trying 1M")
+                    }
                     val socket = device.createInsecureL2capChannel(psm)
                     socket.connect()
                     Log.i(TAG, "outgoing Bluetooth link to $prefix open")
-                    if (!running) socket.close() else register(socket, outgoing = true)
+                    if (!running) {
+                        socket.close()
+                        closeGatt(gatt)
+                    } else {
+                        register(socket, outgoing = true, gatt = gatt)
+                    }
+                    gatt = null
                 } catch (e: IOException) {
                     Log.i(TAG, "connect to $prefix failed: ${e.message}")
                 } catch (e: SecurityException) {
                     Log.w(TAG, "BLUETOOTH_CONNECT missing", e)
                 } finally {
+                    closeGatt(gatt)
                     dialing.remove(prefix)
                 }
             }
         } catch (_: RejectedExecutionException) {
             dialing.remove(prefix)
+        }
+    }
+
+    /** Brings up an LE connection on Coded PHY (blocking, dialer thread). Null when it fails. */
+    @SuppressLint("MissingPermission")
+    private fun connectCoded(device: BluetoothDevice): BluetoothGatt? {
+        val up = CountDownLatch(1)
+        val cb = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) up.countDown()
+            }
+            override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+                Log.i(TAG, "link PHY tx=$txPhy rx=$rxPhy")
+            }
+        }
+        val gatt = device.connectGatt(
+            context, false, cb, BluetoothDevice.TRANSPORT_LE,
+            BluetoothDevice.PHY_LE_1M_MASK or BluetoothDevice.PHY_LE_CODED_MASK,
+        ) ?: return null
+        if (!up.await(CODED_CONNECT_MS, TimeUnit.MILLISECONDS)) {
+            closeGatt(gatt)
+            return null
+        }
+        return gatt
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeGatt(gatt: BluetoothGatt?) {
+        if (gatt == null) return
+        runCatching {
+            gatt.disconnect()
+            gatt.close()
         }
     }
 }

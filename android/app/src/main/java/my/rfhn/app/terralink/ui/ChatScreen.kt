@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -113,6 +114,22 @@ private fun BluetoothBanner() {
     }
 }
 
+/** Shown in a chat whose route crosses a LoRa radio link. */
+@Composable
+private fun LoraBanner() {
+    Row(
+        Modifier.fillMaxWidth().background(tl.amber.copy(alpha = 0.14f)).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.CellTower, null, tint = tl.amber, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "LoRa link: text only, and messages can take a minute. Keep them short.",
+            color = tl.text, fontSize = 13.sp,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(channel: Channel, onBack: () -> Unit) {
@@ -176,7 +193,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                     )
                                     if (peer != null) {
                                         Spacer(Modifier.width(6.dp))
-                                        HopBadge(peer.hopCount.toInt(), bluetooth)
+                                        PeerBadge(peer)
                                         Spacer(Modifier.width(6.dp))
                                         BatteryIndicator(peer)
                                         Spacer(Modifier.width(4.dp))
@@ -212,7 +229,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                     },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
-                if (bluetooth) BluetoothBanner()
+                if (peer != null && peer.slowRoute) LoraBanner() else if (bluetooth) BluetoothBanner()
                 if (peerId != null) ChatTrustBanner(peerId)
             }
         },

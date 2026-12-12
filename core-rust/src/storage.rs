@@ -173,6 +173,12 @@ impl MessageStore {
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pinned_sites (
+                address TEXT NOT NULL,
+                port    INTEGER NOT NULL,
+                label   TEXT NOT NULL,
+                PRIMARY KEY (address, port)
+            );
             CREATE TABLE IF NOT EXISTS peer_keys (
                 peer_id     TEXT PRIMARY KEY,
                 ed25519_pub BLOB NOT NULL,
@@ -436,6 +442,34 @@ impl MessageStore {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![key, value],
             );
+        }
+    }
+
+    /// Saved addresses kept connected: (address, port, label), oldest first.
+    pub fn pinned_sites(&self) -> Vec<(String, u16, String)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare("SELECT address, port, label FROM pinned_sites ORDER BY rowid") else {
+            return Vec::new();
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u16>(1)?, r.get::<_, String>(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn put_pinned_site(&self, address: &str, port: u16, label: &str) -> Result<(), TerraLinkError> {
+        let conn = self.conn.lock().map_err(|_| TerraLinkError::StorageFailure)?;
+        conn.execute(
+            "INSERT INTO pinned_sites (address, port, label) VALUES (?1, ?2, ?3)
+             ON CONFLICT(address, port) DO UPDATE SET label = excluded.label",
+            params![address, port, label],
+        )
+        .map(|_| ())
+        .map_err(|_| TerraLinkError::StorageFailure)
+    }
+
+    pub fn delete_pinned_site(&self, address: &str, port: u16) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM pinned_sites WHERE address = ?1 AND port = ?2", params![address, port]);
         }
     }
 

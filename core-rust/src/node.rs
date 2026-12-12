@@ -14,6 +14,7 @@ use crate::{
         Identity, VoiceCipher, TAG_LEN,
     },
     discovery::{self, now_epoch},
+    lora::{self, Priority, RadioEvent},
     mesh::{
         clean_meta, clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, DeviceMeta, DirectLink, DirectUpdate,
         Envelope, Hello, PeerStatus, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
@@ -22,7 +23,8 @@ use crate::{
     telemetry::safety_number,
     transport::{self, LinkManager, LinkTarget, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
-    LinkDelegate, NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, SavedPeerRecord, SoundMode, TerraLinkError,
+    LinkDelegate, NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, PinnedSite, RadioDelegate, RadioStatus,
+    SavedPeerRecord, SoundMode, TerraLinkError,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -45,10 +47,29 @@ use tokio::{
 use uuid::Uuid;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
+/// Handshakes across LoRa wait for several packets of airtime each way.
+const SLOW_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// Outbox retries across LoRa: no sooner than this, so retries don't crowd the air.
+const SLOW_BACKOFF_SECS: u64 = 90;
+const LORA_HELLO_EVERY: Duration = Duration::from_secs(300);
+/// A new name goes out over LoRa at most this often.
+const LORA_RENAME_GAP: Duration = Duration::from_secs(60);
+const LORA_ANNOUNCE_EVERY: Duration = Duration::from_secs(180);
+/// After the set of peers behind us changes, wait this long (for more changes) before announcing.
+const LORA_ANNOUNCE_SETTLE: Duration = Duration::from_secs(30);
+const LORA_FIRST_ANNOUNCE: Duration = Duration::from_secs(10);
+/// Hello requests and hello replies, per LoRa node.
+const LORA_ASK_GAP: Duration = Duration::from_secs(60);
+const LORA_PACE: Duration = Duration::from_millis(250);
+const LORA_TIMERS: Duration = Duration::from_secs(1);
+/// How often a pinned site that isn't answering is dialled again.
+const PIN_REDIAL: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONN_IDLE: Duration = Duration::from_secs(180);
 const RING_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_TEXT_BYTES: usize = 4000;
+/// Direct messages across LoRa must stay this short (encrypted text doesn't compress).
+const MAX_LORA_TEXT_BYTES: usize = 1000;
 const MAX_ATTEMPTS: u32 = 12;
 const MESSAGE_EXPIRY_SECS: u64 = 24 * 3600;
 const VOICE_HEADER: usize = 12;
@@ -132,6 +153,43 @@ pub struct Inner {
     clock: Instant,
     /// Last known-peers write per present peer: (when, name, ip, port). Bounds DB writes.
     known_written: Mutex<HashMap<String, (Instant, String, String, u16)>>,
+    radio_tx: mpsc::UnboundedSender<(u32, RadioInput)>,
+    lora: Mutex<LoraState>,
+    pinned: Mutex<Vec<Pin>>,
+}
+
+/// Input from the platform's radio driver, handled in order on the runtime.
+enum RadioInput {
+    Attached(String),
+    Data(Vec<u8>),
+    Detached,
+}
+
+/// LoRa housekeeping per radio.
+#[derive(Default)]
+struct LoraRadio {
+    hello_at: Option<Instant>,
+    hello_name: String,
+    announce_at: Option<Instant>,
+    announce_due: Option<Instant>,
+    /// (id, hops, slow) of the last segment announce.
+    announced: Vec<(String, u8, bool)>,
+}
+
+#[derive(Default)]
+struct LoraState {
+    radios: HashMap<u32, LoraRadio>,
+    /// (radio, node) → when we last asked it for its hello.
+    asked: HashMap<(u32, u32), Instant>,
+    /// (radio, node) → when we last sent it ours.
+    answered: HashMap<(u32, u32), Instant>,
+    timers_at: Option<Instant>,
+}
+
+struct Pin {
+    addr: SocketAddr,
+    label: String,
+    dialed: Option<Instant>,
 }
 
 struct Control {
@@ -198,6 +256,15 @@ impl Node {
         let guard = AntiSpamGuard::new(blocked, trusted, trusted_only);
         let (interval_tx, _) = watch::channel(config.beacon_interval_secs.clamp(2, 300));
         let (session_events, _) = broadcast::channel(64);
+        let (radio_tx, radio_rx) = mpsc::unbounded_channel();
+        let pinned: Vec<Pin> = store
+            .pinned_sites()
+            .into_iter()
+            .filter_map(|(a, port, label)| {
+                let ip: IpAddr = a.parse().ok()?;
+                Some(Pin { addr: SocketAddr::new(ip, port), label, dialed: None })
+            })
+            .collect();
 
         let inner = Arc::new(Inner {
             routes: Mutex::new(RoutingTable::new(&id)),
@@ -230,6 +297,9 @@ impl Node {
             guard,
             clock: Instant::now(),
             known_written: Mutex::new(HashMap::new()),
+            radio_tx,
+            lora: Mutex::new(LoraState::default()),
+            pinned: Mutex::new(pinned),
         });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -249,6 +319,7 @@ impl Node {
                                 tokio::spawn(discovery::run(task_inner.clone()));
                             }
                             tokio::spawn(maintenance_loop(task_inner.clone()));
+                            tokio::spawn(radio_loop(task_inner.clone(), radio_rx));
                         }
                         _ => eprintln!("[terralink] failed to register sockets with the runtime"),
                     }
@@ -468,6 +539,91 @@ impl Node {
         !inner.is_stopped()
             && inner.links.ble_count() < MAX_BLE_LINKS
             && inner.routes.lock().map(|r| r.ble_wanted(id_prefix)).unwrap_or(false)
+    }
+
+    pub fn set_radio_delegate(&self, delegate: Arc<dyn RadioDelegate>) {
+        self.inner.links.radios.set_delegate(delegate);
+    }
+
+    pub fn radio_attached(&self, radio_id: u32, name: &str) {
+        let _ = self.inner.radio_tx.send((radio_id, RadioInput::Attached(name.to_string())));
+    }
+
+    pub fn radio_data(&self, radio_id: u32, data: Vec<u8>) {
+        let _ = self.inner.radio_tx.send((radio_id, RadioInput::Data(data)));
+    }
+
+    pub fn radio_detached(&self, radio_id: u32) {
+        let _ = self.inner.radio_tx.send((radio_id, RadioInput::Detached));
+    }
+
+    pub fn radio_status(&self) -> Vec<RadioStatus> {
+        let inner = &self.inner;
+        inner
+            .links
+            .radios
+            .status()
+            .into_iter()
+            .map(|s| RadioStatus {
+                lora_peers: inner
+                    .routes
+                    .lock()
+                    .map(|r| r.lora_count(s.radio_id).min(u16::MAX as usize) as u16)
+                    .unwrap_or(0),
+                radio_id: s.radio_id,
+                name: s.name,
+                node_num: s.node_num,
+                ready: s.ready,
+                queued: s.queued,
+            })
+            .collect()
+    }
+
+    /// Saves an address to keep connected (a device across a routed long-range Wi-Fi link) and
+    /// dials it now.
+    pub fn add_pinned_site(&self, address: &str, port: u16, label: &str) -> Result<(), TerraLinkError> {
+        let ip: IpAddr = address.trim().parse().map_err(|_| TerraLinkError::InvalidInput)?;
+        if port == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        let label = clean_meta(label);
+        let addr = SocketAddr::new(ip, port);
+        self.inner.store.put_pinned_site(&ip.to_string(), port, &label)?;
+        if let Ok(mut p) = self.inner.pinned.lock() {
+            p.retain(|x| x.addr != addr);
+            p.push(Pin { addr, label, dialed: Some(Instant::now()) });
+        }
+        self.inner.links.send_hello(LinkTarget::Tcp(addr));
+        Ok(())
+    }
+
+    pub fn remove_pinned_site(&self, address: &str, port: u16) {
+        let address = address.trim();
+        let key = address.parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_else(|_| address.to_string());
+        self.inner.store.delete_pinned_site(&key, port);
+        if let Ok(mut p) = self.inner.pinned.lock() {
+            p.retain(|x| !(x.addr.ip().to_string() == key && x.addr.port() == port));
+        }
+    }
+
+    pub fn pinned_sites(&self) -> Vec<PinnedSite> {
+        let inner = &self.inner;
+        let pins: Vec<(SocketAddr, String)> =
+            inner.pinned.lock().map(|p| p.iter().map(|x| (x.addr, x.label.clone())).collect()).unwrap_or_default();
+        let Ok(r) = inner.routes.lock() else { return Vec::new() };
+        pins.into_iter()
+            .map(|(addr, label)| {
+                let (peer_id, peer_name, connected) = r.ip_neighbor_at(addr).unwrap_or_default();
+                PinnedSite {
+                    address: addr.ip().to_string(),
+                    port: addr.port(),
+                    label,
+                    peer_id: if connected { peer_id } else { String::new() },
+                    peer_name: if connected { peer_name } else { String::new() },
+                    connected,
+                }
+            })
+            .collect()
     }
 
     /// Peers currently reachable, without blocked ones (they stay in the routing table so the mesh
@@ -768,11 +924,17 @@ impl Inner {
         if let Some(link) = update.close_ble {
             self.links.close_ble(link);
         }
+        self.peers_lost(update.lost);
         if let Some(info) = update.info {
             self.emit_peer(info);
         }
         if update.is_new {
-            self.send_announce_to(peer_id);
+            let link = self.routes.lock().ok().and_then(|r| r.direct_link(peer_id));
+            match link.and_then(|l| l.radio()) {
+                // LoRa neighbours get the segment's shared announce.
+                Some(radio) => self.lora_announce_soon(radio),
+                None => self.send_announce_to(peer_id),
+            }
             self.outbox_kick.notify_one();
         }
     }
@@ -787,7 +949,256 @@ impl Inner {
             if let Some(info) = info {
                 self.emit_peer(info);
             }
+            let changed = self.routes.lock().map(|mut r| r.take_changed()).unwrap_or_default();
+            for info in changed {
+                self.emit_peer(info);
+            }
             self.peers_lost(lost);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // LoRa radios
+    // ---------------------------------------------------------------------
+
+    fn on_radio_input(self: &Arc<Self>, radio: u32, input: RadioInput) {
+        let now = Instant::now();
+        match input {
+            RadioInput::Attached(name) => {
+                self.links.radios.attach(radio, &name);
+                if let Ok(mut l) = self.lora.lock() {
+                    l.radios.insert(radio, LoraRadio::default());
+                }
+            }
+            RadioInput::Detached => {
+                self.links.radios.detach(radio);
+                if let Ok(mut l) = self.lora.lock() {
+                    l.radios.remove(&radio);
+                    l.asked.retain(|(r, _), _| *r != radio);
+                    l.answered.retain(|(r, _), _| *r != radio);
+                }
+                let (changed, lost) = match self.routes.lock() {
+                    Ok(mut r) => r.drop_lora(radio, now),
+                    Err(_) => return,
+                };
+                for info in changed {
+                    self.emit_peer(info);
+                }
+                self.peers_lost(lost);
+            }
+            RadioInput::Data(bytes) => {
+                for ev in self.links.radios.input(radio, &bytes, now) {
+                    match ev {
+                        RadioEvent::Ready => {
+                            self.send_lora_hello(radio, lora::BROADCAST);
+                            let name = self.name();
+                            if let Ok(mut l) = self.lora.lock() {
+                                let st = l.radios.entry(radio).or_default();
+                                st.hello_at = Some(now);
+                                st.hello_name = name;
+                                st.announce_at = Some(now);
+                                st.announce_due = Some(now + LORA_FIRST_ANNOUNCE);
+                                st.announced.clear();
+                            }
+                        }
+                        // Configuration starts again; Ready follows.
+                        RadioEvent::Rebooted => {}
+                        RadioEvent::HelloRequest { node } => self.answer_lora(radio, node, now),
+                        RadioEvent::Frame { node, wire, .. } => self.on_lora_frame(radio, node, &wire, now),
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_lora_frame(self: &Arc<Self>, radio: u32, node: u32, wire: &[u8], now: Instant) {
+        let Ok(wire) = rmp_serde::from_slice::<Wire>(wire) else { return };
+        if let Ok(mut r) = self.routes.lock() {
+            r.touch_lora(radio, node, now);
+        }
+        match wire {
+            Wire::Hello(h) => self.on_lora_hello(radio, node, h, now),
+            Wire::Env(env) => {
+                let peer = self.routes.lock().ok().and_then(|r| r.lora_peer(radio, node));
+                // Someone we haven't heard say hello (it came up while we were away).
+                let Some(peer) = peer else {
+                    self.ask_lora(radio, node, now);
+                    return;
+                };
+                if !self.guard.allow_link(&peer, self.now_ms()) {
+                    return;
+                }
+                if let Ok(mut r) = self.routes.lock() {
+                    r.touch_direct(&peer, false, now);
+                }
+                self.handle_envelope_via(env, Some(peer), Some(radio));
+            }
+        }
+    }
+
+    fn on_lora_hello(self: &Arc<Self>, radio: u32, node: u32, h: Hello, now: Instant) {
+        let peer = h.peer_id;
+        if peer == self.id || !valid_peer_id(&peer) {
+            return;
+        }
+        let update = match self.routes.lock() {
+            Ok(mut r) => {
+                let (meta, status) = r.lora_hello_details(&peer, &h.meta, &h.status);
+                r.upsert_link(&peer, &h.name, &meta, &status, DirectLink::Lora { radio, node }, now)
+            }
+            Err(_) => return,
+        };
+        let is_new = update.is_new;
+        self.apply_direct_update(&peer, update);
+        if is_new {
+            // It may not know us yet either.
+            self.answer_lora(radio, node, now);
+        }
+    }
+
+    /// Sends our hello to one LoRa node, at most once a minute per node.
+    fn answer_lora(&self, radio: u32, node: u32, now: Instant) {
+        let due = self.lora.lock().map(|mut l| rate_ok(&mut l.answered, (radio, node), now)).unwrap_or(false);
+        if due {
+            self.send_lora_hello(radio, node);
+        }
+    }
+
+    /// Asks a LoRa node for its hello, at most once a minute per node.
+    fn ask_lora(&self, radio: u32, node: u32, now: Instant) {
+        let due = self.lora.lock().map(|mut l| rate_ok(&mut l.asked, (radio, node), now)).unwrap_or(false);
+        if due {
+            self.links.radios.request_hello(radio, node);
+        }
+    }
+
+    /// A hello slimmed for LoRa: no device details or status (announces carry status).
+    fn send_lora_hello(&self, radio: u32, to: u32) {
+        let hello = Hello {
+            peer_id: self.id.clone(),
+            name: self.name(),
+            port: self.port,
+            meta: DeviceMeta { app: self.meta.app.clone(), ..DeviceMeta::default() },
+            status: PeerStatus::default(),
+        };
+        if let Ok(body) = rmp_serde::to_vec(&Wire::Hello(hello)) {
+            self.links.radios.send(radio, to, &body, Priority::Low);
+        }
+    }
+
+    /// Announces to `radio`'s LoRa nodes soon (a new one joined).
+    fn lora_announce_soon(&self, radio: u32) {
+        if let Ok(mut l) = self.lora.lock() {
+            if let Some(st) = l.radios.get_mut(&radio) {
+                let at = Instant::now() + LORA_ANNOUNCE_SETTLE;
+                st.announce_due = Some(st.announce_due.map_or(at, |d| d.min(at)));
+            }
+        }
+    }
+
+    /// Periodic LoRa traffic: hellos (and renames), and the segment announce when it is due or
+    /// what we reach changed.
+    fn lora_timers(&self, now: Instant) {
+        let due = {
+            let Ok(mut l) = self.lora.lock() else { return };
+            let due = l.timers_at.is_none_or(|t| now.saturating_duration_since(t) >= LORA_TIMERS);
+            if due {
+                l.timers_at = Some(now);
+                l.asked.retain(|_, t| now.saturating_duration_since(*t) < LORA_ASK_GAP);
+                l.answered.retain(|_, t| now.saturating_duration_since(*t) < LORA_ASK_GAP);
+            }
+            due
+        };
+        if !due {
+            return;
+        }
+        let name = self.name();
+        for radio in self.links.radios.ids() {
+            if !self.links.radios.is_ready(radio) {
+                continue;
+            }
+            let peers = self.routes.lock().map(|r| r.segment_announce(radio)).unwrap_or_default();
+            let sig: Vec<(String, u8, bool)> = peers.iter().map(|p| (p.id.clone(), p.hops, p.slow)).collect();
+            let (hello, announce) = {
+                let Ok(mut l) = self.lora.lock() else { return };
+                let st = l.radios.entry(radio).or_default();
+                let since = |t: Option<Instant>| t.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+                let hello = since(st.hello_at) >= LORA_HELLO_EVERY
+                    || (st.hello_name != name && since(st.hello_at) >= LORA_RENAME_GAP);
+                if hello {
+                    st.hello_at = Some(now);
+                    st.hello_name = name.clone();
+                }
+                if st.announced != sig && st.announce_due.is_none() {
+                    st.announce_due = Some(now + LORA_ANNOUNCE_SETTLE);
+                }
+                let announce =
+                    since(st.announce_at) >= LORA_ANNOUNCE_EVERY || st.announce_due.is_some_and(|d| now >= d);
+                if announce {
+                    st.announce_at = Some(now);
+                    st.announce_due = None;
+                    st.announced = sig;
+                }
+                (hello, announce)
+            };
+            if hello {
+                self.send_lora_hello(radio, lora::BROADCAST);
+            }
+            // Nothing behind us: LoRa nodes know us from our hello.
+            if announce && !peers.is_empty() {
+                self.send_segment_announce(radio, peers);
+            }
+        }
+    }
+
+    /// One announce for every TerraLink node on the radio, cut down until it fits LoRa.
+    fn send_segment_announce(&self, radio: u32, mut peers: Vec<crate::mesh::AnnouncedPeer>) {
+        let status = Some(self.status());
+        loop {
+            let env = self.new_envelope(None, 1, Body::Announce { peers: peers.clone(), status: status.clone() });
+            let Ok(body) = rmp_serde::to_vec(&Wire::Env(env.clone())) else { return };
+            if lora::fits(&body) || peers.is_empty() {
+                self.mark_seen(&env.id);
+                self.links.radios.send(radio, lora::BROADCAST, &body, Priority::Low);
+                return;
+            }
+            peers.truncate(peers.len() / 2);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Pinned sites
+    // ---------------------------------------------------------------------
+
+    /// Says hello to pinned sites that aren't answering over IP.
+    fn dial_pinned(&self) {
+        let now = Instant::now();
+        let addrs: Vec<SocketAddr> = self
+            .pinned
+            .lock()
+            .map(|p| {
+                p.iter()
+                    .filter(|x| x.dialed.is_none_or(|t| now.saturating_duration_since(t) >= PIN_REDIAL))
+                    .map(|x| x.addr)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for addr in addrs {
+            let up = self
+                .routes
+                .lock()
+                .ok()
+                .and_then(|r| r.ip_neighbor_at(addr))
+                .is_some_and(|(_, _, fresh)| fresh);
+            if up {
+                continue;
+            }
+            if let Ok(mut p) = self.pinned.lock() {
+                if let Some(x) = p.iter_mut().find(|x| x.addr == addr) {
+                    x.dialed = Some(now);
+                }
+            }
+            self.links.send_hello(LinkTarget::Tcp(addr));
         }
     }
 
@@ -796,12 +1207,13 @@ impl Inner {
             Ok(r) => (r.announce_for(neighbor), r.direct_link(neighbor)),
             Err(_) => return,
         };
-        let Some(link) = link else { return };
+        // LoRa neighbours share one announce per radio (see `lora_timers`).
+        let Some(link) = link.filter(|l| l.radio().is_none()) else { return };
         let status = Some(self.status());
         let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers, status });
         self.mark_seen(&env.id);
         if let Some(frame) = transport::encode_wire(&Wire::Env(env)) {
-            self.links.send(link, frame);
+            self.links.send(link, frame, Priority::Low);
         }
     }
 
@@ -824,27 +1236,50 @@ impl Inner {
     fn originate(&self, dst: Option<String>, body: Body) {
         let env = self.new_envelope(dst, DEFAULT_TTL, body);
         self.mark_seen(&env.id);
-        self.dispatch(&env, None);
+        self.dispatch(&env, None, None);
     }
 
-    fn dispatch(&self, env: &Envelope, exclude: Option<&str>) {
+    /// Sends an envelope towards its destination, or floods it. Floods go out once per LoRa
+    /// radio (one broadcast reaches every TerraLink node on it), never back onto the radio
+    /// they came in on, and unicasts without a route don't flood onto LoRa at all.
+    fn dispatch(&self, env: &Envelope, exclude: Option<&str>, from_radio: Option<u32>) {
         let Some(frame) = transport::encode_wire(&Wire::Env(env.clone())) else { return };
+        let prio = match &env.body {
+            Body::Broadcast(_) => Priority::Mid,
+            Body::Announce { .. } => Priority::Low,
+            _ => Priority::High,
+        };
         let targets = match self.routes.lock() {
             Ok(r) => match env.dst.as_deref() {
                 Some(d) => match r.next_hop(d) {
                     Some((hop, link)) if Some(hop.as_str()) != exclude => vec![link],
-                    _ => r.neighbors_except(exclude),
+                    _ => r.neighbors_except(exclude).into_iter().filter(|l| l.radio().is_none()).collect(),
                 },
                 None => r.neighbors_except(exclude),
             },
             Err(_) => return,
         };
+        let mut cast = HashSet::new();
         for link in targets {
-            self.links.send(link, frame.clone());
+            let link = match link {
+                LinkTarget::Lora { radio, .. } if env.dst.is_none() => LinkTarget::LoraCast(radio),
+                l => l,
+            };
+            if let LinkTarget::LoraCast(radio) = link {
+                if Some(radio) == from_radio || !cast.insert(radio) {
+                    continue;
+                }
+            }
+            self.links.send(link, frame.clone(), prio);
         }
     }
 
     fn handle_envelope(self: &Arc<Self>, env: Envelope, from: Option<String>) {
+        self.handle_envelope_via(env, from, None);
+    }
+
+    /// `handle_envelope` for an envelope that arrived on LoRa radio `radio`.
+    fn handle_envelope_via(self: &Arc<Self>, env: Envelope, from: Option<String>, radio: Option<u32>) {
         if !self.mark_seen(&env.id) || env.src == self.id || !valid_peer_id(&env.src) {
             return;
         }
@@ -878,25 +1313,25 @@ impl Inner {
             }
             Some(_) => {
                 if self.guard.allow_relay(&key, now) {
-                    self.forward(env, from);
+                    self.forward(env, from, radio);
                 }
             }
             None => {
                 if !blocked {
                     self.deliver(env.clone());
                 }
-                self.forward(env, from);
+                self.forward(env, from, radio);
             }
         }
     }
 
-    fn forward(&self, mut env: Envelope, from: Option<String>) {
+    fn forward(&self, mut env: Envelope, from: Option<String>, from_radio: Option<u32>) {
         if env.ttl <= 1 {
             return;
         }
         env.ttl -= 1;
         env.hops = env.hops.saturating_add(1);
-        self.dispatch(&env, from.as_deref());
+        self.dispatch(&env, from.as_deref(), from_radio);
     }
 
     fn deliver(self: &Arc<Self>, env: Envelope) {
@@ -994,7 +1429,8 @@ impl Inner {
                 }
             }
         };
-        let _ = timeout(SESSION_TIMEOUT, wait).await;
+        let slow = self.routes.lock().map(|r| r.is_slow(peer)).unwrap_or(false);
+        let _ = timeout(if slow { SLOW_SESSION_TIMEOUT } else { SESSION_TIMEOUT }, wait).await;
         if self.crypto.has_session(peer) {
             if initiated {
                 // msg1 → msg2 is one network round trip (plus a little crypto).
@@ -1050,6 +1486,9 @@ impl Inner {
             return Err(TerraLinkError::PeerNotFound);
         }
         let text = Self::validate_text(text)?;
+        if text.len() > MAX_LORA_TEXT_BYTES && self.routes.lock().map(|r| r.is_slow(peer_id)).unwrap_or(false) {
+            return Err(TerraLinkError::TooLongForLora);
+        }
         let msg = ChatMessage {
             message_id: Uuid::new_v4().to_string(),
             sender_id: self.id.clone(),
@@ -1212,15 +1651,15 @@ impl Inner {
             if self.guard.is_blocked(&item.recipient_id) {
                 continue; // paused while blocked
             }
-            let reachable = self
+            let (reachable, slow) = self
                 .routes
                 .lock()
-                .map(|r| r.contains(&item.recipient_id))
-                .unwrap_or(false);
+                .map(|r| (r.contains(&item.recipient_id), r.is_slow(&item.recipient_id)))
+                .unwrap_or((false, false));
             if !reachable {
                 continue; // store-and-forward: wait until a route appears
             }
-            let backoff = (10 * u64::from(item.attempts)).min(60);
+            let backoff = if slow { SLOW_BACKOFF_SECS } else { (10 * u64::from(item.attempts)).min(60) };
             if item.attempts > 0 && now < item.last_attempt + backoff {
                 continue;
             }
@@ -1262,7 +1701,12 @@ impl Inner {
             }
             Err(_) => return,
         };
+        let changed = self.routes.lock().map(|mut r| r.take_changed()).unwrap_or_default();
+        for info in changed {
+            self.emit_peer(info);
+        }
         self.peers_lost(lost);
+        self.dial_pinned();
         // Links of pruned, duplicate or IP-reachable peers, and links that never said hello.
         self.links.gc_ble(&ble_in_use, HELLO_TIMEOUT);
         let now = now_epoch();
@@ -1347,7 +1791,9 @@ impl Inner {
             let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             match r.direct_addr(peer_id) {
                 Some(a) => a,
-                None if matches!(r.direct_link(peer_id), Some(LinkTarget::Ble(_))) => {
+                None if matches!(r.direct_link(peer_id), Some(LinkTarget::Ble(_) | LinkTarget::Lora { .. }))
+                    || r.is_slow(peer_id) =>
+                {
                     return Err(TerraLinkError::VoiceNeedsWifi)
                 }
                 None if r.contains(peer_id) => return Err(TerraLinkError::PeerNotDirect),
@@ -1781,6 +2227,43 @@ async fn ble_reader(inner: Arc<Inner>, link: u32, mut rx: mpsc::Receiver<Vec<u8>
     }
     inner.links.close_ble(link);
     inner.on_ble_closed(link);
+}
+
+/// True (and records `now`) when `key` wasn't served in the last LORA_ASK_GAP.
+fn rate_ok(map: &mut HashMap<(u32, u32), Instant>, key: (u32, u32), now: Instant) -> bool {
+    match map.get(&key) {
+        Some(t) if now.saturating_duration_since(*t) < LORA_ASK_GAP => false,
+        _ => {
+            map.insert(key, now);
+            true
+        }
+    }
+}
+
+/// Radio input in arrival order, the LoRa send pacing, and LoRa timers. Idle without radios.
+async fn radio_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<(u32, RadioInput)>) {
+    let mut pace = interval(LORA_PACE);
+    pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        if inner.links.radios.is_empty() {
+            match rx.recv().await {
+                Some((radio, input)) => inner.on_radio_input(radio, input),
+                None => return,
+            }
+            continue;
+        }
+        tokio::select! {
+            m = rx.recv() => match m {
+                Some((radio, input)) => inner.on_radio_input(radio, input),
+                None => return,
+            },
+            _ = pace.tick() => {
+                let now = Instant::now();
+                inner.lora_timers(now);
+                inner.links.radios.pump(now);
+            }
+        }
+    }
 }
 
 async fn maintenance_loop(inner: Arc<Inner>) {

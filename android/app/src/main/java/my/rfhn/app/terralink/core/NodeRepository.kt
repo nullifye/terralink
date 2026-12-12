@@ -28,6 +28,8 @@ import uniffi.terralink_core.NodeConfig
 import uniffi.terralink_core.NodeEventHandler
 import uniffi.terralink_core.PeerDetails
 import uniffi.terralink_core.PeerInfo
+import uniffi.terralink_core.PinnedSite
+import uniffi.terralink_core.RadioStatus
 import uniffi.terralink_core.SavedPeerRecord
 import uniffi.terralink_core.SoundMode
 import uniffi.terralink_core.TerraLinkException
@@ -99,6 +101,16 @@ object NodeRepository {
     private val _trustedOnly = MutableStateFlow(false)
     val trustedOnly: StateFlow<Boolean> = _trustedOnly.asStateFlow()
 
+    /** The LoRa radio driver while the service runs. */
+    @Volatile var lora: my.rfhn.app.terralink.radio.LoraRadio? = null
+
+    private val _longRange = MutableStateFlow(true)
+    /** Bluetooth Long Range (Coded PHY) adverts and links, when the phone supports them. */
+    val longRange: StateFlow<Boolean> = _longRange.asStateFlow()
+
+    private val _longRangeSupported = MutableStateFlow<Boolean?>(null)
+    val longRangeSupported: StateFlow<Boolean?> = _longRangeSupported.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
@@ -115,6 +127,7 @@ object NodeRepository {
     fun init(context: Context) {
         app = context.applicationContext
         _displayName.value = prefs.getString("name", "") ?: ""
+        _longRange.value = prefs.getBoolean("ble_long_range", true)
         _beaconMode.value = runCatching { BeaconMode.valueOf(prefs.getString("beacon", "") ?: "") }
             .getOrDefault(BeaconMode.EMERGENCY)
         wifiDirect = WifiDirect(app) { refreshConnectivity() }
@@ -262,6 +275,35 @@ object NodeRepository {
         _beaconMode.value = mode
         prefs.edit().putString("beacon", mode.name).apply()
         uniffi.terralink_core.setBeaconInterval(mode.seconds)
+    }
+
+    fun setLongRange(on: Boolean) {
+        _longRange.value = on
+        prefs.edit().putBoolean("ble_long_range", on).apply()
+    }
+
+    /** From the service, once its Bluetooth beacon knows. */
+    fun setLongRangeSupported(supported: Boolean) {
+        _longRangeSupported.value = supported
+    }
+
+    fun radioStatus(): List<RadioStatus> =
+        if (_running.value) uniffi.terralink_core.radioStatus() else emptyList()
+
+    fun pinnedSites(): List<PinnedSite> =
+        if (_running.value) uniffi.terralink_core.pinnedSites() else emptyList()
+
+    /** Keeps `ip:port` connected (a device across a routed long-range Wi-Fi link). */
+    fun pinSite(ip: String, port: UShort, label: String): Boolean = try {
+        uniffi.terralink_core.addPinnedSite(ip, port, label)
+        true
+    } catch (e: Exception) {
+        _error.value = "Could not pin $ip: ${describe(e)}"
+        false
+    }
+
+    fun unpinSite(ip: String, port: UShort) {
+        if (_running.value) uniffi.terralink_core.removePinnedSite(ip, port)
     }
 
     fun clearError() {
@@ -492,6 +534,7 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.PeerNotFound -> "peer not reachable"
     is TerraLinkException.PeerNotDirect -> "voice calls need a direct (1-hop) link"
     is TerraLinkException.VoiceNeedsWifi -> "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
+    is TerraLinkException.TooLongForLora -> "messages over LoRa must be 1,000 characters or shorter"
     is TerraLinkException.CallInProgress -> "another call is in progress"
     is TerraLinkException.NoActiveCall -> "no active call"
     is TerraLinkException.InvalidInput -> "invalid input"

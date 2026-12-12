@@ -27,6 +27,23 @@ namespace terralink_core {
     // True when a link should be opened to the device advertising this PeerID prefix.
     boolean link_wanted(string id_prefix);
 
+    // ---- LoRa radios (Meshtastic firmware, connected over Bluetooth by the platform) ----
+    // The platform passes the radio's client-API messages through; the core speaks the API.
+    void set_radio_delegate(RadioDelegate delegate);
+    // Connected and ready for writes: the core starts the configuration download.
+    void radio_attached(u32 radio_id, string name);
+    // One FromRadio value (as read from the FromRadio characteristic).
+    void radio_data(u32 radio_id, bytes data);
+    void radio_detached(u32 radio_id);
+    sequence<RadioStatus> radio_status();
+
+    // ---- Pinned sites (devices across routed long-range Wi-Fi bridges) -----
+    // Kept connected: re-dialled whenever the device there isn't heard.
+    [Throws=TerraLinkError]
+    void add_pinned_site(string address, u16 port, string label);
+    void remove_pinned_site(string address, u16 port);
+    sequence<PinnedSite> pinned_sites();
+
     // ---- Peer telemetry -----------------------------------------------------
     // BLE sighting: peer_ref is "ip:port", a full PeerID or a ≥ 8-hex PeerID prefix.
     void update_peer_rssi(string peer_ref, i16 rssi_dbm);
@@ -101,6 +118,8 @@ dictionary PeerInfo {
     u8 hop_count;        // 1 = direct
     string route_parent; // peer just before this one on its route; empty = direct
     LinkKind link_kind;
+    // The route crosses a LoRa radio link: text only, and replies can take a minute.
+    boolean slow_route;
     u64 last_seen_epoch;
     u64 first_seen_epoch; // when this node first saw the peer (this run)
     string device_brand;
@@ -122,6 +141,7 @@ dictionary PeerInfo {
 enum LinkKind {
     "Ip",
     "Bluetooth",
+    "Lora",
     "Relayed",
 };
 
@@ -147,6 +167,29 @@ dictionary PeerDetails {
     boolean blocked;
     u32 connection_count;
     u64? known_since_epoch;
+};
+
+dictionary RadioStatus {
+    u32 radio_id;
+    string name;
+    // The radio's Meshtastic node number (0 until it reports it).
+    u32 node_num;
+    // Configuration finished: the radio carries traffic.
+    boolean ready;
+    // TerraLink devices heard over this radio's LoRa mesh.
+    u16 lora_peers;
+    // Fragments waiting for airtime.
+    u16 queued;
+};
+
+dictionary PinnedSite {
+    string address;
+    u16 port;
+    string label;
+    // The device answering at the address while connected, else empty.
+    string peer_id;
+    string peer_name;
+    boolean connected;
 };
 
 dictionary NetInterface {
@@ -241,6 +284,7 @@ enum TerraLinkError {
     "PeerNotFound",
     "PeerNotDirect",
     "VoiceNeedsWifi",
+    "TooLongForLora",
     "CallInProgress",
     "NoActiveCall",
     "InvalidInput",
@@ -251,6 +295,12 @@ enum TerraLinkError {
 callback interface LinkDelegate {
     boolean send_frame(u32 link_id, bytes data);
     void close_link(u32 link_id);
+};
+
+// Implemented by the platform's LoRa radio driver: queues one ToRadio value for
+// the radio's ToRadio characteristic. Returns false when its queue is full.
+callback interface RadioDelegate {
+    boolean write_to_radio(u32 radio_id, bytes data);
 };
 
 // Implemented in Kotlin (Android) and Swift (macOS). Invoked on the core's

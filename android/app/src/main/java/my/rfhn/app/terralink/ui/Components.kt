@@ -131,14 +131,18 @@ fun Capsule(text: String, fg: Color, bg: Color) {
 }
 
 @Composable
-fun HopBadge(hops: Int, bluetooth: Boolean = false) {
+fun HopBadge(hops: Int, bluetooth: Boolean = false, lora: Boolean = false, slow: Boolean = false) {
     val c = when {
+        lora -> tl.amber
+        hops > 1 && slow -> tl.amber
         hops > 1 -> tl.orange
         bluetooth -> tl.indigo
         else -> tl.green
     }
     Capsule(
         when {
+            lora -> "LoRa"
+            hops > 1 && slow -> "$hops Hops · LoRa"
             hops > 1 -> "$hops Hops"
             bluetooth -> "Bluetooth"
             else -> "Direct"
@@ -146,6 +150,11 @@ fun HopBadge(hops: Int, bluetooth: Boolean = false) {
         c, c.copy(alpha = 0.18f),
     )
 }
+
+/** HopBadge for a peer. */
+@Composable
+fun PeerBadge(p: uniffi.terralink_core.PeerInfo) =
+    HopBadge(p.hopCount.toInt(), PeerTelemetry.isBluetooth(p), PeerTelemetry.isLora(p), p.slowRoute)
 
 @Composable
 fun UnreadBadge(count: Int, color: Color = tl.accent) {

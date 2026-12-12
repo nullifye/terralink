@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +52,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -256,14 +259,17 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val bluetooth = PeerTelemetry.isBluetooth(p)
+            val lora = PeerTelemetry.isLora(p)
             IconTile(
                 when {
                     bluetooth -> Icons.Filled.Bluetooth
+                    lora -> Icons.Filled.CellTower
                     direct -> Icons.Filled.Sensors
                     else -> MeshIcon
                 },
                 when {
                     bluetooth -> tl.indigo
+                    lora || p.slowRoute -> tl.amber
                     direct -> tl.green
                     else -> tl.orange
                 },
@@ -280,7 +286,7 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                         Icon(Icons.Filled.Shield, "Trusted", tint = tl.green, modifier = Modifier.size(14.dp))
                     }
                     Spacer(Modifier.width(6.dp))
-                    HopBadge(p.hopCount.toInt(), bluetooth)
+                    PeerBadge(p)
                     if (k?.hasRequest == true && !k.isTrusted) {
                         Spacer(Modifier.width(4.dp))
                         Capsule("Request", tl.accent, tl.accent.copy(alpha = 0.16f))
@@ -292,7 +298,9 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                 }
                 val where = when {
                     bluetooth -> PeerTelemetry.shortDistance(p) ?: "Bluetooth link"
+                    lora -> "LoRa radio link"
                     direct -> PeerTelemetry.shortDistance(p) ?: p.ipAddress
+                    p.slowRoute -> "via LoRa"
                     else -> "via mesh relay"
                 }
                 Text(
@@ -305,7 +313,7 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
             Box {
                 val enabled = PeerTelemetry.canCall(p) && !inCall
                 val label = when {
-                    bluetooth -> PeerTelemetry.VOICE_NEEDS_WIFI
+                    bluetooth || lora || p.slowRoute -> PeerTelemetry.VOICE_NEEDS_WIFI
                     direct -> "Call"
                     else -> "Voice calls need a direct link"
                 }
@@ -425,6 +433,7 @@ private fun ValueRow(title: String, value: String) {
 private fun AddPeerDialog(onDismiss: () -> Unit) {
     var ip by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("") }
+    var keep by remember { mutableStateOf(false) }
     val ipOk = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(ip.trim())
         ?.groupValues?.drop(1)?.all { it.toInt() in 0..255 } == true
     val portVal = if (port.isBlank()) NodeRepository.LISTEN_PORT.toInt() else port.toIntOrNull()?.takeIf { it in 1..65535 }
@@ -433,8 +442,9 @@ private fun AddPeerDialog(onDismiss: () -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
     fun connect() {
         if (!canConnect) return
-        NodeRepository.addPeer(ip.trim(), portVal!!.toUShort())
-        onDismiss()
+        val ok = if (keep) NodeRepository.pinSite(ip.trim(), portVal!!.toUShort(), "")
+        else true.also { NodeRepository.addPeer(ip.trim(), portVal!!.toUShort()) }
+        if (ok) onDismiss()
     }
     LaunchedEffect(Unit) {
         delay(150) // let the dialog window gain focus first
@@ -468,6 +478,13 @@ private fun AddPeerDialog(onDismiss: () -> Unit) {
         )
         if (ip.isNotBlank() && !ipOk && ip.count { it == '.' } == 3 && !ip.endsWith(".")) {
             Text("Not a valid IPv4 address", color = tl.red, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Keep reconnecting", color = tl.text, fontSize = 15.sp)
+                Text("For a device across a long-range Wi-Fi link", color = tl.secondary, fontSize = 12.sp)
+            }
+            Switch(checked = keep, onCheckedChange = { keep = it }, colors = SwitchDefaults.colors(checkedTrackColor = tl.green))
         }
     }
 }

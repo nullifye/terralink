@@ -105,6 +105,10 @@ fun SettingsScreen(onBack: () -> Unit, onQuit: () -> Unit) {
             }
             SectionFooter("Emergency mode finds peers fastest; Eco mode saves battery.")
 
+            BluetoothLongRangeSection()
+            LoraRadioSection()
+            PinnedSitesSection()
+
             val trustedOnly by NodeRepository.trustedOnly.collectAsStateWithLifecycle()
             SectionHeader("Privacy")
             GroupCard {

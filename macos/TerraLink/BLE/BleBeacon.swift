@@ -98,7 +98,7 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     private static let deferInterval: TimeInterval = 8
     private static let connectTimeout: TimeInterval = 15
     /// When both sides have an IP, Wi-Fi usually connects them within a beacon: give it time.
-    private static let ipGrace: TimeInterval = 10
+    private static let ipGrace: TimeInterval = 30
 
     private let queue = DispatchQueue(label: "terralink.ble", qos: .utility)
     private var central: CBCentralManager?

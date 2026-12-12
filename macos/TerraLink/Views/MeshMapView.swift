@@ -79,13 +79,15 @@ enum MeshLayout {
     }
 
     static func subtitle(_ p: PeerInfo) -> String {
-        guard PeerTelemetry.isDirect(p) else { return "\(p.hopCount) hops" }
-        let kind = PeerTelemetry.isBluetooth(p) ? "Bluetooth" : "Direct"
+        guard PeerTelemetry.isDirect(p) else { return "\(p.hopCount) hops" + (p.slowRoute ? " · via LoRa" : "") }
+        let kind = PeerTelemetry.isBluetooth(p) ? "Bluetooth" : PeerTelemetry.isLora(p) ? "LoRa" : "Direct"
         return [kind, PeerTelemetry.shortDistance(p)].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func color(_ p: PeerInfo) -> Color {
-        PeerTelemetry.isBluetooth(p) ? PeerTelemetry.bluetoothColor : PeerTelemetry.isDirect(p) ? .green : .orange
+        if PeerTelemetry.isBluetooth(p) { return PeerTelemetry.bluetoothColor }
+        if PeerTelemetry.isLora(p) || p.slowRoute { return PeerTelemetry.loraColor }
+        return PeerTelemetry.isDirect(p) ? .green : .orange
     }
 }
 
@@ -212,6 +214,9 @@ struct MeshMapView: View {
             if model.sortedPeers.contains(where: PeerTelemetry.isBluetooth) {
                 legendDot(PeerTelemetry.bluetoothColor, "Bluetooth")
             }
+            if model.sortedPeers.contains(where: { $0.slowRoute }) {
+                legendDot(PeerTelemetry.loraColor, "LoRa")
+            }
             legendDot(.orange, "Via relay")
             HStack(spacing: 6) {
                 Path { p in
@@ -276,22 +281,29 @@ private struct MeshBackdrop: View {
             }
 
             // Routes: a dotted line from each peer to the node before it.
-            // Bluetooth links to this device in indigo.
+            // Bluetooth links to this device in indigo; the hop where a route crosses LoRa in amber.
             var routes = Path()
             var bluetooth = Path()
+            var lora = Path()
+            let slow = Dictionary(nodes.map { ($0.peer.peerId, $0.peer.slowRoute) }, uniquingKeysWith: { a, _ in a })
             for n in nodes {
                 guard let to = g.points[n.peer.peerId] else { continue }
+                let from = n.parentId.flatMap { g.points[$0] } ?? c
                 if PeerTelemetry.isBluetooth(n.peer) {
                     bluetooth.move(to: c)
                     bluetooth.addLine(to: to)
+                } else if PeerTelemetry.isLora(n.peer) || (n.peer.slowRoute && n.parentId.flatMap { slow[$0] } == false) {
+                    lora.move(to: from)
+                    lora.addLine(to: to)
                 } else {
-                    routes.move(to: n.parentId.flatMap { g.points[$0] } ?? c)
+                    routes.move(to: from)
                     routes.addLine(to: to)
                 }
             }
             let dashed = StrokeStyle(lineWidth: 2, lineCap: .round, dash: [4, 5])
             ctx.stroke(routes, with: .color(Color.accentColor.opacity(0.55)), style: dashed)
             ctx.stroke(bluetooth, with: .color(PeerTelemetry.bluetoothColor.opacity(0.8)), style: dashed)
+            ctx.stroke(lora, with: .color(PeerTelemetry.loraColor.opacity(0.85)), style: dashed)
 
             // A ping ring that spreads out as the sweep passes each peer.
             if let s = sweep {

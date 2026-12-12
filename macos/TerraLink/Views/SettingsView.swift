@@ -1,36 +1,84 @@
 import SwiftUI
 
 struct SettingsView: View {
+    var body: some View {
+        TabView {
+            GeneralSettings()
+                .tabItem { Label("General", systemImage: "gearshape") }
+            LongRangeSettings()
+                .tabItem { Label("Long Range", systemImage: "antenna.radiowaves.left.and.right") }
+        }
+    }
+}
+
+// MARK: - Shared layout
+
+let settingsLabelWidth: CGFloat = 120
+
+func settingsTitle(_ title: String) -> some View {
+    Text(title).font(.headline)
+}
+
+/// Two-column settings row: right-aligned label, control on the right.
+func settingsRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 12) {
+        Text(label + ":")
+            .foregroundColor(.secondary)
+            .frame(width: settingsLabelWidth, alignment: .trailing)
+        content()
+        Spacer(minLength: 0)
+    }
+}
+
+/// Caption aligned with the control column.
+func settingsNote(_ text: String) -> some View {
+    Text(text)
+        .font(.caption)
+        .foregroundColor(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.leading, settingsLabelWidth + 12)
+        .padding(.top, -8)
+}
+
+func settingsMono(_ value: String) -> some View {
+    Text(value)
+        .font(.system(.body, design: .monospaced))
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .textSelection(.enabled)
+}
+
+struct GeneralSettings: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var updater: Updater
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionTitle("Discovery")
-            row("Beacon interval") {
+            settingsTitle("Discovery")
+            settingsRow("Beacon interval") {
                 Picker("Beacon interval", selection: $model.beaconMode) {
                     ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
                 .fixedSize()
             }
-            note("Emergency mode finds peers fastest; Eco mode saves battery.")
+            settingsNote("Emergency mode finds peers fastest; Eco mode saves battery.")
 
             Divider().padding(.vertical, 4)
 
-            sectionTitle("Privacy")
-            row("Trusted Peers Only") {
+            settingsTitle("Privacy")
+            settingsRow("Trusted Peers Only") {
                 Toggle("", isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .disabled(!model.isRunning)
             }
-            note("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
+            settingsNote("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
 
             Divider().padding(.vertical, 4)
 
-            sectionTitle("Updates")
-            row("Version") {
+            settingsTitle("Updates")
+            settingsRow("Version") {
                 Text(updater.currentVersion).font(.system(.body, design: .monospaced))
                 Text(updater.state.statusText).foregroundColor(.secondary).lineLimit(1)
                 Spacer(minLength: 8)
@@ -41,19 +89,19 @@ struct SettingsView: View {
                         .disabled(updater.state == .checking)
                 }
             }
-            row("Automatically") {
+            settingsRow("Automatically") {
                 Toggle("Check for updates daily", isOn: $updater.autoCheck).toggleStyle(.checkbox)
             }
-            note("Updates come from github.com/\(Updater.repo) releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.")
+            settingsNote("Updates come from github.com/\(Updater.repo) releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.")
 
             Divider().padding(.vertical, 4)
 
-            sectionTitle("Identity")
-            row("Display name") { RenameField() }
-            note("Nearby devices see the new name within a few seconds.")
-            row("Peer ID") { mono(model.identity?.peerId ?? "—") }
-            row("Listen port") { mono("\(model.identity?.listenPort ?? AppModel.listenPort)") }
-            row("Network") {
+            settingsTitle("Identity")
+            settingsRow("Display name") { RenameField() }
+            settingsNote("Nearby devices see the new name within a few seconds.")
+            settingsRow("Peer ID") { settingsMono(model.identity?.peerId ?? "—") }
+            settingsRow("Listen port") { settingsMono("\(model.identity?.listenPort ?? AppModel.listenPort)") }
+            settingsRow("Network") {
                 Text([model.connectivity.mode, model.connectivity.address].compactMap { $0 }.joined(separator: " · "))
                     .textSelection(.enabled)
             }
@@ -61,40 +109,6 @@ struct SettingsView: View {
         .padding(24)
         .frame(width: 540, alignment: .leading)
         .background(NoInitialFocus())
-    }
-
-    private static let labelWidth: CGFloat = 120
-
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title).font(.headline)
-    }
-
-    /// Two-column settings row: right-aligned label, control on the right.
-    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label + ":")
-                .foregroundColor(.secondary)
-                .frame(width: Self.labelWidth, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
-        }
-    }
-
-    /// Caption aligned with the control column.
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .padding(.leading, Self.labelWidth + 12)
-            .padding(.top, -8)
-    }
-
-    private func mono(_ value: String) -> some View {
-        Text(value)
-            .font(.system(.body, design: .monospaced))
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .textSelection(.enabled)
     }
 }
 

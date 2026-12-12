@@ -130,10 +130,14 @@ object MeshLayout {
 
     fun subtitle(p: PeerInfo): String =
         if (PeerTelemetry.isDirect(p)) {
-            val kind = if (PeerTelemetry.isBluetooth(p)) "Bluetooth" else "Direct"
+            val kind = when {
+                PeerTelemetry.isBluetooth(p) -> "Bluetooth"
+                PeerTelemetry.isLora(p) -> "LoRa"
+                else -> "Direct"
+            }
             listOfNotNull(kind, PeerTelemetry.shortDistance(p)).joinToString(" · ")
         }
-        else "${p.hopCount} hops"
+        else "${p.hopCount} hops" + if (p.slowRoute) " · via LoRa" else ""
 }
 
 /** Sonar-style map of the mesh. Tapping a peer calls [onOpen] with its id. */
@@ -184,6 +188,7 @@ fun MeshMap(
         }
         fun color(p: PeerInfo) = when {
             PeerTelemetry.isBluetooth(p) -> c.indigo
+            PeerTelemetry.isLora(p) || p.slowRoute -> c.amber
             PeerTelemetry.isDirect(p) -> c.green
             else -> c.orange
         }
@@ -225,8 +230,14 @@ fun MeshMap(
             // Routes: a dotted line from each peer to the node before it.
             val dash = PathEffect.dashPathEffect(floatArrayOf(4 * hair, 5 * hair))
             for (n in nodes) {
-                // Bluetooth links to this device in indigo.
-                val line = if (PeerTelemetry.isBluetooth(n.peer)) c.indigo.copy(alpha = 0.8f) else c.accent.copy(alpha = 0.55f)
+                // Bluetooth links to this device in indigo; the hop where a route crosses LoRa in amber.
+                val parentSlow = n.parentId?.let { id -> nodes.firstOrNull { it.peer.peerId == id }?.peer?.slowRoute }
+                val loraHop = PeerTelemetry.isLora(n.peer) || (n.peer.slowRoute && parentSlow == false)
+                val line = when {
+                    PeerTelemetry.isBluetooth(n.peer) -> c.indigo.copy(alpha = 0.8f)
+                    loraHop -> c.amber.copy(alpha = 0.85f)
+                    else -> c.accent.copy(alpha = 0.55f)
+                }
                 drawLine(
                     line, n.parentId?.let(pos::get) ?: center, pos.getValue(n.peer.peerId),
                     strokeWidth = 2 * hair, pathEffect = dash, cap = StrokeCap.Round,

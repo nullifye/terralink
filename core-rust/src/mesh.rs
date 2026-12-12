@@ -28,6 +28,14 @@ const RSSI_EMIT_INTERVAL: Duration = Duration::from_secs(2);
 /// First app version that accepts `AnnouncedPeer::parent`. Older builds reject the longer
 /// array, so they are sent the old layout.
 const ROUTE_PARENT_SINCE: (u32, u32, u32) = (0, 4, 5);
+/// First app version that accepts `AnnouncedPeer::slow` (and LoRa links).
+const SLOW_SINCE: (u32, u32, u32) = (0, 5, 0);
+/// LoRa neighbours, and peers reached through one, hear from us only every few minutes.
+pub const SLOW_PRUNE: Duration = Duration::from_secs(15 * 60);
+/// Most peers in one LoRa segment announce (airtime is scarce).
+pub const SEGMENT_ANNOUNCED: usize = 24;
+/// Names in LoRa segment announces are cut to this many characters.
+const SEGMENT_NAME_CHARS: usize = 16;
 
 /// How a neighbour's hello reached us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +44,8 @@ pub enum DirectLink {
     Ip(SocketAddr),
     /// Over a platform Bluetooth link.
     Ble(u32),
+    /// Heard on a LoRa radio's mesh: the radio and the sender's Meshtastic node number.
+    Lora { radio: u32, node: u32 },
 }
 
 /// Result of recording a direct neighbour.
@@ -47,6 +57,8 @@ pub struct DirectUpdate {
     pub is_new: bool,
     /// A Bluetooth link to close: IP reaches the peer, so Bluetooth is no longer needed.
     pub close_ble: Option<u32>,
+    /// Peers that went away: a LoRa node number now belongs to someone else.
+    pub lost: Vec<String>,
 }
 
 /// One frame on a link.
@@ -194,7 +206,7 @@ pub struct BroadcastMsg {
     pub sig: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnnouncedPeer {
     pub id: String,
     pub name: String,
@@ -205,20 +217,61 @@ pub struct AnnouncedPeer {
     pub status: PeerStatus,
     /// The node just before `id` on the sender's route; empty when `id` is the sender's own
     /// neighbour or the route is unknown. Must stay the last field: it is left off the wire
-    /// when empty, and never sent to builds older than `ROUTE_PARENT_SINCE`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// when empty (unless `slow` follows), and never sent to builds older than `ROUTE_PARENT_SINCE`.
+    #[serde(default)]
     pub parent: String,
+    /// The sender's route to `id` crosses a LoRa link. Left off the wire when false; never sent
+    /// to builds older than `SLOW_SINCE`.
+    #[serde(default)]
+    pub slow: bool,
 }
 
-/// True when a peer running app version `app` ("0.4.5", "1.2") understands
-/// `AnnouncedPeer::parent`. Empty or unparsable versions count as old.
-pub fn supports_route_parent(app: &str) -> bool {
+/// Structs travel as MessagePack arrays, so optional fields can only be left off the end:
+/// `parent` goes out when it is set or `slow` follows it.
+impl Serialize for AnnouncedPeer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let with_parent = !self.parent.is_empty() || self.slow;
+        let n = 5 + usize::from(with_parent) + usize::from(self.slow);
+        let mut st = s.serialize_struct("AnnouncedPeer", n)?;
+        st.serialize_field("id", &self.id)?;
+        st.serialize_field("name", &self.name)?;
+        st.serialize_field("hops", &self.hops)?;
+        st.serialize_field("meta", &self.meta)?;
+        st.serialize_field("status", &self.status)?;
+        if with_parent {
+            st.serialize_field("parent", &self.parent)?;
+        } else {
+            st.skip_field("parent")?;
+        }
+        if self.slow {
+            st.serialize_field("slow", &self.slow)?;
+        } else {
+            st.skip_field("slow")?;
+        }
+        st.end()
+    }
+}
+
+/// True when app version `app` ("0.4.5", "1.2") is `since` or newer. Empty or unparsable
+/// versions count as old.
+fn app_at_least(app: &str, since: (u32, u32, u32)) -> bool {
     let mut parts = app.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty());
     let mut next = || parts.next().and_then(|n| n.parse::<u32>().ok());
     match next() {
-        Some(major) => (major, next().unwrap_or(0), next().unwrap_or(0)) >= ROUTE_PARENT_SINCE,
+        Some(major) => (major, next().unwrap_or(0), next().unwrap_or(0)) >= since,
         None => false,
     }
+}
+
+/// True when a peer running app version `app` understands `AnnouncedPeer::parent`.
+pub fn supports_route_parent(app: &str) -> bool {
+    app_at_least(app, ROUTE_PARENT_SINCE)
+}
+
+/// True when a peer running app version `app` understands `AnnouncedPeer::slow`.
+pub fn supports_slow(app: &str) -> bool {
+    app_at_least(app, SLOW_SINCE)
 }
 
 /// Plaintext carried inside `Body::Secure`.
@@ -301,6 +354,13 @@ struct PeerEntry {
     ip_seen: Option<Instant>,
     /// Open Bluetooth link to this neighbour (used while IP does not reach it).
     ble: Option<u32>,
+    /// (radio, Meshtastic node) this peer was heard on: used while nothing faster reaches it.
+    /// On a relayed peer it is a fallback for when the faster route goes away.
+    lora: Option<(u32, u32)>,
+    /// When LoRa last carried something from this peer.
+    lora_seen: Option<Instant>,
+    /// The next hop said its route to this peer crosses LoRa (routed peers only).
+    slow: bool,
     /// Next-hop neighbour for routed peers (`None` = direct).
     via: Option<String>,
     /// Node just before this peer on the route, when the next hop told us (routed peers only).
@@ -328,6 +388,9 @@ impl PeerEntry {
             addr,
             ip_seen: None,
             ble: None,
+            lora: None,
+            lora_seen: None,
+            slow: false,
             via,
             parent: None,
             hops,
@@ -344,6 +407,24 @@ impl PeerEntry {
         }
     }
 
+    /// LoRa heard this peer recently enough to fall back to it.
+    fn lora_alive(&self, now: Instant) -> bool {
+        self.lora.is_some() && self.lora_seen.is_some_and(|t| now.saturating_duration_since(t) <= SLOW_PRUNE)
+    }
+
+    /// A relayed peer whose route went away becomes a LoRa neighbour.
+    fn fall_back_to_lora(&mut self) {
+        self.via = None;
+        self.parent = None;
+        self.slow = false;
+        self.hops = 1;
+        self.addr = None;
+        self.ip_seen = None;
+        if let Some(t) = self.lora_seen {
+            self.last_seen = t;
+        }
+    }
+
     /// RSSI as it should be shown now: unknown for relayed peers or stale readings.
     fn effective_rssi(&self, now: Instant) -> i16 {
         match self.rssi_at {
@@ -353,11 +434,26 @@ impl PeerEntry {
     }
 }
 
+/// The beacon interval a peer advertised; zero when unknown.
+fn peer_beacon(e: &PeerEntry) -> Duration {
+    Duration::from_secs(u64::from(e.status.beacon_secs.min(300)))
+}
+
+/// True while IP traffic from `e` is recent. The window is ours, stretched to two of the
+/// peer's own beacons when it beacons slower than we do, so the two ends agree on whether IP
+/// works and neither opens a Bluetooth link the other then closes.
+fn ip_fresh_within(e: &PeerEntry, now: Instant, window: Duration) -> bool {
+    let window = window.max(peer_beacon(e) * 2 + Duration::from_secs(5));
+    e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= window)
+}
+
 pub struct RoutingTable {
     local_id: String,
     peers: HashMap<String, PeerEntry>,
     /// IP traffic older than this no longer counts as a working IP path.
     ip_window: Duration,
+    /// Peers whose shown route changed outside an upsert (a lost route fell back to LoRa).
+    changed: Vec<String>,
 }
 
 impl RoutingTable {
@@ -366,7 +462,15 @@ impl RoutingTable {
             local_id: local_id.to_string(),
             peers: HashMap::new(),
             ip_window: Duration::from_secs(10),
+            changed: Vec::new(),
         }
+    }
+
+    /// Info for peers whose route changed during `prune` or a dropped link.
+    pub fn take_changed(&mut self) -> Vec<PeerInfo> {
+        let ids = std::mem::take(&mut self.changed);
+        let now = Instant::now();
+        ids.iter().filter_map(|id| self.emit(id, now)).collect()
     }
 
     pub fn set_ip_window(&mut self, window: Duration) {
@@ -374,20 +478,72 @@ impl RoutingTable {
     }
 
     fn ip_fresh(&self, e: &PeerEntry, now: Instant) -> bool {
-        e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= self.ip_window)
+        ip_fresh_within(e, now, self.ip_window)
     }
 
-    /// How to reach a direct neighbour: IP while it works, else its Bluetooth link.
+    /// How to reach a direct neighbour: IP while it works, else Bluetooth, else LoRa, else IP
+    /// that went quiet.
     fn link_of(&self, e: &PeerEntry, now: Instant) -> Option<LinkTarget> {
         if e.via.is_some() {
             return None;
         }
-        match (e.addr, e.ble) {
-            (Some(a), None) => Some(LinkTarget::Tcp(a)),
-            (Some(a), Some(_)) if self.ip_fresh(e, now) => Some(LinkTarget::Tcp(a)),
-            (_, Some(b)) => Some(LinkTarget::Ble(b)),
-            (None, None) => None,
+        match (e.addr, e.ble, e.lora) {
+            (Some(a), _, _) if self.ip_fresh(e, now) => Some(LinkTarget::Tcp(a)),
+            (_, Some(b), _) => Some(LinkTarget::Ble(b)),
+            (_, None, Some((radio, node))) => Some(LinkTarget::Lora { radio, node }),
+            (Some(a), None, None) => Some(LinkTarget::Tcp(a)),
+            (None, None, None) => None,
         }
+    }
+
+    /// True when the direct neighbour is reached over LoRa.
+    fn on_lora(&self, e: &PeerEntry, now: Instant) -> bool {
+        matches!(self.link_of(e, now), Some(LinkTarget::Lora { .. }))
+    }
+
+    /// True when the route to `e` crosses LoRa: it is a LoRa neighbour, the next hop is one, or
+    /// the next hop said so.
+    fn slow_entry(&self, e: &PeerEntry, now: Instant) -> bool {
+        match &e.via {
+            None => self.on_lora(e, now),
+            Some(v) => e.slow || self.peers.get(v).is_some_and(|n| self.on_lora(n, now)),
+        }
+    }
+
+    /// Whether the route to `id` crosses LoRa (sessions and retries then wait longer).
+    pub fn is_slow(&self, id: &str) -> bool {
+        self.peers.get(id).is_some_and(|e| self.slow_entry(e, Instant::now()))
+    }
+
+    /// How long `e` lasts without news: LoRa neighbours, and peers behind one, are only heard
+    /// every few minutes.
+    fn expiry(&self, e: &PeerEntry, now: Instant, timeout: Duration) -> Duration {
+        let behind_lora = match &e.via {
+            None => self.on_lora(e, now),
+            Some(v) => self.peers.get(v).is_some_and(|n| self.on_lora(n, now)),
+        };
+        if behind_lora {
+            SLOW_PRUNE.max(timeout)
+        } else if e.via.is_none() {
+            // A neighbour that beacons slower than we do is heard less often.
+            timeout.max(peer_beacon(e) * 3)
+        } else {
+            timeout
+        }
+    }
+
+    /// The peer heard as Meshtastic node `node` on `radio`.
+    pub fn lora_peer(&self, radio: u32, node: u32) -> Option<String> {
+        self.peers.iter().find(|(_, e)| e.lora == Some((radio, node))).map(|(id, _)| id.clone())
+    }
+
+    /// Peers reached directly over `radio` now.
+    pub fn lora_count(&self, radio: u32) -> usize {
+        let now = Instant::now();
+        self.peers
+            .values()
+            .filter(|e| matches!(self.link_of(e, now), Some(LinkTarget::Lora { radio: r, .. }) if r == radio))
+            .count()
     }
 
     pub fn direct_link(&self, id: &str) -> Option<LinkTarget> {
@@ -431,9 +587,11 @@ impl RoutingTable {
         };
         let link_kind = match link {
             Some(LinkTarget::Ble(_)) => LinkKind::Bluetooth,
+            Some(LinkTarget::Lora { .. } | LinkTarget::LoraCast(_)) => LinkKind::Lora,
             _ if e.via.is_some() => LinkKind::Relayed,
             _ => LinkKind::Ip,
         };
+        let slow_route = self.slow_entry(e, now);
         let rssi = e.effective_rssi(now);
         Some(PeerInfo {
             peer_id: id.to_string(),
@@ -443,6 +601,7 @@ impl RoutingTable {
             hop_count: e.hops,
             route_parent: self.route_parent(e),
             link_kind,
+            slow_route,
             last_seen_epoch: e.last_seen_epoch,
             first_seen_epoch: e.first_seen_epoch,
             device_brand: e.meta.brand.clone(),
@@ -520,6 +679,30 @@ impl RoutingTable {
         Some(first.0.clone())
     }
 
+    /// The direct neighbour listening at `addr`: (id, name, IP heard from it lately).
+    pub fn ip_neighbor_at(&self, addr: SocketAddr) -> Option<(String, String, bool)> {
+        let now = Instant::now();
+        self.peers
+            .iter()
+            .find(|(_, e)| e.via.is_none() && e.addr == Some(addr))
+            .map(|(id, e)| (id.clone(), e.name.clone(), self.ip_fresh(e, now)))
+    }
+
+    /// What to record for a peer whose hello came over LoRa (which leaves out device details
+    /// and status): what we already know of it, else what the hello says.
+    pub fn lora_hello_details(&self, id: &str, meta: &DeviceMeta, status: &PeerStatus) -> (DeviceMeta, PeerStatus) {
+        match self.peers.get(id) {
+            Some(e) if !e.meta.app.is_empty() => {
+                let mut m = e.meta.clone();
+                if !meta.app.is_empty() {
+                    m.app = meta.app.clone();
+                }
+                (m, e.status.clone())
+            }
+            _ => (meta.clone(), status.clone()),
+        }
+    }
+
     /// Feeds a raw BLE RSSI sample. Returns updated info only when the change is worth showing
     /// (≥ 2 dB or a different distance bucket, at most every 2 s per peer).
     pub fn update_rssi(&mut self, peer_ref: &str, raw_dbm: i16, now: Instant) -> Option<PeerInfo> {
@@ -582,7 +765,8 @@ impl RoutingTable {
     }
 
     /// Records a directly reachable neighbour and how its hello arrived. IP replaces Bluetooth:
-    /// a Bluetooth link is only kept while IP does not reach the peer.
+    /// a Bluetooth link is only kept while IP does not reach the peer. LoRa is kept as a
+    /// fallback, and never replaces a faster relayed route.
     pub fn upsert_link(
         &mut self,
         id: &str,
@@ -595,14 +779,45 @@ impl RoutingTable {
         if id == self.local_id {
             return DirectUpdate::default();
         }
+        let mut lost = Vec::new();
+        if let DirectLink::Lora { radio, node } = link {
+            // A Meshtastic node number names one device at a time.
+            let stale: Vec<String> = self
+                .peers
+                .iter()
+                .filter(|(other, e)| other.as_str() != id && e.lora == Some((radio, node)))
+                .map(|(other, _)| other.clone())
+                .collect();
+            for other in stale {
+                if let Some(e) = self.peers.get_mut(&other) {
+                    e.lora = None;
+                    if e.via.is_none() && e.addr.is_none() && e.ble.is_none() {
+                        self.peers.remove(&other);
+                        lost.push(other);
+                    }
+                }
+            }
+            if !lost.is_empty() {
+                self.remove_orphans(&mut lost, now);
+            }
+            let relayed_fast = self.peers.get(id).is_some_and(|e| e.via.is_some() && !self.slow_entry(e, now));
+            if relayed_fast {
+                if let Some(e) = self.peers.get_mut(id) {
+                    e.lora = Some((radio, node));
+                    e.lora_seen = Some(now);
+                }
+                return DirectUpdate { lost, ..DirectUpdate::default() };
+            }
+        }
         let name = clean_name(name);
         let meta = meta.sanitized();
         let status = status.sanitized();
         let epoch = now_epoch();
         let ip_window = self.ip_window;
-        let fresh = |e: &PeerEntry| e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= ip_window);
+        let fresh = |e: &PeerEntry| ip_fresh_within(e, now, ip_window);
+        let before = self.peers.get(id).and_then(|e| self.link_of(e, now));
         let mut close_ble = None;
-        let (changed, is_new) = match self.peers.get_mut(id) {
+        let (mut changed, is_new) = match self.peers.get_mut(id) {
             Some(e) if e.via.is_none() => {
                 let mut changed = false;
                 if e.meta != meta {
@@ -645,6 +860,10 @@ impl RoutingTable {
                             changed = true;
                         }
                     }
+                    DirectLink::Lora { radio, node } => {
+                        e.lora = Some((radio, node));
+                        e.lora_seen = Some(now);
+                    }
                 }
                 if e.name != name {
                     e.name = name;
@@ -666,9 +885,16 @@ impl RoutingTable {
                         e.ip_seen = None;
                         e.ble = Some(b);
                     }
+                    DirectLink::Lora { radio, node } => {
+                        e.addr = None;
+                        e.ip_seen = None;
+                        e.lora = Some((radio, node));
+                        e.lora_seen = Some(now);
+                    }
                 }
                 e.via = None;
                 e.parent = None;
+                e.slow = false;
                 e.hops = 1;
                 e.name = name;
                 e.meta = meta;
@@ -678,28 +904,34 @@ impl RoutingTable {
                 (true, true)
             }
             None => {
-                let mut e = match link {
+                let mut e = PeerEntry::new(name, None, None, 1, now, epoch);
+                match link {
                     DirectLink::Ip(addr) => {
-                        let mut e = PeerEntry::new(name, Some(addr), None, 1, now, epoch);
+                        e.addr = Some(addr);
                         e.ip_seen = Some(now);
-                        e
                     }
-                    DirectLink::Ble(b) => {
-                        let mut e = PeerEntry::new(name, None, None, 1, now, epoch);
-                        e.ble = Some(b);
-                        e
+                    DirectLink::Ble(b) => e.ble = Some(b),
+                    DirectLink::Lora { radio, node } => {
+                        e.lora = Some((radio, node));
+                        e.lora_seen = Some(now);
                     }
-                };
+                }
                 e.meta = meta;
                 e.status = status;
                 self.peers.insert(id.to_string(), e);
                 (true, true)
             }
         };
+        let after = self.peers.get(id).and_then(|e| self.link_of(e, now));
+        // Moving between IP, Bluetooth and LoRa changes what the UI shows.
+        if before.map(|l| std::mem::discriminant(&l)) != after.map(|l| std::mem::discriminant(&l)) {
+            changed = true;
+        }
         DirectUpdate {
             info: if changed { self.emit(id, now) } else { None },
             is_new,
             close_ble,
+            lost,
         }
     }
 
@@ -716,6 +948,13 @@ impl RoutingTable {
         }
     }
 
+    /// Something arrived over LoRa from Meshtastic node `node` on `radio`.
+    pub fn touch_lora(&mut self, radio: u32, node: u32, now: Instant) {
+        if let Some(e) = self.peers.values_mut().find(|e| e.lora == Some((radio, node))) {
+            e.lora_seen = Some(now);
+        }
+    }
+
     /// A Bluetooth link closed. Returns the peer it served, whether that peer is still reachable
     /// (its info, now over IP) and every peer lost with it.
     pub fn drop_ble(&mut self, link: u32, now: Instant) -> Option<(String, Option<PeerInfo>, Vec<String>)> {
@@ -723,7 +962,7 @@ impl RoutingTable {
         let e = self.peers.get_mut(&id)?;
         e.ble = None;
         let mut lost = Vec::new();
-        if e.addr.is_none() {
+        if e.addr.is_none() && e.lora.is_none() {
             self.peers.remove(&id);
             lost.push(id.clone());
             self.remove_orphans(&mut lost, now);
@@ -731,6 +970,33 @@ impl RoutingTable {
         }
         let info = self.emit(&id, now);
         Some((id, info, lost))
+    }
+
+    /// A LoRa radio went away. Returns peers whose route changed and every peer lost with it.
+    pub fn drop_lora(&mut self, radio: u32, now: Instant) -> (Vec<PeerInfo>, Vec<String>) {
+        let ids: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, e)| e.lora.is_some_and(|(r, _)| r == radio))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut lost = Vec::new();
+        for id in ids {
+            let Some(e) = self.peers.get_mut(&id) else { continue };
+            e.lora = None;
+            if e.via.is_some() {
+                continue;
+            }
+            if e.addr.is_none() && e.ble.is_none() {
+                self.peers.remove(&id);
+                lost.push(id);
+            } else {
+                self.changed.push(id);
+            }
+        }
+        self.remove_orphans(&mut lost, now);
+        let changed = self.take_changed();
+        (changed, lost)
     }
 
     /// Applies a neighbour's distance-vector announcement. Returns changed peers.
@@ -745,6 +1011,7 @@ impl RoutingTable {
             return Vec::new();
         }
         self.touch_direct(via, false, now);
+        let via_lora = self.peers.get(via).is_some_and(|n| self.on_lora(n, now));
         let epoch = now_epoch();
         let mut changed_ids = Vec::new();
         if let (Some(st), Some(e)) = (via_status, self.peers.get_mut(via)) {
@@ -774,18 +1041,40 @@ impl RoutingTable {
                     .filter(|q| valid_peer_id(q) && *q != self.local_id && *q != p.id)
                     .map(str::to_string)
             };
-            match self.peers.get_mut(&p.id) {
-                Some(e) if e.via.is_none() => {}
-                Some(e) => {
-                    if e.via.as_deref() == Some(via) || hops < e.hops {
+            let new_slow = p.slow || via_lora;
+            // (direct, slow) of what we have now.
+            let existing = self.peers.get(&p.id).map(|e| (e.via.is_none(), self.slow_entry(e, now)));
+            match (existing, self.peers.get_mut(&p.id)) {
+                // A LoRa neighbour that a faster route now reaches: use the route, and keep
+                // LoRa for when it goes.
+                (Some((true, true)), Some(e)) if !new_slow => {
+                    e.addr = None;
+                    e.ip_seen = None;
+                    e.via = Some(via.to_string());
+                    e.parent = parent;
+                    e.slow = false;
+                    e.hops = hops;
+                    e.name = name;
+                    e.meta = meta;
+                    e.status = status;
+                    e.last_seen = now;
+                    e.last_seen_epoch = epoch;
+                    changed_ids.push(p.id.clone());
+                }
+                (Some((true, _)), _) => {}
+                (Some((false, old_slow)), Some(e)) => {
+                    // Fast routes beat slow ones, then fewer hops win.
+                    if e.via.as_deref() == Some(via) || (new_slow, hops) < (old_slow, e.hops) {
                         let changed = e.hops != hops
                             || e.via.as_deref() != Some(via)
                             || e.parent != parent
+                            || e.slow != p.slow
                             || e.name != name
                             || e.meta != meta
                             || e.status != status;
                         e.via = Some(via.to_string());
                         e.parent = parent;
+                        e.slow = p.slow;
                         e.hops = hops;
                         e.name = name;
                         e.meta = meta;
@@ -797,9 +1086,10 @@ impl RoutingTable {
                         }
                     }
                 }
-                None => {
+                _ => {
                     let mut e = PeerEntry::new(name, None, Some(via.to_string()), hops, now, epoch);
                     e.parent = parent;
+                    e.slow = p.slow;
                     e.meta = meta;
                     e.status = status;
                     self.peers.insert(p.id.clone(), e);
@@ -810,22 +1100,33 @@ impl RoutingTable {
         changed_ids.iter().filter_map(|id| self.emit(id, now)).collect()
     }
 
-    /// Removes expired entries (and routes through expired neighbours).
+    /// Removes expired entries (and routes through expired neighbours). Peers behind LoRa get
+    /// `SLOW_PRUNE` instead of `timeout`.
     pub fn prune(&mut self, now: Instant, timeout: Duration) -> Vec<String> {
         let mut lost: Vec<String> = self
             .peers
             .iter()
-            .filter(|(_, e)| now.saturating_duration_since(e.last_seen) > timeout)
+            .filter(|(_, e)| now.saturating_duration_since(e.last_seen) > self.expiry(e, now, timeout))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &lost {
-            self.peers.remove(id);
-        }
+        lost.retain(|id| match self.peers.get_mut(id) {
+            // Its route went quiet but LoRa still hears it.
+            Some(e) if e.via.is_some() && e.lora_alive(now) => {
+                e.fall_back_to_lora();
+                self.changed.push(id.clone());
+                false
+            }
+            _ => {
+                self.peers.remove(id);
+                true
+            }
+        });
         self.remove_orphans(&mut lost, now);
         lost
     }
 
-    /// Removes routed peers whose next hop is no longer a reachable neighbour.
+    /// Removes routed peers whose next hop is no longer a reachable neighbour. One still heard
+    /// on LoRa becomes a LoRa neighbour instead.
     fn remove_orphans(&mut self, lost: &mut Vec<String>, now: Instant) {
         loop {
             let orphaned: Vec<String> = self
@@ -842,8 +1143,16 @@ impl RoutingTable {
                 break;
             }
             for id in orphaned {
-                self.peers.remove(&id);
-                lost.push(id);
+                match self.peers.get_mut(&id) {
+                    Some(e) if e.lora_alive(now) => {
+                        e.fall_back_to_lora();
+                        self.changed.push(id);
+                    }
+                    _ => {
+                        self.peers.remove(&id);
+                        lost.push(id);
+                    }
+                }
             }
         }
     }
@@ -875,7 +1184,9 @@ impl RoutingTable {
 
     /// Distance vector for `neighbor`, with split horizon (routes learned from it are omitted).
     pub fn announce_for(&self, neighbor: &str) -> Vec<AnnouncedPeer> {
+        let now = Instant::now();
         let with_parent = self.peers.get(neighbor).is_some_and(|n| supports_route_parent(&n.meta.app));
+        let with_slow = self.peers.get(neighbor).is_some_and(|n| supports_slow(&n.meta.app));
         let mut v: Vec<AnnouncedPeer> = self
             .peers
             .iter()
@@ -893,10 +1204,44 @@ impl RoutingTable {
                     (Some(_), Some(p)) if with_parent => p.clone(),
                     _ => String::new(),
                 },
+                slow: with_slow && self.slow_entry(e, now),
             })
             .collect();
         v.sort_by_key(|p| p.hops);
         v.truncate(MAX_ANNOUNCED);
+        v
+    }
+
+    /// Compact distance vector for every TerraLink node on `radio`'s LoRa mesh at once: peers
+    /// heard on that radio, or reached through one, are left out (split horizon for the
+    /// segment); names are short and device details left off to save airtime.
+    pub fn segment_announce(&self, radio: u32) -> Vec<AnnouncedPeer> {
+        let now = Instant::now();
+        let on_radio = |e: &PeerEntry| matches!(self.link_of(e, now), Some(LinkTarget::Lora { radio: r, .. }) if r == radio);
+        let mut v: Vec<AnnouncedPeer> = self
+            .peers
+            .iter()
+            .filter(|(_, e)| {
+                e.hops < MAX_HOPS
+                    && !on_radio(e)
+                    && !e.via.as_ref().is_some_and(|v| self.peers.get(v).is_some_and(on_radio))
+            })
+            .map(|(id, e)| AnnouncedPeer {
+                id: id.clone(),
+                name: e.name.chars().take(SEGMENT_NAME_CHARS).collect(),
+                hops: e.hops,
+                meta: DeviceMeta::default(),
+                status: PeerStatus::default(),
+                parent: match (&e.via, &e.parent) {
+                    (Some(v), _) if e.hops == 2 => v.clone(),
+                    (Some(_), Some(p)) => p.clone(),
+                    _ => String::new(),
+                },
+                slow: self.slow_entry(e, now),
+            })
+            .collect();
+        v.sort_by(|a, b| a.hops.cmp(&b.hops).then_with(|| a.id.cmp(&b.id)));
+        v.truncate(SEGMENT_ANNOUNCED);
         v
     }
 }
@@ -986,6 +1331,139 @@ mod tests {
         let (_, info, lost) = t.drop_ble(9, Instant::now()).unwrap();
         assert!(lost.is_empty());
         assert_eq!(info.unwrap().link_kind, LinkKind::Ip);
+    }
+
+    #[test]
+    fn a_slow_beaconing_neighbour_keeps_its_ip_between_beacons() {
+        let (a, b) = (pid('a'), pid('b'));
+        let heard = Instant::now() - Duration::from_secs(28);
+        let mut t = RoutingTable::new(&a);
+        // We beacon every 5 s (window 10 s, prune 15 s); the peer is on Eco, every 30 s.
+        t.set_ip_window(Duration::from_secs(10));
+        let eco = PeerStatus { beacon_secs: 30, ..PeerStatus::default() };
+        t.upsert_direct(&b, "N", &DeviceMeta::default(), &eco, addr(2), heard);
+        // 28 s after its last beacon its IP still works, so no Bluetooth link is wanted...
+        assert!(!t.ble_wanted(&b[..8]));
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        // ...and it outlives our own 15 s timeout.
+        assert!(t.prune(Instant::now(), Duration::from_secs(15)).is_empty());
+        // A peer that beacons as often as we do goes quiet on our window.
+        let c = pid('c');
+        let fast = PeerStatus { beacon_secs: 5, ..PeerStatus::default() };
+        t.upsert_direct(&c, "N", &DeviceMeta::default(), &fast, addr(3), heard);
+        assert!(t.ble_wanted(&c[..8]));
+        assert_eq!(t.prune(Instant::now(), Duration::from_secs(15)), vec![c]);
+    }
+
+    fn lora(t: &mut RoutingTable, id: &str, radio: u32, node: u32, now: Instant) -> DirectUpdate {
+        let meta = DeviceMeta { app: "0.5.0".into(), ..DeviceMeta::default() };
+        t.upsert_link(id, "N", &meta, &PeerStatus::default(), DirectLink::Lora { radio, node }, now)
+    }
+
+    fn direct_v(t: &mut RoutingTable, id: &str, a: SocketAddr, app: &str, now: Instant) {
+        let meta = DeviceMeta { app: app.into(), ..DeviceMeta::default() };
+        t.upsert_link(id, "N", &meta, &PeerStatus::default(), DirectLink::Ip(a), now);
+    }
+
+    #[test]
+    fn slow_field_round_trips_and_stays_off_for_old_builds() {
+        let c = pid('c');
+        let wire = |p: &AnnouncedPeer| rmp_serde::to_vec(p).unwrap();
+        let back = |b: &[u8]| rmp_serde::from_slice::<AnnouncedPeer>(b).unwrap();
+        // Slow with no parent still lines up: parent goes out empty.
+        let p = AnnouncedPeer { slow: true, ..ap(&c, "C", 2) };
+        assert_eq!(back(&wire(&p)), p);
+        let plain = ap(&c, "C", 1);
+        let with_parent = AnnouncedPeer { parent: pid('d'), ..ap(&c, "C", 3) };
+        // Not slow: exactly the 0.4.5 layout.
+        #[derive(Serialize)]
+        struct Old<'a>(&'a str, &'a str, u8, DeviceMeta, PeerStatus);
+        assert_eq!(wire(&plain), rmp_serde::to_vec(&Old(&c, "C", 1, DeviceMeta::default(), PeerStatus::default())).unwrap());
+        assert_eq!(back(&wire(&with_parent)), with_parent);
+
+        // Only 0.5.0 and newer neighbours are told.
+        let (a, b, n_old, n_new) = (pid('a'), pid('b'), pid('1'), pid('2'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        lora(&mut t, &b, 1, 0x20, now);
+        direct_v(&mut t, &n_old, addr(3), "0.4.6", now);
+        direct_v(&mut t, &n_new, addr(4), "0.5.0", now);
+        let find = |v: Vec<AnnouncedPeer>| v.into_iter().find(|p| p.id == b).unwrap();
+        assert!(!find(t.announce_for(&n_old)).slow);
+        assert!(find(t.announce_for(&n_new)).slow);
+        assert!(t.is_slow(&b) && !t.is_slow(&n_new));
+        assert_eq!(t.info(&b).unwrap().link_kind, LinkKind::Lora);
+    }
+
+    #[test]
+    fn segment_announce_leaves_out_the_segment() {
+        let (a, x, y, w, z) = (pid('a'), pid('1'), pid('2'), pid('3'), pid('4'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        lora(&mut t, &x, 1, 0x10, now); // on the radio
+        t.apply_announce(&x, &[ap(&y, "Y", 1)], None, now); // behind a node on the radio
+        direct(&mut t, &w, addr(2), now); // our Wi-Fi neighbour
+        t.apply_announce(&w, &[ap(&z, "A rather long device name", 1)], None, now);
+        let seg = t.segment_announce(1);
+        let ids: Vec<&str> = seg.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec![w.as_str(), z.as_str()]);
+        let zp = &seg[1];
+        assert_eq!((zp.name.chars().count(), zp.parent.as_str(), zp.meta.app.as_str()), (16, w.as_str(), ""));
+        // Another radio hears everything.
+        assert_eq!(t.segment_announce(2).len(), 4);
+        // Y is learned over LoRa: slow, and kept for SLOW_PRUNE.
+        assert!(t.is_slow(&y));
+        let later = now + Duration::from_secs(120);
+        let lost = t.prune(later, Duration::from_secs(15));
+        assert!(lost.contains(&w) && lost.contains(&z));
+        assert!(t.contains(&x) && t.contains(&y));
+        let lost = t.prune(now + SLOW_PRUNE + Duration::from_secs(1), Duration::from_secs(15));
+        assert!(lost.contains(&x) && lost.contains(&y));
+    }
+
+    #[test]
+    fn fast_routes_beat_lora_and_lora_catches_lost_routes() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        // C is heard on LoRa, then a Wi-Fi neighbour offers a route: the route wins.
+        assert!(lora(&mut t, &c, 1, 0x30, now).is_new);
+        direct(&mut t, &b, addr(2), now);
+        let changed = t.apply_announce(&b, &[ap(&c, "C", 1)], None, now);
+        assert_eq!(changed.iter().find(|p| p.peer_id == c).map(|p| (p.hop_count, p.slow_route)), Some((2, false)));
+        assert_eq!(t.next_hop(&c).unwrap().0, b);
+        // Hearing it on LoRa again doesn't take the route away.
+        let u = lora(&mut t, &c, 1, 0x30, now);
+        assert!(u.info.is_none() && !u.is_new);
+        assert_eq!(t.next_hop(&c).unwrap().0, b);
+        // A slow route doesn't replace a fast one with more hops.
+        let d = pid('d');
+        direct(&mut t, &d, addr(4), now);
+        t.apply_announce(&d, &[AnnouncedPeer { slow: true, ..ap(&c, "C", 0) }], None, now);
+        assert_eq!(t.next_hop(&c).unwrap().0, b);
+        // B's link goes: C falls back to LoRa instead of being lost.
+        let lost = t.prune(now + Duration::from_secs(20), Duration::from_secs(15));
+        assert!(lost.contains(&b) && !lost.contains(&c));
+        let changed = t.take_changed();
+        assert!(changed.iter().any(|p| p.peer_id == c && p.link_kind == LinkKind::Lora));
+        assert_eq!(t.direct_link(&c), Some(LinkTarget::Lora { radio: 1, node: 0x30 }));
+        // The radio goes: C goes with it.
+        let (_, lost) = t.drop_lora(1, now);
+        assert_eq!(lost, vec![c.clone()]);
+    }
+
+    #[test]
+    fn a_lora_node_number_names_one_device() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        lora(&mut t, &b, 1, 0x40, now);
+        assert_eq!(t.lora_peer(1, 0x40), Some(b.clone()));
+        // The radio now serves another phone.
+        let u = lora(&mut t, &c, 1, 0x40, now);
+        assert_eq!(u.lost, vec![b.clone()]);
+        assert_eq!(t.lora_peer(1, 0x40), Some(c.clone()));
+        assert_eq!(t.lora_count(1), 1);
     }
 
     #[test]

@@ -17,6 +17,7 @@ import my.rfhn.app.terralink.ble.BleLinks
 import my.rfhn.app.terralink.core.BatteryMonitor
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.SoundMonitor
+import my.rfhn.app.terralink.radio.LoraRadio
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -40,6 +41,7 @@ class TerraLinkService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var ble: BleBeacon? = null
     private var links: BleLinks? = null
+    private var lora: LoraRadio? = null
     private var battery: BatteryMonitor? = null
     private var sound: SoundMonitor? = null
     private var jobs = mutableListOf<Job>()
@@ -66,17 +68,25 @@ class TerraLinkService : Service() {
             this,
             onAddress = { ip, port -> NodeRepository.addPeer(ip, port.toUShort()) },
             onRssi = { prefix, rssi -> NodeRepository.updateRssi(prefix, rssi) },
-            onLinkCandidate = { prefix, device, psm, bothIp -> links?.onSighting(prefix, device, psm, bothIp) },
+            onLinkCandidate = { prefix, device, psm, bothIp, coded -> links?.onSighting(prefix, device, psm, bothIp, coded) },
             onBluetoothState = { on ->
                 if (on) links?.start() else links?.stop()
                 NodeRepository.refreshConnectivity()
             },
         )
         links?.start()
+        ble?.let { NodeRepository.setLongRangeSupported(it.longRangeSupported) }
+        // A Meshtastic LoRa radio, when one was chosen in Settings.
+        lora = LoraRadio(this).also {
+            uniffi.terralink_core.setRadioDelegate(it)
+            NodeRepository.lora = it
+            it.start()
+        }
         battery = BatteryMonitor(this, NodeRepository::setBattery).also { it.start() }
         sound = SoundMonitor(this, NodeRepository::setSound).also { it.start() }
 
         val scope = NodeRepository.scope
+        jobs += scope.launch { NodeRepository.longRange.collectLatest { ble?.setLongRange(it) } }
         jobs += scope.launch {
             combine(NodeRepository.peers, NodeRepository.connectivity, NodeRepository.call) { p, c, call ->
                 Triple(p.size, c, call)
@@ -111,6 +121,8 @@ class TerraLinkService : Service() {
         jobs.forEach { it.cancel() }
         ble?.stop()
         links?.shutdown()
+        NodeRepository.lora = null
+        lora?.shutdown()
         battery?.stop()
         sound?.stop()
         NodeRepository.stopNode()

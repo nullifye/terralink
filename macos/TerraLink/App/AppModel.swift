@@ -97,6 +97,11 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var lastError: String?
+    /// Core view of attached LoRa radios, and pinned sites (refreshed while Settings shows them).
+    @Published private(set) var radios: [RadioStatus] = []
+    @Published private(set) var pinned: [PinnedSite] = []
+    /// The Meshtastic LoRa radio driver.
+    let lora = LoraRadio()
 
     private var bridge: CoreEventBridge?
     private let audio = MacAudioEngine()
@@ -216,6 +221,8 @@ final class AppModel: ObservableObject {
                 self?.refreshNetwork()
             }
             setLinkDelegate(delegate: ble.links)
+            setRadioDelegate(delegate: lora)
+            lora.start()
             advertisedMode = nil
             battery = BatteryMonitor { pct, charging in setBatteryStatus(percent: pct, charging: charging) }
             battery?.start()
@@ -259,6 +266,7 @@ final class AppModel: ObservableObject {
         sound = nil
         audio.stop()
         ble.stop()
+        lora.stop()
         stopNode()
         isRunning = false
     }
@@ -337,6 +345,36 @@ final class AppModel: ObservableObject {
         } catch {
             lastError = "Invalid address: \(describe(error))"
         }
+    }
+
+    /// Keeps `ip:port` connected (a device across a routed long-range Wi-Fi link).
+    @discardableResult
+    func pinSite(ip: String, port: UInt16, label: String) -> Bool {
+        do {
+            try addPinnedSite(address: ip, port: port, label: label)
+            refreshLongRange()
+            return true
+        } catch {
+            lastError = "Could not pin \(ip): \(describe(error))"
+            return false
+        }
+    }
+
+    func unpinSite(_ site: PinnedSite) {
+        removePinnedSite(address: site.address, port: site.port)
+        refreshLongRange()
+    }
+
+    func refreshLongRange() {
+        guard isRunning else {
+            radios = []
+            pinned = []
+            return
+        }
+        let r = radioStatus()
+        if r != radios { radios = r }
+        let p = pinnedSites()
+        if p != pinned { pinned = p }
     }
 
     private func channelKey(_ m: ChatMessage) -> String {
@@ -511,6 +549,7 @@ func describe(_ error: Error) -> String {
         case .PeerNotFound: return "peer not reachable"
         case .PeerNotDirect: return "voice calls need a direct (1-hop) link"
         case .VoiceNeedsWifi: return "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
+        case .TooLongForLora: return "messages over LoRa must be 1,000 characters or shorter"
         case .CallInProgress: return "another call is in progress"
         case .NoActiveCall: return "no active call"
         case .InvalidInput: return "invalid input"

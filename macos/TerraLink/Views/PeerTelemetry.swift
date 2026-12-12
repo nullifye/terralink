@@ -7,12 +7,21 @@ enum PeerTelemetry {
     /// A direct neighbour reached over a Bluetooth link: messages work, voice doesn't.
     static func isBluetooth(_ p: PeerInfo) -> Bool { isDirect(p) && p.linkKind == .bluetooth }
 
+    /// A direct neighbour reached over a LoRa radio.
+    static func isLora(_ p: PeerInfo) -> Bool { isDirect(p) && p.linkKind == .lora }
+
     /// Voice needs a direct IP link (Wi-Fi, a hotspot or Wi-Fi Direct).
-    static func canCall(_ p: PeerInfo) -> Bool { isDirect(p) && !isBluetooth(p) }
+    static func canCall(_ p: PeerInfo) -> Bool { isDirect(p) && p.linkKind == .ip }
 
     static let voiceNeedsWifi = "Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
     /// Colour of Bluetooth links.
     static let bluetoothColor = Color.indigo
+    /// Colour of LoRa links: amber, darker in light mode so text stays readable.
+    static let loraColor = Color(NSColor(name: nil) { a in
+        a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor.systemYellow
+            : NSColor(srgbRed: 0.72, green: 0.53, blue: 0.04, alpha: 1)
+    })
 
     /// Whole metres below 10 m, then rounded to 5 m. Nil without a reading.
     static func shortDistance(_ p: PeerInfo) -> String? {
@@ -24,9 +33,11 @@ enum PeerTelemetry {
     }
 
     static func distanceLabel(_ p: PeerInfo) -> String {
-        guard isDirect(p) else { return "\(p.hopCount) hops · out of direct range" }
+        guard isDirect(p) else { return "\(p.hopCount) hops · " + (p.slowRoute ? "via LoRa" : "out of direct range") }
         switch shortDistance(p) {
-        case nil: return isBluetooth(p) ? "Bluetooth · no signal reading" : "Direct · no signal reading"
+        case nil:
+            if isLora(p) { return "LoRa radio link" }
+            return isBluetooth(p) ? "Bluetooth · no signal reading" : "Direct · no signal reading"
         case "very close": return "Very close (under 1 m)"
         case let d?: return d
         }

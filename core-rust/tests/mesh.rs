@@ -7,8 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
+    meshtastic::{encode_from_radio as fake_radio, BROADCAST},
     CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, LinkDelegate, LinkKind, Node, NodeConfig,
-    NodeEventHandler, PeerInfo, SoundMode, TerraLinkError, FRAME_SAMPLES,
+    NodeEventHandler, PeerInfo, RadioDelegate, SoundMode, TerraLinkError, FRAME_SAMPLES,
 };
 
 #[derive(Default)]
@@ -38,18 +39,28 @@ impl NodeEventHandler for Recorder {
 
 fn start(name: &str) -> (Node, Arc<Recorder>) {
     let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like()));
+    start_in(name, &dir.to_string_lossy(), 0, "0.0.1")
+}
+
+/// A node on the current app version (LoRa-aware).
+fn start_new(name: &str) -> (Node, Arc<Recorder>) {
+    let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like()));
+    start_in(name, &dir.to_string_lossy(), 0, "0.5.0")
+}
+
+fn start_in(name: &str, dir: &str, port: u16, app: &str) -> (Node, Arc<Recorder>) {
     let rec = Arc::new(Recorder::default());
     let node = Node::start(
         NodeConfig {
             display_name: name.into(),
-            storage_dir: dir.to_string_lossy().into_owned(),
-            listen_port: 0,
+            storage_dir: dir.into(),
+            listen_port: port,
             beacon_interval_secs: 2,
             enable_discovery: false,
             device_brand: format!("Brand-{name}"),
             device_model: "M1".into(),
             os_version: "TestOS 1".into(),
-            app_version: "0.0.1".into(),
+            app_version: app.into(),
         },
         rec.clone(),
     )
@@ -660,4 +671,194 @@ fn messages_hop_across_a_bluetooth_only_chain() {
     wait_until("A loses B and C", Duration::from_secs(10), || {
         peer_kind(&a, b.peer_id()).is_none() && peer_kind(&a, c.peer_id()).is_none()
     });
+}
+
+// ---------------------------------------------------------------------------
+// LoRa: a fake Meshtastic mesh
+// ---------------------------------------------------------------------------
+
+/// Radios on one LoRa channel that all hear each other, speaking the Meshtastic client API as
+/// firmware does: the config download, queue reports after each packet, unicasts only to their
+/// addressee (retried up to 3 times, as with want_ack), broadcasts to all, our own packets never
+/// echoed back. `drop_every`: lose every n-th packet on the air.
+struct FakeMesh {
+    /// (node, radio id on that node, Meshtastic node number)
+    radios: Mutex<Vec<(Arc<Node>, u32, u32)>>,
+    drop_every: u32,
+    aired: std::sync::atomic::AtomicU32,
+    packets: std::sync::atomic::AtomicU32,
+}
+
+struct MeshPort {
+    mesh: Arc<FakeMesh>,
+    me: usize,
+}
+
+impl FakeMesh {
+    fn new(drop_every: u32) -> Arc<Self> {
+        Arc::new(Self {
+            radios: Mutex::new(Vec::new()),
+            drop_every,
+            aired: Default::default(),
+            packets: Default::default(),
+        })
+    }
+
+    /// Connects a radio to `node` (as its platform would) under `radio_id`.
+    fn attach(self: &Arc<Self>, node: &Arc<Node>, radio_id: u32) {
+        let me = {
+            let mut r = self.radios.lock().unwrap();
+            let num = 0x1000 + r.len() as u32;
+            r.push((node.clone(), radio_id, num));
+            r.len() - 1
+        };
+        node.set_radio_delegate(Arc::new(MeshPort { mesh: self.clone(), me }));
+        node.radio_attached(radio_id, "Fake T-Beam");
+    }
+
+    fn on_air(&self) -> bool {
+        let n = self.aired.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.drop_every == 0 || !n.is_multiple_of(self.drop_every)
+    }
+}
+
+impl RadioDelegate for MeshPort {
+    fn write_to_radio(&self, _radio_id: u32, data: Vec<u8>) -> bool {
+        let radios = self.mesh.radios.lock().unwrap().clone();
+        let (node, radio, num) = radios[self.me].clone();
+        let (want, packet) = fake_radio::decode_to_radio(&data);
+        if let Some(id) = want {
+            node.radio_data(radio, fake_radio::my_info(num));
+            node.radio_data(radio, fake_radio::queue_status(4));
+            node.radio_data(radio, fake_radio::config_complete(id));
+        }
+        if let Some(p) = packet {
+            self.mesh.packets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            node.radio_data(radio, fake_radio::queue_status(4));
+            for (i, (other, oradio, onum)) in radios.iter().enumerate() {
+                if i == self.me || (p.to != BROADCAST && p.to != *onum) {
+                    continue;
+                }
+                let tries = if p.want_ack { 4 } else { 1 };
+                if (0..tries).any(|_| self.mesh.on_air()) {
+                    other.radio_data(*oradio, fake_radio::packet(num, p.to, &p.payload));
+                }
+            }
+        }
+        true
+    }
+}
+
+fn peer_of(node: &Node, id: &str) -> Option<PeerInfo> {
+    node.list_peers().into_iter().find(|p| p.peer_id == id)
+}
+
+#[test]
+fn lora_bridges_two_wifi_sites() {
+    let mesh = FakeMesh::new(0);
+    let (a, ra) = start_new("SiteA");
+    let (x, rx) = start_new("RadioX");
+    let (y, ry) = start_new("RadioY");
+    let (b, rb) = start_new("SiteB");
+    let (x, y) = (Arc::new(x), Arc::new(y));
+    // A ⇄ Wi-Fi ⇄ X ~ LoRa ~ Y ⇄ Wi-Fi ⇄ B
+    a.register_external_peer("127.0.0.1", x.port()).unwrap();
+    b.register_external_peer("127.0.0.1", y.port()).unwrap();
+    mesh.attach(&x, 1);
+    mesh.attach(&y, 7);
+
+    wait_until("X and Y hear each other on LoRa", Duration::from_secs(15), || {
+        peer_kind(&x, y.peer_id()) == Some((1, LinkKind::Lora)) && peer_kind(&y, x.peer_id()) == Some((1, LinkKind::Lora))
+    });
+    let st = x.radio_status();
+    assert_eq!((st.len(), st[0].ready, st[0].lora_peers), (1, true, 1));
+    wait_until("B sees A across LoRa, three hops", Duration::from_secs(40), || {
+        peer_of(&b, a.peer_id()).is_some_and(|p| p.hop_count == 3 && p.slow_route && p.link_kind == LinkKind::Relayed)
+    });
+    wait_until("A sees B across LoRa", Duration::from_secs(40), || {
+        peer_of(&a, b.peer_id()).is_some_and(|p| p.hop_count == 3 && p.slow_route)
+    });
+    assert!(peer_of(&a, x.peer_id()).is_some_and(|p| !p.slow_route && p.link_kind == LinkKind::Ip));
+    assert!(peer_of(&y, x.peer_id()).is_some_and(|p| p.slow_route));
+
+    // End-to-end encrypted DM through both radios, with its receipt.
+    let id = a.send_direct_message(b.peer_id(), "hello from the other valley").unwrap();
+    wait_until("B receives DM", Duration::from_secs(30), || {
+        rb.messages.lock().unwrap().iter().any(|m| m.message_id == id && m.hops == 3 && !m.is_outgoing)
+    });
+    wait_until("A gets Delivered", Duration::from_secs(30), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &id && *s == DeliveryStatus::Delivered)
+    });
+    assert!(rx.messages.lock().unwrap().iter().chain(ry.messages.lock().unwrap().iter()).all(|m| m.message_id != id));
+
+    // A broadcast crosses LoRa once and reaches everyone once.
+    let before = mesh.packets.load(std::sync::atomic::Ordering::Relaxed);
+    let bid = b.send_broadcast_message("EMERGENCY: bridge out").unwrap();
+    wait_until("A receives broadcast", Duration::from_secs(20), || {
+        ra.messages.lock().unwrap().iter().any(|m| m.message_id == bid)
+    });
+    thread::sleep(Duration::from_millis(800));
+    for r in [&ra, &rx, &ry] {
+        assert_eq!(r.messages.lock().unwrap().iter().filter(|m| m.message_id == bid).count(), 1);
+    }
+    let aired = mesh.packets.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(aired <= 3, "one broadcast on the air, not one per node ({aired} packets)");
+
+    // Text only, and short.
+    assert_eq!(a.start_call(b.peer_id(), CallMode::FullDuplex), Err(TerraLinkError::VoiceNeedsWifi));
+    assert_eq!(x.start_call(y.peer_id(), CallMode::PushToTalk), Err(TerraLinkError::VoiceNeedsWifi));
+    assert_eq!(a.send_direct_message(b.peer_id(), &"x".repeat(1500)), Err(TerraLinkError::TooLongForLora));
+    assert!(a.send_direct_message(x.peer_id(), &"x".repeat(1500)).is_ok(), "Wi-Fi peers take long texts");
+
+    // The radio goes away: everything behind it goes with it.
+    x.radio_detached(1);
+    wait_until("X loses Y and B", Duration::from_secs(10), || {
+        peer_kind(&x, y.peer_id()).is_none() && peer_kind(&x, b.peer_id()).is_none()
+    });
+    assert!(x.radio_status().is_empty());
+}
+
+#[test]
+fn lora_delivers_through_packet_loss() {
+    // Every 5th packet lost on the air; the firmware retries unicasts, broadcasts aren't.
+    let mesh = FakeMesh::new(5);
+    let (x, _) = start_new("LossyX");
+    let (y, ry) = start_new("LossyY");
+    let (x, y) = (Arc::new(x), Arc::new(y));
+    mesh.attach(&x, 1);
+    mesh.attach(&y, 1);
+    wait_until("X and Y meet on LoRa", Duration::from_secs(20), || {
+        peer_kind(&x, y.peer_id()) == Some((1, LinkKind::Lora)) && peer_kind(&y, x.peer_id()) == Some((1, LinkKind::Lora))
+    });
+    let ids: Vec<String> =
+        (0..3).map(|i| x.send_direct_message(y.peer_id(), &format!("message {i} ").repeat(20)).unwrap()).collect();
+    wait_until("Y receives all three", Duration::from_secs(60), || {
+        let got = ry.messages.lock().unwrap();
+        ids.iter().all(|id| got.iter().any(|m| &m.message_id == id))
+    });
+}
+
+#[test]
+fn pinned_site_reconnects_after_the_far_end_restarts() {
+    let (a, _) = start("PinAlpha");
+    let dir = std::env::temp_dir().join(format!("tl-test-PinBravo-{}", uuid_like()));
+    let dir = dir.to_string_lossy().into_owned();
+    let (b, _) = start_in("PinBravo", &dir, 0, "0.0.1");
+    let (port, bid) = (b.port(), b.peer_id().to_string());
+    assert_eq!(a.add_pinned_site("10.0.0", port, "Hill"), Err(TerraLinkError::InvalidInput));
+    a.add_pinned_site("127.0.0.1", port, "Hill site").unwrap();
+    wait_until("A reaches B", Duration::from_secs(10), || peer_kind(&a, &bid) == Some((1, LinkKind::Ip)));
+    wait_until("pin shows connected", Duration::from_secs(10), || {
+        a.pinned_sites().first().is_some_and(|s| s.connected && s.peer_id == bid && s.label == "Hill site")
+    });
+
+    // B restarts and knows nobody; A dials it again by itself.
+    b.stop();
+    drop(b);
+    let (b, _) = start_in("PinBravo", &dir, port, "0.0.1");
+    assert_eq!((b.port(), b.peer_id()), (port, bid.as_str()));
+    wait_until("restarted B hears from A", Duration::from_secs(45), || peer_kind(&b, a.peer_id()).is_some());
+
+    a.remove_pinned_site("127.0.0.1", port);
+    assert!(a.pinned_sites().is_empty());
 }

@@ -4,7 +4,10 @@ mod antispam;
 mod audio;
 mod crypto;
 mod discovery;
+mod lora;
 mod mesh;
+#[doc(hidden)]
+pub mod meshtastic;
 mod node;
 mod storage;
 mod telemetry;
@@ -38,6 +41,8 @@ pub enum TerraLinkError {
     PeerNotDirect,
     #[error("Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct")]
     VoiceNeedsWifi,
+    #[error("Messages over LoRa must be 1000 bytes or shorter")]
+    TooLongForLora,
     #[error("A call is already in progress")]
     CallInProgress,
     #[error("No active call")]
@@ -76,6 +81,8 @@ pub struct PeerInfo {
     /// The peer just before this one on its route (empty = direct neighbour).
     pub route_parent: String,
     pub link_kind: LinkKind,
+    /// The route crosses a LoRa link: text only, and replies can take a minute.
+    pub slow_route: bool,
     pub last_seen_epoch: u64,
     pub first_seen_epoch: u64,
     pub device_brand: String,
@@ -101,6 +108,8 @@ pub enum LinkKind {
     Ip,
     /// Direct, over a Bluetooth link (messages only; voice needs IP).
     Bluetooth,
+    /// Direct, over a LoRa radio (short messages only, slow).
+    Lora,
     /// Through other peers.
     Relayed,
 }
@@ -271,12 +280,41 @@ pub trait LinkDelegate: Send + Sync {
     fn close_link(&self, link_id: u32);
 }
 
+/// Writes to the platform's LoRa radios. Must only enqueue the write and return at once.
+pub trait RadioDelegate: Send + Sync {
+    /// Queues one ToRadio value. Returns false (and it is dropped) when the queue is full.
+    fn write_to_radio(&self, radio_id: u32, data: Vec<u8>) -> bool;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadioStatus {
+    pub radio_id: u32,
+    pub name: String,
+    pub node_num: u32,
+    pub ready: bool,
+    pub lora_peers: u16,
+    pub queued: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedSite {
+    pub address: String,
+    pub port: u16,
+    pub label: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub connected: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Process-wide node used by the FFI surface
 // ---------------------------------------------------------------------------
 
 static NODE: Mutex<Option<Arc<Node>>> = Mutex::new(None);
 static LINK_DELEGATE: Mutex<Option<Arc<dyn LinkDelegate>>> = Mutex::new(None);
+static RADIO_DELEGATE: Mutex<Option<Arc<dyn RadioDelegate>>> = Mutex::new(None);
+/// Radios the platform has attached (id → name), re-attached when the node restarts.
+static RADIOS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 static AUDIO: ArcSwapOption<AudioPipeline> = ArcSwapOption::const_empty();
 
 fn node() -> Result<Arc<Node>, TerraLinkError> {
@@ -294,6 +332,12 @@ pub fn start_node(config: NodeConfig, handler: Box<dyn NodeEventHandler>) -> Res
     let node = Node::start(config, Arc::from(handler))?;
     if let Some(d) = LINK_DELEGATE.lock().ok().and_then(|d| d.clone()) {
         node.set_link_delegate(d);
+    }
+    if let Some(d) = RADIO_DELEGATE.lock().ok().and_then(|d| d.clone()) {
+        node.set_radio_delegate(d);
+    }
+    for (id, name) in RADIOS.lock().map(|r| r.clone()).unwrap_or_default() {
+        node.radio_attached(id, &name);
     }
     AUDIO.store(Some(node.audio()));
     *guard = Some(Arc::new(node));
@@ -365,6 +409,61 @@ pub fn link_closed(link_id: u32) {
 /// Whether to open a Bluetooth link to the device advertising `id_prefix` (8+ hex chars).
 pub fn link_wanted(id_prefix: String) -> bool {
     node().map(|n| n.link_wanted(&id_prefix)).unwrap_or(false)
+}
+
+/// Registers the platform's LoRa radio driver (kept across node restarts).
+pub fn set_radio_delegate(delegate: Box<dyn RadioDelegate>) {
+    let d: Arc<dyn RadioDelegate> = Arc::from(delegate);
+    if let Ok(mut g) = RADIO_DELEGATE.lock() {
+        *g = Some(d.clone());
+    }
+    if let Ok(n) = node() {
+        n.set_radio_delegate(d);
+    }
+}
+
+/// A radio connected. Radio ids must not be reused while it stays attached.
+pub fn radio_attached(radio_id: u32, name: String) {
+    if let Ok(mut r) = RADIOS.lock() {
+        r.retain(|(id, _)| *id != radio_id);
+        r.push((radio_id, name.clone()));
+    }
+    if let Ok(n) = node() {
+        n.radio_attached(radio_id, &name);
+    }
+}
+
+pub fn radio_data(radio_id: u32, data: Vec<u8>) {
+    if let Ok(n) = node() {
+        n.radio_data(radio_id, data);
+    }
+}
+
+pub fn radio_detached(radio_id: u32) {
+    if let Ok(mut r) = RADIOS.lock() {
+        r.retain(|(id, _)| *id != radio_id);
+    }
+    if let Ok(n) = node() {
+        n.radio_detached(radio_id);
+    }
+}
+
+pub fn radio_status() -> Vec<RadioStatus> {
+    node().map(|n| n.radio_status()).unwrap_or_default()
+}
+
+pub fn add_pinned_site(address: String, port: u16, label: String) -> Result<(), TerraLinkError> {
+    node()?.add_pinned_site(&address, port, &label)
+}
+
+pub fn remove_pinned_site(address: String, port: u16) {
+    if let Ok(n) = node() {
+        n.remove_pinned_site(&address, port);
+    }
+}
+
+pub fn pinned_sites() -> Vec<PinnedSite> {
+    node().map(|n| n.pinned_sites()).unwrap_or_default()
 }
 
 pub fn list_peers() -> Vec<PeerInfo> {

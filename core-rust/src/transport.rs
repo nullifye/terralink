@@ -1,8 +1,12 @@
 //! Length-prefixed MessagePack framing over pooled, persistent links: TCP, which the core runs
-//! itself, and Bluetooth (BLE L2CAP) channels, which the platform runs and feeds bytes through
-//! a `LinkDelegate`.
+//! itself, Bluetooth (BLE L2CAP) channels, which the platform runs and feeds bytes through
+//! a `LinkDelegate`, and LoRa radios (see `lora`), which carry frames without the length prefix.
 
-use crate::{mesh::Wire, LinkDelegate};
+use crate::{
+    lora::{self, Priority},
+    mesh::Wire,
+    LinkDelegate,
+};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -35,6 +39,20 @@ pub enum LinkTarget {
     Tcp(SocketAddr),
     /// A platform Bluetooth link, by the id the platform gave it.
     Ble(u32),
+    /// A TerraLink node on a LoRa radio's mesh, by its Meshtastic node number.
+    Lora { radio: u32, node: u32 },
+    /// Every TerraLink node on a LoRa radio's mesh (one broadcast on the air).
+    LoraCast(u32),
+}
+
+impl LinkTarget {
+    /// The LoRa radio this target goes out on.
+    pub fn radio(&self) -> Option<u32> {
+        match self {
+            LinkTarget::Lora { radio, .. } | LinkTarget::LoraCast(radio) => Some(*radio),
+            _ => None,
+        }
+    }
 }
 
 /// Pulls one complete frame off the front of `buf`. `Ok(None)`: more bytes needed;
@@ -91,6 +109,7 @@ pub struct LinkManager {
     links: Mutex<HashMap<SocketAddr, mpsc::Sender<Frame>>>,
     delegate: Mutex<Option<Arc<dyn LinkDelegate>>>,
     ble: Mutex<HashMap<u32, BleLink>>,
+    pub radios: lora::Radios,
 }
 
 struct BleLink {
@@ -109,13 +128,21 @@ impl LinkManager {
             links: Mutex::new(HashMap::new()),
             delegate: Mutex::new(None),
             ble: Mutex::new(HashMap::new()),
+            radios: lora::Radios::default(),
         }
     }
 
-    pub fn send(&self, target: LinkTarget, frame: Frame) {
+    /// Sends a frame. LoRa gives it `prio` on the air; other links send in order.
+    pub fn send(&self, target: LinkTarget, frame: Frame, prio: Priority) {
         match target {
             LinkTarget::Tcp(addr) => self.send_tcp(addr, frame),
             LinkTarget::Ble(id) => self.send_ble(id, &frame),
+            LinkTarget::Lora { radio, node } => {
+                self.radios.send(radio, node, &frame[4..], prio);
+            }
+            LinkTarget::LoraCast(radio) => {
+                self.radios.send(radio, lora::BROADCAST, &frame[4..], prio);
+            }
         }
     }
 
@@ -137,8 +164,11 @@ impl LinkManager {
         self.rt.spawn(run_link(addr, rx, self.hello.load_full()));
     }
 
+    /// Sends the full hello. LoRa gets its own slimmer hello from the node instead.
     pub fn send_hello(&self, target: LinkTarget) {
-        self.send(target, self.hello.load_full());
+        if target.radio().is_none() {
+            self.send(target, self.hello.load_full(), Priority::Low);
+        }
     }
 
     fn delegate(&self) -> Option<Arc<dyn LinkDelegate>> {

@@ -17,7 +17,7 @@ macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
 | Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”), routed handshakes, encrypted delivery receipts, store-and-forward outbox with retry/back-off |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
-| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; raw UDP for voice |
+| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; raw UDP for voice |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast; BLE beacon for out-of-band IP/port exchange; manual “connect by address” |
 | Voice | Opus 16 kHz / 20 ms / ~16–20 kbps with in-band FEC; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
 | Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered / Failed) |
@@ -111,6 +111,7 @@ publishes the release, and the apps find it on their next check.
 - **Discovery blocked** (client isolation, filtered multicast): use **+ / Connect by address** with the peer’s IP
   and port 45001.
 - **No Wi-Fi at all, Bluetooth on:** messages still work over Bluetooth links (see below).
+- **Kilometres apart:** see [Reaching 5 km](#reaching-5-km).
 - Voice calls need a direct (1-hop) IP link. Text messages travel up to 5 hops.
 
 ## Bluetooth-only mode
@@ -131,6 +132,71 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers carr
 - **Platforms:** Android 10 or later and macOS 12 or later. Android 8 and 9 stay Wi-Fi only.
 - The platform only moves bytes. Framing, identification, spam limits, encryption, routing and the outbox are the same
   Rust code as over TCP.
+
+## Reaching 5 km
+
+Phone radios alone reach about 100 m (Bluetooth) to 200 m (Wi-Fi) outdoors, and the mesh stops at 5 hops, so 5 km
+needs one of these:
+
+| Option | Range per hop | Carries | Needs |
+|---|---|---|---|
+| [LoRa radios](#lora-radios) | 2–10 km line of sight | Short encrypted text, slowly | A Meshtastic LoRa board at each end |
+| [Long-range Wi-Fi bridge](#linking-sites-with-long-range-wi-fi-bridges) | 5–15 km with clear line of sight | Everything, voice included | A pair of point-to-point Wi-Fi radios on masts |
+| [Bluetooth Long Range](#bluetooth-long-range) | Up to about 1 km in the open | Text | Android phones with LE Coded PHY |
+
+They mix with each other and with the normal mesh: a route can run phone → Wi-Fi → LoRa → Wi-Fi → phone.
+
+## LoRa radios
+
+A LoRa board running the open [Meshtastic](https://meshtastic.org) firmware becomes a TerraLink link. The phone or
+Mac connects to the board over Bluetooth; TerraLink sends its own end-to-end encrypted frames as private-app packets,
+and the firmware carries them over LoRa, relaying through up to 3 other radios.
+
+**Set up each radio once:**
+1. Flash Meshtastic (for example with the web flasher at flasher.meshtastic.org) onto a supported board such as a
+   LILYGO T-Beam, Heltec V3 or RAK WisBlock.
+2. In the Meshtastic app, set the LoRa region for your country, and give every radio the same **private primary
+   channel** with its own key. TerraLink's own encryption doesn't depend on it, but a private channel keeps your
+   traffic off public meshes.
+3. Close the Meshtastic app (a radio talks to one phone at a time).
+
+**Connect it in TerraLink:** Settings → *LoRa radio* → *Find LoRa radios* (on the Mac: Settings → *Long Range*) and
+pick the radio. Pair with the PIN on the radio's screen, or 123456 for boards without one. TerraLink remembers the
+radio and reconnects whenever it is in range.
+
+**What to expect:**
+- Every TerraLink device heard on the radio's LoRa mesh shows an amber **LoRa** badge; devices behind it show
+  *N Hops · LoRa*. Chats over LoRa show *LoRa link: text only, and messages can take a minute.*
+- Text and the Emergency Channel work, with delivery ticks. Voice doesn't. Direct messages over LoRa are capped at
+  1,000 characters.
+- LoRa is slow (about 1 kbit/s on the default preset), and many regions cap airtime, for example at 10 % in Europe.
+  TerraLink keeps LoRa traffic small: frames are deflated and split into 200-byte fragments; chat goes first, then
+  broadcasts, then housekeeping; hellos go out every 5 minutes and route announces every 3 minutes; and one
+  broadcast covers every device on the radio. Handshakes wait up to 60 s, and retries over LoRa wait at least 90 s.
+- Peers heard over LoRa stay listed for 15 minutes without news. A peer that Wi-Fi or Bluetooth also reaches uses the
+  faster link, and falls back to LoRa when that link goes.
+- From 0.5.0, route announces carry a *slow* flag, so devices beyond a LoRa hop know the route is slow. It is sent
+  only to peers on 0.5.0 or later.
+- Status: tested against a simulated Meshtastic radio. It has not yet been field-tested on real hardware.
+
+## Linking sites with long-range Wi-Fi bridges
+
+A pair of point-to-point Wi-Fi radios can join two sites several kilometres apart, and TerraLink then works across
+the link as on one network, voice included.
+
+- **Bridge (transparent) mode:** both sites share one network. Discovery just works; nothing to set up.
+- **Routed mode** (each site has its own subnet): multicast discovery doesn't cross the link. Give one always-on
+  device at each site a fixed IP, and on each of them pin the other: Settings → *Pinned sites* → *Pin a site* (Mac:
+  Settings → *Long Range*), or tick *Keep reconnecting* in *Connect by address*. TerraLink re-dials a pinned site
+  every 15 s (30 s in Eco mode) while it isn't answering, and the rest of each site reaches the other through those two devices.
+  Allow TCP and UDP port 45001 across the link.
+
+## Bluetooth Long Range
+
+Android phones whose Bluetooth supports LE Coded PHY also advertise and scan in Long Range mode, which reaches several
+times farther than normal Bluetooth, up to about 1 km in the open. Links to a peer seen over Long Range are opened
+over Long Range too. Both phones need it, so Macs and older phones stay on normal range. Settings → *Bluetooth* →
+*Long Range* switches it off, and reads *Not supported on this phone* where it isn't available.
 
 ## Mesh map
 
@@ -237,4 +303,6 @@ SwiftUI), not the Rust core. The PRD's fallback (XML Views on Android) is the ne
 - **Bluetooth uses BLE L2CAP, not Classic RFCOMM.** Classic needs MAC addresses that neither Android 6+ nor macOS
   expose, and usually pairing. L2CAP channels connect straight from a BLE scan.
 - **Voice is direct-link only** (no multi-hop voice) and 1:1 (no group calls).
+- **LoRa runs on existing Meshtastic radios** rather than custom firmware: off-the-shelf boards, no flashing of our
+  own code, and the radios' own relaying.
 - Android uses a Wi-Fi Direct **group** (legacy-client compatible) instead of `LocalOnlyHotspot`, so Macs can join.
