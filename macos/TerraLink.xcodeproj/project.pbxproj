@@ -246,6 +246,9 @@
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(PROJECT_DIR)/TerraLink/Generated/terralink_core.swift",
+				"$(PROJECT_DIR)/TerraLink/Generated/terralink_coreFFI.h",
+				"$(PROJECT_DIR)/TerraLink/Generated/libterralink_core.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;

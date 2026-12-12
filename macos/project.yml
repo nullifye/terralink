@@ -25,6 +25,11 @@ targets:
       - name: Build Rust core (UniFFI)
         script: '"$PROJECT_DIR/build_rust.sh"'
         basedOnDependencyAnalysis: false
+        # Declared so a clean checkout (CI) knows these git-ignored files come from this script.
+        outputFiles:
+          - $(PROJECT_DIR)/TerraLink/Generated/terralink_core.swift
+          - $(PROJECT_DIR)/TerraLink/Generated/terralink_coreFFI.h
+          - $(PROJECT_DIR)/TerraLink/Generated/libterralink_core.a
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: my.rfhn.app.terralink
