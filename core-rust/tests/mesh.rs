@@ -1029,3 +1029,39 @@ fn diagnostics_show_routes_and_why_peers_left() {
     assert_eq!((pb.display_name.as_str(), pb.note.as_str()), ("Bravo", "said goodbye (its app stopped)"));
     assert!(d.report.contains("Recently lost"), "{}", d.report);
 }
+
+#[test]
+fn read_receipts_reach_newer_senders_who_want_them() {
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().into_owned();
+    let dir_b = tmp("Bravo");
+    let (a, ra) = start_in("Alpha", &tmp("Alpha"), 0, "0.5.3");
+    let (b, _rb) = start_in("Bravo", &dir_b, 0, "0.5.3");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    let status = |r: &Recorder, id: &str, s: DeliveryStatus| r.statuses.lock().unwrap().iter().any(|(m, x)| m == id && *x == s);
+    let id = a.send_direct_message(b.peer_id(), "read me").unwrap();
+    wait_until("Delivered", Duration::from_secs(10), || status(&ra, &id, DeliveryStatus::Delivered));
+    assert_eq!(b.unread_counts(), vec![terralink_core::UnreadCount { peer_id: Some(a.peer_id().into()), count: 1 }]);
+
+    // Unread counts survive a restart.
+    let (bid, bport) = (b.peer_id().to_string(), b.port());
+    b.stop();
+    drop(b);
+    let (b, _rb) = start_in("Bravo", &dir_b, bport, "0.5.3");
+    assert_eq!(b.peer_id(), bid);
+    assert_eq!(b.unread_counts().len(), 1);
+
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    b.mark_read(Some(a.peer_id()));
+    assert!(b.unread_counts().is_empty());
+    wait_until("A sees Read", Duration::from_secs(10), || status(&ra, &id, DeliveryStatus::Read));
+    assert_eq!(a.history(Some(&bid), 1)[0].status, DeliveryStatus::Read);
+
+    // With receipts off, B reads without telling.
+    b.set_read_receipts(false);
+    let id2 = a.send_direct_message(&bid, "quietly").unwrap();
+    wait_until("Delivered again", Duration::from_secs(10), || status(&ra, &id2, DeliveryStatus::Delivered));
+    b.mark_read(Some(a.peer_id()));
+    thread::sleep(Duration::from_secs(2));
+    assert!(!status(&ra, &id2, DeliveryStatus::Read));
+    assert!(!b.read_receipts());
+}

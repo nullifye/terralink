@@ -40,6 +40,7 @@ fn status_to_i64(s: DeliveryStatus) -> i64 {
         DeliveryStatus::Sent => 1,
         DeliveryStatus::Delivered => 2,
         DeliveryStatus::Failed => 3,
+        DeliveryStatus::Read => 4,
     }
 }
 
@@ -48,6 +49,7 @@ fn status_from_i64(v: i64) -> DeliveryStatus {
         0 => DeliveryStatus::Pending,
         2 => DeliveryStatus::Delivered,
         3 => DeliveryStatus::Failed,
+        4 => DeliveryStatus::Read,
         _ => DeliveryStatus::Sent,
     }
 }
@@ -200,6 +202,20 @@ impl MessageStore {
         )
         .map_err(err)?;
 
+        // v8 migration: whether an incoming message was seen (0 no, 1 yes, 2 yes and its read
+        // receipt is still to be sent). Messages from before count as seen.
+        let has_seen: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'seen'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_seen {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN seen INTEGER NOT NULL DEFAULT 1;")
+                .map_err(err)?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_unseen ON messages (sender_id) WHERE is_outgoing = 0 AND seen != 1;",
+        )
+        .map_err(err)?;
         // v7 migration: when a failed message was put back in the queue (its 24 h start again).
         let has_retried: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'retried_at'")
@@ -238,8 +254,8 @@ impl MessageStore {
             .execute(
                 "INSERT OR IGNORE INTO messages
                  (message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, is_outgoing, status,
-                  call_mode, call_outcome, call_secs, is_request)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  call_mode, call_outcome, call_secs, is_request, seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     msg.message_id,
                     msg.sender_id,
@@ -254,6 +270,7 @@ impl MessageStore {
                     msg.call.map(|c| outcome_to_i64(c.outcome)),
                     msg.call.map(|c| c.duration_secs as i64),
                     msg.is_request as i64,
+                    !counts_as_unread(msg) as i64,
                 ],
             )
             .map_err(|_| TerraLinkError::StorageFailure)?;
@@ -644,6 +661,155 @@ impl MessageStore {
         .flatten()
     }
 
+    /// Unread incoming messages per conversation.
+    pub fn unread_counts(&self) -> Vec<crate::UnreadCount> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT CASE WHEN recipient_id IS NULL THEN NULL ELSE sender_id END AS channel, COUNT(*)
+             FROM messages WHERE is_outgoing = 0 AND seen = 0 GROUP BY channel",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(crate::UnreadCount { peer_id: r.get(0)?, count: r.get::<_, i64>(1)?.max(0) as u32 })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Marks a conversation's incoming messages seen (`peer` None = the Emergency Channel).
+    /// With `receipts`, direct messages are left waiting for their read receipt. True when any
+    /// were unseen.
+    pub fn mark_seen(&self, peer: Option<&str>, receipts: bool) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        let n = match peer {
+            Some(p) => conn.execute(
+                "UPDATE messages SET seen = CASE WHEN ?2 AND call_mode IS NULL THEN 2 ELSE 1 END
+                 WHERE is_outgoing = 0 AND seen = 0 AND sender_id = ?1 AND recipient_id IS NOT NULL",
+                params![p, receipts],
+            ),
+            None => conn.execute(
+                "UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 0 AND recipient_id IS NULL",
+                [],
+            ),
+        };
+        n.map(|n| n > 0).unwrap_or(false)
+    }
+
+    /// Direct messages from `peer` that were seen and whose read receipt is still to be sent.
+    pub fn pending_receipts(&self, peer: &str, limit: u32) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT message_id FROM messages
+             WHERE is_outgoing = 0 AND seen = 2 AND sender_id = ?1 AND recipient_id IS NOT NULL
+             ORDER BY timestamp_epoch ASC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![peer, limit], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Peers owed read receipts.
+    pub fn receipt_peers(&self) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT sender_id FROM messages WHERE is_outgoing = 0 AND seen = 2 AND recipient_id IS NOT NULL LIMIT 64",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// The read receipts for `ids` went out, or never will.
+    pub fn receipts_done(&self, ids: &[String]) {
+        let Ok(conn) = self.conn.lock() else { return };
+        for id in ids {
+            let _ = conn.execute("UPDATE messages SET seen = 1 WHERE message_id = ?1 AND seen = 2", params![id]);
+        }
+    }
+
+    /// Read receipts were turned off: none are owed any more.
+    pub fn drop_pending_receipts(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 2", []);
+        }
+    }
+
+    /// The `limit` messages before `before_id` in a conversation (`peer` None = the Emergency
+    /// Channel), oldest first: for scrolling back.
+    pub fn get_history_before(&self, peer: Option<&str>, before_id: &str, limit: u32) -> Vec<ChatMessage> {
+        let mut out = self.conversation(
+            peer,
+            "(timestamp_epoch, rowid) < (SELECT timestamp_epoch, rowid FROM messages WHERE message_id = :mid)",
+            &[(":mid", &before_id)],
+            "timestamp_epoch DESC, rowid DESC",
+            limit,
+        );
+        out.reverse();
+        out
+    }
+
+    /// A conversation from message `from_id` on, oldest first (at most `limit`): for jumping to a
+    /// search result.
+    pub fn get_history_from(&self, peer: Option<&str>, from_id: &str, limit: u32) -> Vec<ChatMessage> {
+        self.conversation(
+            peer,
+            "(timestamp_epoch, rowid) >= (SELECT timestamp_epoch, rowid FROM messages WHERE message_id = :mid)",
+            &[(":mid", &from_id)],
+            "timestamp_epoch ASC, rowid ASC",
+            limit,
+        )
+    }
+
+    /// Messages in a conversation whose text contains `query` (case-insensitive for Latin
+    /// letters), newest first. Call records are left out.
+    pub fn search(&self, peer: Option<&str>, query: &str, limit: u32) -> Vec<ChatMessage> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        self.conversation(
+            peer,
+            "call_mode IS NULL AND text LIKE :q ESCAPE '\\'",
+            &[(":q", &pattern)],
+            "timestamp_epoch DESC, rowid DESC",
+            limit,
+        )
+    }
+
+    /// One conversation's messages that also match `cond`, in `order`.
+    fn conversation(
+        &self,
+        peer: Option<&str>,
+        cond: &str,
+        extra: &[(&str, &dyn rusqlite::ToSql)],
+        order: &str,
+        limit: u32,
+    ) -> Vec<ChatMessage> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let limit = limit.clamp(1, 2000);
+        let channel = match peer {
+            Some(_) => {
+                "((recipient_id = :peer AND is_outgoing = 1)
+                  OR (sender_id = :peer AND recipient_id IS NOT NULL AND is_outgoing = 0))"
+            }
+            None => "recipient_id IS NULL",
+        };
+        let sql = format!("SELECT {SELECT_COLS} FROM messages WHERE {channel} AND {cond} ORDER BY {order} LIMIT :limit");
+        let Ok(mut stmt) = conn.prepare(&sql) else { return Vec::new() };
+        let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = extra.to_vec();
+        params.push((":limit", &limit));
+        if let Some(p) = &peer {
+            params.push((":peer", p));
+        }
+        stmt.query_map(params.as_slice(), row_to_message)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     pub fn get_history(&self, peer_id: Option<&str>, limit: u32) -> Vec<ChatMessage> {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let limit = limit.clamp(1, 1000);
@@ -680,6 +846,12 @@ impl MessageStore {
         results.reverse();
         results
     }
+}
+
+/// An incoming message that should alert: not a message request, and not a call record unless
+/// the call was missed.
+fn counts_as_unread(m: &ChatMessage) -> bool {
+    !m.is_outgoing && !m.is_request && m.call.is_none_or(|c| c.outcome == CallOutcome::Missed)
 }
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
@@ -780,6 +952,98 @@ mod tests {
         assert_eq!(o.iter().find(|i| i.message_id == "m1").unwrap().attempts, 1);
         let counts = s.queued_counts();
         assert_eq!((counts.get("bob"), counts.get("eve"), counts.len()), (Some(&2), Some(&1), 2));
+    }
+
+    /// An incoming message from `from` (to me, or to everyone when `dm` is false) at time `ts`.
+    fn incoming(id: &str, from: &str, dm: bool, ts: u64, text: &str) -> ChatMessage {
+        ChatMessage {
+            message_id: id.into(),
+            sender_id: from.into(),
+            sender_name: from.into(),
+            recipient_id: dm.then(|| "me".to_string()),
+            text: text.into(),
+            timestamp_epoch: ts,
+            hops: 1,
+            is_outgoing: false,
+            status: DeliveryStatus::Delivered,
+            call: None,
+            is_request: false,
+        }
+    }
+
+    #[test]
+    fn unread_counts_survive_and_seen_messages_owe_receipts() {
+        let s = MessageStore::in_memory();
+        let call = |outcome| Some(CallRecord { mode: CallMode::FullDuplex, outcome, duration_secs: 0 });
+        s.insert_message(&incoming("d1", "bob", true, 1, "hi")).unwrap();
+        s.insert_message(&ChatMessage { call: call(CallOutcome::Missed), ..incoming("c1", "bob", true, 2, "") }).unwrap();
+        // Neither a completed call, a message request, nor my own message counts.
+        s.insert_message(&ChatMessage { call: call(CallOutcome::Completed), ..incoming("c2", "bob", true, 3, "") }).unwrap();
+        s.insert_message(&ChatMessage { is_request: true, ..incoming("r1", "eve", true, 4, "hey") }).unwrap();
+        s.insert_message(&msg("o1", Some("bob"), true, DeliveryStatus::Sent)).unwrap();
+        s.insert_message(&incoming("b1", "eve", false, 5, "EMERGENCY")).unwrap();
+        let mut counts = s.unread_counts();
+        counts.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        let unread = |peer: Option<&str>, count| crate::UnreadCount { peer_id: peer.map(Into::into), count };
+        assert_eq!(counts, vec![unread(None, 1), unread(Some("bob"), 2)]);
+
+        // Seen with receipts on: the message (not the call record) waits for its receipt.
+        assert!(s.mark_seen(Some("bob"), true));
+        assert!(!s.mark_seen(Some("bob"), true));
+        assert_eq!(s.pending_receipts("bob", 10), vec!["d1".to_string()]);
+        assert_eq!(s.receipt_peers(), vec!["bob".to_string()]);
+        s.receipts_done(&["d1".to_string()]);
+        assert!(s.pending_receipts("bob", 10).is_empty() && s.receipt_peers().is_empty());
+        assert!(s.mark_seen(None, true));
+        assert!(s.unread_counts().is_empty());
+        assert!(s.pending_receipts("eve", 10).is_empty(), "broadcasts get no receipts");
+
+        // Receipts off: nothing is owed; turning them off drops what was owed.
+        s.insert_message(&incoming("d2", "bob", true, 6, "again")).unwrap();
+        s.insert_message(&incoming("d3", "carol", true, 7, "yo")).unwrap();
+        assert!(s.mark_seen(Some("bob"), false));
+        assert!(s.pending_receipts("bob", 10).is_empty());
+        s.mark_seen(Some("carol"), true);
+        s.drop_pending_receipts();
+        assert!(s.receipt_peers().is_empty());
+    }
+
+    #[test]
+    fn read_follows_sent_or_delivered_but_not_failed() {
+        let s = MessageStore::in_memory();
+        s.insert_message(&msg("a", Some("bob"), true, DeliveryStatus::Sent)).unwrap();
+        s.insert_message(&msg("b", Some("bob"), true, DeliveryStatus::Delivered)).unwrap();
+        s.insert_message(&msg("c", Some("bob"), true, DeliveryStatus::Failed)).unwrap();
+        assert!(s.set_status("a", DeliveryStatus::Read, Some("bob")));
+        assert!(s.set_status("b", DeliveryStatus::Read, Some("bob")));
+        assert!(!s.set_status("c", DeliveryStatus::Read, Some("bob")));
+        assert!(!s.set_status("b", DeliveryStatus::Read, Some("eve")), "only the recipient says it read");
+        // A late delivery receipt doesn't undo it.
+        assert!(!s.set_status("a", DeliveryStatus::Delivered, Some("bob")));
+        assert_eq!(s.get_message("a").unwrap().status, DeliveryStatus::Read);
+        assert!(s.outbox(10).is_empty());
+    }
+
+    #[test]
+    fn history_pages_back_jumps_and_searches() {
+        let s = MessageStore::in_memory();
+        for i in 1..=5u64 {
+            s.insert_message(&incoming(&format!("m{i}"), "bob", true, i, &format!("Hello {i}"))).unwrap();
+            s.insert_message(&incoming(&format!("b{i}"), "eve", false, i, "broadcast")).unwrap();
+        }
+        s.insert_message(&incoming("p", "bob", true, 6, "100% sure_thing")).unwrap();
+        let ids = |v: Vec<ChatMessage>| v.into_iter().map(|m| m.message_id).collect::<Vec<_>>();
+        assert_eq!(ids(s.get_history_before(Some("bob"), "m4", 2)), ["m2", "m3"]);
+        assert_eq!(ids(s.get_history_before(Some("bob"), "m1", 10)), Vec::<String>::new());
+        assert_eq!(ids(s.get_history_before(None, "b3", 10)), ["b1", "b2"]);
+        assert_eq!(ids(s.get_history_from(Some("bob"), "m4", 10)), ["m4", "m5", "p"]);
+        assert_eq!(ids(s.get_history_before(Some("bob"), "missing", 10)), Vec::<String>::new());
+        // Newest first, case-insensitive, and % and _ are literal.
+        assert_eq!(ids(s.search(Some("bob"), "hello", 2)), ["m5", "m4"]);
+        assert_eq!(ids(s.search(Some("bob"), "0% s", 10)), ["p"]);
+        assert_eq!(ids(s.search(Some("bob"), "e_t", 10)), ["p"]);
+        assert!(s.search(Some("bob"), "%", 10).len() == 1 && s.search(Some("bob"), "  ", 10).is_empty());
+        assert_eq!(s.search(None, "BROAD", 10).len(), 5);
     }
 
     #[test]
@@ -913,6 +1177,7 @@ mod tests {
         let h = s.get_history(None, 10);
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].status, DeliveryStatus::Sent);
+        assert!(s.unread_counts().is_empty(), "old messages count as seen");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

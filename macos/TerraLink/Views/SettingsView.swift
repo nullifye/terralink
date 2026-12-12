@@ -76,6 +76,13 @@ struct GeneralSettings: View {
                     .disabled(!model.isRunning)
             }
             settingsNote("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
+            settingsRow("Read Receipts") {
+                Toggle("", isOn: Binding(get: { model.readReceipts }, set: { model.setReadReceipts($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!model.isRunning)
+            }
+            settingsNote("Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.")
 
             Divider().padding(.vertical, 4)
 

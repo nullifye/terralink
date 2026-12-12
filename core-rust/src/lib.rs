@@ -217,6 +217,16 @@ pub enum DeliveryStatus {
     Sent,
     Delivered,
     Failed,
+    /// The recipient opened the conversation (only from 0.5.3, and only if they send receipts).
+    Read,
+}
+
+/// Unread incoming messages in one conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadCount {
+    /// None = the Emergency Channel.
+    pub peer_id: Option<String>,
+    pub count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,6 +600,38 @@ pub fn send_direct_message(peer_id: String, text: String) -> Result<String, Terr
 /// Puts a failed direct message back in the queue with a fresh set of attempts.
 pub fn retry_message(message_id: String) -> Result<(), TerraLinkError> {
     node()?.retry_message(&message_id)
+}
+
+pub fn get_message_history_before(peer_id: Option<String>, before_message_id: String, limit: u32) -> Vec<ChatMessage> {
+    node().map(|n| n.history_before(peer_id.as_deref(), &before_message_id, limit)).unwrap_or_default()
+}
+
+pub fn get_message_history_from(peer_id: Option<String>, message_id: String, limit: u32) -> Vec<ChatMessage> {
+    node().map(|n| n.history_from(peer_id.as_deref(), &message_id, limit)).unwrap_or_default()
+}
+
+pub fn search_messages(peer_id: Option<String>, query: String, limit: u32) -> Vec<ChatMessage> {
+    node().map(|n| n.search(peer_id.as_deref(), &query, limit)).unwrap_or_default()
+}
+
+pub fn get_unread_counts() -> Vec<UnreadCount> {
+    node().map(|n| n.unread_counts()).unwrap_or_default()
+}
+
+pub fn mark_read(peer_id: Option<String>) {
+    if let Ok(n) = node() {
+        n.mark_read(peer_id.as_deref());
+    }
+}
+
+pub fn set_read_receipts(enabled: bool) {
+    if let Ok(n) = node() {
+        n.set_read_receipts(enabled);
+    }
+}
+
+pub fn get_read_receipts() -> bool {
+    node().map(|n| n.read_receipts()).unwrap_or(true)
 }
 
 pub fn send_broadcast_message(text: String) -> Result<String, TerraLinkError> {

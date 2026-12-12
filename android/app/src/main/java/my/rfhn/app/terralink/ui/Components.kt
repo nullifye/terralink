@@ -1,5 +1,6 @@
 package my.rfhn.app.terralink.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,8 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Done
-import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
@@ -34,7 +33,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -237,15 +238,41 @@ fun ConnectivityBadge(conn: ConnectivityInfo) {
     }
 }
 
+/** Queued (clock), then / sent, // delivered, /// read, or failed. */
 @Composable
 fun StatusMark(status: DeliveryStatus) {
-    val (icon, tint, label) = when (status) {
-        DeliveryStatus.PENDING -> Triple(Icons.Filled.Schedule, tl.secondary, "Queued")
-        DeliveryStatus.SENT -> Triple(Icons.Filled.Done, tl.secondary, "Sent")
-        DeliveryStatus.DELIVERED -> Triple(Icons.Filled.DoneAll, tl.green, "Delivered")
-        DeliveryStatus.FAILED -> Triple(Icons.Filled.Error, tl.red, "Not delivered")
+    when (status) {
+        DeliveryStatus.PENDING -> Icon(Icons.Filled.Schedule, "Queued", tint = tl.secondary, modifier = Modifier.size(14.dp))
+        DeliveryStatus.SENT -> Slashes(1, tl.secondary, "Sent")
+        DeliveryStatus.DELIVERED -> Slashes(2, tl.green, "Delivered")
+        DeliveryStatus.READ -> Slashes(3, tl.accent, "Read")
+        DeliveryStatus.FAILED -> Icon(Icons.Filled.Error, "Not delivered", tint = tl.red, modifier = Modifier.size(14.dp))
     }
-    Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(14.dp))
+}
+
+/** Slash heights, left to right: each one is taller than the one before. */
+private val slashHeights = floatArrayOf(0.5f, 0.75f, 1f)
+
+/** `count` slashes rising left to right, bottom-aligned, like signal bars. */
+@Composable
+private fun Slashes(count: Int, color: Color, label: String) {
+    val height = 12.dp
+    val gap = 4.dp
+    val lean = 0.4f // horizontal travel per unit of height
+    val stroke = 1.7.dp
+    val width = gap * (count - 1) + height * lean + stroke
+    Canvas(Modifier.size(width, height).semantics { contentDescription = label }) {
+        val pad = stroke.toPx() / 2
+        val full = size.height - 2 * pad
+        for (i in 0 until count) {
+            val h = full * slashHeights[i]
+            val x = pad + i * gap.toPx()
+            drawLine(
+                color, Offset(x, size.height - pad), Offset(x + h * lean, size.height - pad - h),
+                strokeWidth = stroke.toPx(), cap = StrokeCap.Round,
+            )
+        }
+    }
 }
 
 /** Floating error banner (bottom overlay, like the macOS app). */

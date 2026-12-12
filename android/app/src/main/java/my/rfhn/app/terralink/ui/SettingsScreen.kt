@@ -17,6 +17,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Eco
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -69,7 +71,7 @@ import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onQuit: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: () -> Unit, onQuit: () -> Unit) {
     val mode by NodeRepository.beaconMode.collectAsStateWithLifecycle()
     val identity by NodeRepository.identity.collectAsStateWithLifecycle()
     val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
@@ -130,11 +132,30 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onQuit: () -> 
                         colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
                     )
                 }
+                RowDivider()
+                val readReceipts by NodeRepository.readReceipts.collectAsStateWithLifecycle()
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconTile(Icons.Filled.DoneAll, tl.accent)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Read Receipts", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Text("Let senders see when you've read", color = tl.secondary, fontSize = 13.sp)
+                    }
+                    Switch(
+                        checked = readReceipts,
+                        onCheckedChange = { NodeRepository.setReadReceipts(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
+                    )
+                }
             }
             SectionFooter(
                 "When on, only trusted peers can call you or send messages that alert you. Messages from others " +
                     "arrive silently as requests. Emergency broadcasts still reach you unless the sender is blocked. " +
-                    "Long-press a nearby peer to trust or block it.",
+                    "Long-press a nearby peer to trust or block it. With read receipts off, you don't send them, " +
+                    "and devices on TerraLink 0.5.2 or older never show them.",
             )
 
             SectionHeader("Identity")
@@ -159,8 +180,14 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onQuit: () -> 
                     subtitle = "Routes, lost peers and link trouble",
                     onClick = onDiagnostics,
                 ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }
+                RowDivider()
+                ListRow(
+                    Icons.Filled.Checklist, tl.green, "Setup Check",
+                    subtitle = "Bluetooth, permissions and battery settings",
+                    onClick = onSetupCheck,
+                ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }
             }
-            SectionFooter("Share the report when a device can't see another.")
+            SectionFooter("Share the diagnostics report when a device can't see another.")
 
             SectionHeader("Radio")
             GroupCard {

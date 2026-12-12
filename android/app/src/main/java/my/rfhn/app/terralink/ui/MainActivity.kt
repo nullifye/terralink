@@ -32,6 +32,8 @@ sealed interface Screen {
     data class Chat(val channel: Channel) : Screen
     data object Settings : Screen
     data object Diagnostics : Screen
+    /** What is ready and what's missing; `back` is where Done goes. */
+    data class SetupCheck(val back: Screen) : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -48,7 +50,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         onboarded = NodeRepository.hasIdentity()
-        if (onboarded) requestPermissionsAndStart()
+        if (onboarded) {
+            requestPermissionsAndStart()
+            // Upgrading from a build without it: show the setup check once.
+            if (savedInstanceState == null && NodeRepository.firstSetupCheck()) screen = Screen.SetupCheck(Screen.Radar)
+        }
         handleIntent(intent)
         setContent {
             TerraLinkTheme {
@@ -73,6 +79,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         NodeRepository.uiVisible = true
+        NodeRepository.screenShown()
         my.rfhn.app.terralink.core.Updater.checkIfDue()
     }
 
@@ -118,6 +125,8 @@ class MainActivity : ComponentActivity() {
             OnboardingScreen { name ->
                 NodeRepository.setDisplayName(name)
                 onboarded = true
+                // After the permission prompts, show what is ready and what still needs a hand.
+                if (NodeRepository.firstSetupCheck()) screen = Screen.SetupCheck(Screen.Radar)
                 requestPermissionsAndStart()
             }
             return
@@ -141,6 +150,7 @@ class MainActivity : ComponentActivity() {
                 SettingsScreen(
                     onBack = { screen = Screen.Radar },
                     onDiagnostics = { screen = Screen.Diagnostics },
+                    onSetupCheck = { screen = Screen.SetupCheck(Screen.Settings) },
                     onQuit = {
                         stopService(Intent(this, TerraLinkService::class.java))
                         finishAndRemoveTask()
@@ -150,6 +160,10 @@ class MainActivity : ComponentActivity() {
             Screen.Diagnostics -> {
                 BackHandler { screen = Screen.Settings }
                 DiagnosticsScreen(onBack = { screen = Screen.Settings })
+            }
+            is Screen.SetupCheck -> {
+                BackHandler { screen = s.back }
+                SetupCheckScreen(onDone = { screen = s.back })
             }
         }
     }

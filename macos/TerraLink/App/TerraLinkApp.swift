@@ -34,6 +34,8 @@ struct TerraLinkApp: App {
                 }
             }
             CommandGroup(after: .help) {
+                Button("Setup Check…") { model.showSetupCheck = true }
+                    .disabled(!model.isRunning)
                 Button("Diagnostics…") { model.showDiagnostics = true }
                     .keyboardShortcut("d", modifiers: [.command, .option])
                     .disabled(!model.isRunning)
@@ -66,6 +68,9 @@ struct RootView: View {
         })
         .background(EmptyView().sheet(isPresented: $model.showDiagnostics) {
             DiagnosticsView().environmentObject(model)
+        })
+        .background(EmptyView().sheet(isPresented: $model.showSetupCheck) {
+            SetupCheckView().environmentObject(model)
         })
         .sheet(isPresented: Binding(
             get: { model.call != nil },

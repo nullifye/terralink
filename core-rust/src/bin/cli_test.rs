@@ -85,6 +85,7 @@ impl NodeEventHandler for CliHandler {
             DeliveryStatus::Sent => "✓",
             DeliveryStatus::Delivered => "✓✓",
             DeliveryStatus::Failed => "✗",
+            DeliveryStatus::Read => "✓✓ read",
         };
         println!("\n[status] {} {mark} {:?}", short(&id), status);
         prompt();

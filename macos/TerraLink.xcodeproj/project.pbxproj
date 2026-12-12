@@ -31,6 +31,7 @@
 		A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */; };
 		B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */; };
 		C449861DAD5772CF412B2358 /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2DFE05B115FBDE8857BB5B6 /* CallView.swift */; };
+		C4D9D16D75B6B51E34E43C29 /* SetupCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */; };
 		D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */; };
 		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
 		F8A1E2783E335C9BF170254E /* MeshMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */; };
@@ -64,6 +65,7 @@
 		BEA0F295449A2D66712DE666 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		D2DFE05B115FBDE8857BB5B6 /* CallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallView.swift; sourceTree = "<group>"; };
 		DE4F75610BE153C206DCA206 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
+		DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupCheckView.swift; sourceTree = "<group>"; };
 		E325387BC1A043695C613549 /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
 		F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerTelemetry.swift; sourceTree = "<group>"; };
 		FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeshMapView.swift; sourceTree = "<group>"; };
@@ -150,6 +152,7 @@
 				BB4B11BFBE5D80ADC8AEDF80 /* PeerInfoView.swift */,
 				F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */,
 				0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */,
+				DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */,
 				7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */,
 			);
 			path = Views;
@@ -317,6 +320,7 @@
 				49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */,
 				4E07FFC44414D95F7988973F /* Ringback.swift in Sources */,
 				4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */,
+				C4D9D16D75B6B51E34E43C29 /* SetupCheckView.swift in Sources */,
 				A0433D643AC53B0D7E603F47 /* TerraLinkApp.swift in Sources */,
 				D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */,
 				42CF90092A76A9C33536A975 /* Updater.swift in Sources */,

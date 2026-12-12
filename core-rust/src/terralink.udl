@@ -86,6 +86,20 @@ namespace terralink_core {
     string send_broadcast_message(string text);
 
     sequence<ChatMessage> get_message_history(string? peer_id, u32 limit);
+    // The `limit` messages before `before_message_id`, oldest first (scrolling back).
+    sequence<ChatMessage> get_message_history_before(string? peer_id, string before_message_id, u32 limit);
+    // The conversation from `message_id` on, oldest first, at most `limit` (jumping to a search result).
+    sequence<ChatMessage> get_message_history_from(string? peer_id, string message_id, u32 limit);
+    // Messages in the conversation containing `query`, newest first (call records left out).
+    sequence<ChatMessage> search_messages(string? peer_id, string query, u32 limit);
+
+    // Unread incoming messages per conversation; they survive restarts.
+    sequence<UnreadCount> get_unread_counts();
+    // The user saw the conversation (peer_id null = the Emergency Channel). Sends read receipts
+    // for its direct messages when those are on.
+    void mark_read(string? peer_id);
+    void set_read_receipts(boolean enabled);
+    boolean get_read_receipts();
 
     // ---- Voice calls & Push-To-Talk ----------------------------------------
     [Throws=TerraLinkError]
@@ -239,6 +253,12 @@ enum DeliveryStatus {
     "Sent",
     "Delivered",
     "Failed",
+    "Read", // the recipient opened the conversation (0.5.3+, if they send read receipts)
+};
+
+dictionary UnreadCount {
+    string? peer_id; // null = the Emergency Channel
+    u32 count;
 };
 
 dictionary ChatMessage {

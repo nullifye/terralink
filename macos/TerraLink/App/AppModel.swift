@@ -91,11 +91,17 @@ final class AppModel: ObservableObject {
     /// A network change waiting out its debounce.
     private var pendingRefresh: Task<Void, Never>?
     /// Bluetooth is on, so Bluetooth links can carry messages when no IP network is up.
-    private var bluetoothOn = false
+    @Published private(set) var bluetoothOn = false
     /// Every peer seen before (trusted first, then most recent), including blocked ones.
     @Published private(set) var known: [SavedPeerRecord] = []
     /// Strangers' direct messages arrive as silent requests and their calls are declined.
     @Published private(set) var trustedOnly = false
+    /// Senders are told when their direct messages are read.
+    @Published private(set) var readReceipts = true
+    /// Per conversation: older messages may exist beyond what is loaded.
+    @Published private(set) var hasEarlier: [String: Bool] = [:]
+    /// The setup check sheet is open.
+    @Published var showSetupCheck = false
     /// Peer awaiting the "Block?" confirmation alert.
     @Published var blockCandidate: String?
     @Published var beaconMode: BeaconMode = BeaconMode(rawValue: UserDefaults.standard.string(forKey: "beaconMode") ?? "") ?? .emergency {
@@ -153,6 +159,62 @@ final class AppModel: ObservableObject {
         setTrustedOnlyMode(enabled: enabled)
         trustedOnly = getTrustedOnlyMode()
     }
+
+    func setReadReceipts(_ enabled: Bool) {
+        guard isRunning else { return }
+        TerraLink.setReadReceipts(enabled: enabled)
+        readReceipts = getReadReceipts()
+    }
+
+    // MARK: - Unread, history and search
+
+    private func peerId(of channel: Channel) -> String? {
+        if case .peer(let id) = channel { return id }
+        return nil
+    }
+
+    /// Unread counts come from the core, so they survive restarts. Blocked peers don't show.
+    private func refreshUnread() {
+        var counts: [String: Int] = [:]
+        for u in getUnreadCounts() {
+            let key = u.peerId ?? Channel.emergency.key
+            if let id = u.peerId, knownPeer(id)?.isBlocked == true { continue }
+            counts[key] = Int(u.count)
+        }
+        if counts != unread { unread = counts }
+    }
+
+    /// The user is looking at `channel`: its messages are read (and read receipts go out).
+    private func markSeen(_ channel: Channel) {
+        markRead(peerId: peerId(of: channel))
+        refreshUnread()
+        notifier.clear(channelKey: channel.key)
+    }
+
+    /// Loads the page of messages before the oldest one shown. Returns the id that was oldest,
+    /// to keep it in view.
+    @discardableResult
+    func loadEarlier(_ channel: Channel) -> String? {
+        guard let first = messages[channel.key]?.first?.messageId else { return nil }
+        let older = getMessageHistoryBefore(peerId: peerId(of: channel), beforeMessageId: first, limit: Self.page)
+        hasEarlier[channel.key] = older.count == Int(Self.page)
+        if !older.isEmpty { messages[channel.key] = older + (messages[channel.key] ?? []) }
+        return first
+    }
+
+    func search(_ channel: Channel, _ query: String) -> [ChatMessage] {
+        searchMessages(peerId: peerId(of: channel), query: query, limit: 200)
+    }
+
+    /// Shows a conversation from `messageId` on (a search result), with earlier pages on request.
+    func jump(_ channel: Channel, to messageId: String) {
+        let list = getMessageHistoryFrom(peerId: peerId(of: channel), messageId: messageId, limit: 2000)
+        guard !list.isEmpty else { return }
+        messages[channel.key] = list
+        hasEarlier[channel.key] = true
+    }
+
+    private static let page: UInt32 = 200
 
     func setTrusted(_ peerId: String, _ trusted: Bool) {
         guarded("update trust") { try setPeerTrusted(peerId: peerId, trusted: trusted) }
@@ -220,7 +282,14 @@ final class AppModel: ObservableObject {
             lastError = nil
             for p in listPeers() { peers[p.peerId] = p }
             trustedOnly = getTrustedOnlyMode()
+            readReceipts = getReadReceipts()
+            // The first time the radio starts, show what is ready and what still needs a hand.
+            if !UserDefaults.standard.bool(forKey: "setupCheckShown") {
+                UserDefaults.standard.set(true, forKey: "setupCheckShown")
+                showSetupCheck = true
+            }
             refreshKnown()
+            refreshUnread()
             selectionChanged()
             ble.onPeerAddress = { ip, port in
                 try? registerExternalPeer(ipAddress: ip, port: port)
@@ -326,9 +395,10 @@ final class AppModel: ObservableObject {
             if case .peer(let id) = sel { return id }
             return nil
         }()
-        messages[sel.key] = getMessageHistory(peerId: peerId, limit: 200)
-        unread[sel.key] = nil
-        notifier.clear(channelKey: sel.key)
+        let list = getMessageHistory(peerId: peerId, limit: Self.page)
+        messages[sel.key] = list
+        hasEarlier[sel.key] = list.count == Int(Self.page)
+        if windowOnScreen() { markSeen(sel) }
     }
 
     /// Inline reply from a notification banner.
@@ -337,8 +407,7 @@ final class AppModel: ObservableObject {
         guard !t.isEmpty, channelKey != Channel.emergency.key else { return }
         do {
             _ = try sendDirectMessage(peerId: channelKey, text: t)
-            unread[channelKey] = nil
-            notifier.clear(channelKey: channelKey)
+            markSeen(.peer(channelKey))
         } catch {
             lastError = "Reply not sent: \(describe(error))"
         }
@@ -449,8 +518,13 @@ final class AppModel: ObservableObject {
         if m.isRequest { refreshKnown() }
         // Call-history entries only alert for calls the user missed.
         let alerts = !m.isOutgoing && !m.isRequest && (m.call == nil || m.call?.outcome == .missed)
-        guard alerts, !isOnScreen(key) else { return }
-        unread[key, default: 0] += 1
+        guard alerts else { return }
+        let channel: Channel = m.recipientId == nil ? .emergency : .peer(m.senderId)
+        if isOnScreen(key) {
+            markSeen(channel)
+            return
+        }
+        refreshUnread()
         notifier.showMessage(m, channelKey: key)
         if !NSApp.isActive {
             NSApp.requestUserAttention(m.recipientId == nil ? .criticalRequest : .informationalRequest)
@@ -480,9 +554,8 @@ final class AppModel: ObservableObject {
         if call?.state == .ringingIncoming && windowOnScreen() {
             notifier.cancelIncomingCall()
         }
-        guard let key = selection?.key else { return }
-        unread[key] = nil
-        notifier.clear(channelKey: key)
+        guard let sel = selection else { return }
+        markSeen(sel)
     }
 
     fileprivate func messageStatus(_ id: String, _ status: DeliveryStatus) {

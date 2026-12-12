@@ -134,6 +134,10 @@ struct Departed {
 /// How long `stop` waits for goodbyes to go out.
 const BYE_FLUSH: Duration = Duration::from_millis(250);
 const SETTING_TRUSTED_ONLY: &str = "trusted_only";
+/// "0" when this device doesn't send read receipts (on by default).
+const SETTING_READ_RECEIPTS: &str = "read_receipts";
+/// Read receipts per message.
+const MAX_RECEIPTS: u32 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -207,6 +211,8 @@ pub struct Inner {
     /// Peers whose identity key is already persisted (avoids a DB write per broadcast).
     known_keys: Mutex<HashSet<String>>,
     guard: AntiSpamGuard,
+    /// Tell senders when their direct messages are read.
+    read_receipts: AtomicBool,
     /// Monotonic origin for the anti-spam clock.
     clock: Instant,
     /// Last known-peers write per present peer: (when, name, ip, port). Bounds DB writes.
@@ -323,6 +329,7 @@ impl Node {
         .ok_or(TerraLinkError::NetworkFailure)?;
         let (blocked, trusted) = store.load_blocked_and_trusted_sets();
         let trusted_only = store.get_setting(SETTING_TRUSTED_ONLY).as_deref() == Some("1");
+        let read_receipts = store.get_setting(SETTING_READ_RECEIPTS).as_deref() != Some("0");
         let guard = AntiSpamGuard::new(blocked, trusted, trusted_only);
         let (interval_tx, _) = watch::channel(config.beacon_interval_secs.clamp(2, 300));
         let (session_events, _) = broadcast::channel(64);
@@ -372,6 +379,7 @@ impl Node {
             pending_rtt: Mutex::new(HashMap::new()),
             known_keys: Mutex::new(HashSet::new()),
             guard,
+            read_receipts: AtomicBool::new(read_receipts),
             clock: Instant::now(),
             known_written: Mutex::new(HashMap::new()),
             known_status: Mutex::new(HashMap::new()),
@@ -814,6 +822,43 @@ impl Node {
         self.inner.store.get_history(peer_id, limit)
     }
 
+    pub fn history_before(&self, peer_id: Option<&str>, before_id: &str, limit: u32) -> Vec<ChatMessage> {
+        self.inner.store.get_history_before(peer_id, before_id, limit)
+    }
+
+    pub fn history_from(&self, peer_id: Option<&str>, message_id: &str, limit: u32) -> Vec<ChatMessage> {
+        self.inner.store.get_history_from(peer_id, message_id, limit)
+    }
+
+    pub fn search(&self, peer_id: Option<&str>, query: &str, limit: u32) -> Vec<ChatMessage> {
+        self.inner.store.search(peer_id, query, limit)
+    }
+
+    pub fn unread_counts(&self) -> Vec<crate::UnreadCount> {
+        self.inner.store.unread_counts()
+    }
+
+    /// The user saw a conversation: its messages stop counting as unread, and read receipts go
+    /// to the sender when they are on.
+    pub fn mark_read(&self, peer_id: Option<&str>) {
+        let receipts = self.inner.read_receipts.load(Ordering::Relaxed);
+        if self.inner.store.mark_seen(peer_id, receipts) && receipts && peer_id.is_some() {
+            self.inner.outbox_kick.notify_one();
+        }
+    }
+
+    pub fn set_read_receipts(&self, enabled: bool) {
+        self.inner.read_receipts.store(enabled, Ordering::Relaxed);
+        self.inner.store.set_setting(SETTING_READ_RECEIPTS, if enabled { "1" } else { "0" });
+        if !enabled {
+            self.inner.store.drop_pending_receipts();
+        }
+    }
+
+    pub fn read_receipts(&self) -> bool {
+        self.inner.read_receipts.load(Ordering::Relaxed)
+    }
+
     pub fn start_call(&self, peer_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
         self.inner.start_call(peer_id, mode)
     }
@@ -941,7 +986,9 @@ impl Inner {
     fn note_route(&self, info: &PeerInfo) {
         let shown = (info.link_kind, info.hop_count);
         let before = self.shown_routes.lock().ok().and_then(|mut m| m.insert(info.peer_id.clone(), shown));
-        if before != Some(shown) && self.store.retry_now(&info.peer_id) {
+        // Also sends read receipts that were waiting for this peer.
+        if before != Some(shown) {
+            self.store.retry_now(&info.peer_id);
             self.outbox_kick.notify_one();
         }
     }
@@ -1952,6 +1999,13 @@ impl Inner {
                     self.on_ack(&src, id);
                 }
             }
+            SecurePayload::Read { message_ids } => {
+                for id in message_ids.into_iter().take(MAX_RECEIPTS as usize) {
+                    if self.store.set_status(&id, DeliveryStatus::Read, Some(&src)) {
+                        self.handler.on_message_status(id, DeliveryStatus::Read);
+                    }
+                }
+            }
             SecurePayload::Signal(sig) => self.on_call_signal(src, sig),
         }
     }
@@ -2004,10 +2058,38 @@ impl Inner {
         }
     }
 
+    /// Read receipts owed to peers that are reachable now. A peer whose build can't take them
+    /// never gets them.
+    fn send_receipts(self: &Arc<Self>) {
+        if !self.read_receipts.load(Ordering::Relaxed) {
+            return;
+        }
+        for peer in self.store.receipt_peers() {
+            let app = match self.routes.lock() {
+                Ok(r) => r.info(&peer).map(|i| i.app_version),
+                Err(_) => return,
+            };
+            let Some(app) = app else { continue }; // not reachable: wait
+            let ids = self.store.pending_receipts(&peer, MAX_RECEIPTS);
+            if !crate::mesh::understands_read(&app) {
+                self.store.receipts_done(&ids);
+                continue;
+            }
+            let me = self.clone();
+            self.rt.spawn(async move {
+                let payload = SecurePayload::Read { message_ids: ids.clone() };
+                if me.send_secure(&peer, &payload).await.is_ok() {
+                    me.store.receipts_done(&ids);
+                }
+            });
+        }
+    }
+
     fn run_outbox(self: &Arc<Self>) {
         if self.is_stopped() {
             return;
         }
+        self.send_receipts();
         let now = now_epoch();
         // Due messages per recipient, oldest first.
         let mut due: Vec<(String, Vec<OutboxItem>)> = Vec::new();

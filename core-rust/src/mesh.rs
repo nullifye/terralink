@@ -295,6 +295,11 @@ pub fn understands_batch(app: &str) -> bool {
     app_at_least(app, V0_5_3)
 }
 
+/// From 0.5.3 a recipient can say it read messages (`SecurePayload::Read`).
+pub fn understands_read(app: &str) -> bool {
+    app_at_least(app, V0_5_3)
+}
+
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BatchedChat {
@@ -323,6 +328,10 @@ pub enum SecurePayload {
     },
     /// Receipts for a `Batch`.
     Acks {
+        message_ids: Vec<String>,
+    },
+    /// The recipient opened the conversation with these messages (0.5.3+).
+    Read {
         message_ids: Vec<String>,
     },
 }

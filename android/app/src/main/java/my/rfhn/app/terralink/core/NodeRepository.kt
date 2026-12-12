@@ -70,8 +70,17 @@ object NodeRepository {
     private val _messages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
     val messages: StateFlow<Map<String, List<ChatMessage>>> = _messages.asStateFlow()
 
+    /** Unread messages per channel, kept by the core so they survive a restart. */
     private val _unread = MutableStateFlow<Map<String, Int>>(emptyMap())
     val unread: StateFlow<Map<String, Int>> = _unread.asStateFlow()
+
+    /** Channels with older messages than those loaded. */
+    private val _hasEarlier = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val hasEarlier: StateFlow<Map<String, Boolean>> = _hasEarlier.asStateFlow()
+
+    private val _readReceipts = MutableStateFlow(true)
+    /** Tell senders when their direct messages have been read. */
+    val readReceipts: StateFlow<Boolean> = _readReceipts.asStateFlow()
 
     private val _call = MutableStateFlow<ActiveCall?>(null)
     val call: StateFlow<ActiveCall?> = _call.asStateFlow()
@@ -145,6 +154,13 @@ object NodeRepository {
 
     fun hasIdentity() = _displayName.value.isNotBlank()
 
+    /** True the first time it is asked: the setup check is shown once on its own. */
+    fun firstSetupCheck(): Boolean {
+        if (prefs.getBoolean("setup_check_shown", false)) return false
+        prefs.edit().putBoolean("setup_check_shown", true).apply()
+        return true
+    }
+
     fun setDisplayName(name: String) {
         val clean = name.trim().take(48)
         _displayName.value = clean
@@ -204,8 +220,10 @@ object NodeRepository {
         battery?.let { (p, c) -> uniffi.terralink_core.setBatteryStatus(p, c) }
         sound?.let { (m, v) -> uniffi.terralink_core.setSoundStatus(m, v) }
         _trustedOnly.value = uniffi.terralink_core.getTrustedOnlyMode()
+        _readReceipts.value = uniffi.terralink_core.getReadReceipts()
         refreshKnown()
         loadChannel(Channel.Emergency)
+        refreshUnread()
         netJob?.cancel()
         wifiDirect.refresh()
         networkWatch.start()
@@ -339,15 +357,73 @@ object NodeRepository {
 
     // ---------------------------------------------------------------- messaging
 
+    private const val PAGE = 200
+
     fun loadChannel(channel: Channel) {
         scope.launch {
-            val peerId = (channel as? Channel.Peer)?.peerId
-            val history = uniffi.terralink_core.getMessageHistory(peerId, 300u)
+            val history = uniffi.terralink_core.getMessageHistory(channel.peerIdOrNull, PAGE.toUInt())
             _messages.update { it + (channel.key to history) }
+            _hasEarlier.update { it + (channel.key to (history.size == PAGE)) }
+            if (uiVisible && openChannelKey == channel.key) markSeen(channel.key)
         }
-        _unread.update { it - channel.key }
-        Notifications.cancelMessages(app, channel.key)
     }
+
+    /** Loads the page before the oldest message shown; returns how many were added. */
+    suspend fun loadEarlier(channel: Channel): Int {
+        val first = _messages.value[channel.key]?.firstOrNull()?.messageId ?: return 0
+        val older = uniffi.terralink_core.getMessageHistoryBefore(channel.peerIdOrNull, first, PAGE.toUInt())
+        _hasEarlier.update { it + (channel.key to (older.size == PAGE)) }
+        if (older.isNotEmpty()) _messages.update { it + (channel.key to (older + it[channel.key].orEmpty())) }
+        return older.size
+    }
+
+    /** Messages in `channel` containing `query`, newest first. */
+    fun search(channel: Channel, query: String): List<ChatMessage> =
+        if (query.isBlank() || !_running.value) emptyList()
+        else uniffi.terralink_core.searchMessages(channel.peerIdOrNull, query.trim(), 200u)
+
+    /** Shows the conversation from `messageId` (a search result) on, with earlier pages on request. */
+    suspend fun jumpTo(channel: Channel, messageId: String): Boolean {
+        val list = uniffi.terralink_core.getMessageHistoryFrom(channel.peerIdOrNull, messageId, 2000u)
+        if (list.isEmpty()) return false
+        _messages.update { it + (channel.key to list) }
+        _hasEarlier.update { it + (channel.key to true) }
+        return true
+    }
+
+    /** Re-reads unread counts from the core; blocked peers never show any. */
+    fun refreshUnread() {
+        if (!_running.value) return
+        scope.launch {
+            val counts = uniffi.terralink_core.getUnreadCounts()
+                .filter { u -> u.peerId?.let { id -> knownPeer(id)?.isBlocked == true } != true }
+                .associate { (it.peerId ?: Channel.Emergency.key) to it.count.toInt() }
+            _unread.value = counts
+        }
+    }
+
+    /** The user is looking at this channel: its messages are read (and read receipts go out). */
+    private fun markSeen(key: String) {
+        if (!_running.value) return
+        _unread.update { it - key }
+        Notifications.cancelMessages(app, key)
+        scope.launch {
+            uniffi.terralink_core.markRead(if (key == Channel.Emergency.key) null else key)
+            refreshUnread()
+        }
+    }
+
+    /** From the activity: the chat on screen (if any) has been seen. */
+    fun screenShown() {
+        openChannelKey?.let(::markSeen)
+    }
+
+    fun setReadReceipts(on: Boolean) {
+        _readReceipts.value = on
+        if (_running.value) uniffi.terralink_core.setReadReceipts(on)
+    }
+
+    private val Channel.peerIdOrNull: String? get() = (this as? Channel.Peer)?.peerId
 
     /** Puts a failed direct message back in the queue with a fresh set of attempts. */
     fun retry(messageId: String) {
@@ -409,6 +485,7 @@ object NodeRepository {
     fun setBlocked(peerId: String, blocked: Boolean) = guarded(if (blocked) "block" else "unblock") {
         uniffi.terralink_core.setPeerBlocked(peerId, blocked)
         if (blocked) _peers.update { it - peerId }
+        refreshUnread()
     }
 
     private fun guarded(what: String, action: () -> Unit) {
@@ -496,10 +573,8 @@ object NodeRepository {
             val alerts = !message.isOutgoing && !message.isRequest &&
                 (call == null || call.outcome == CallOutcome.MISSED)
             if (alerts) {
-                val visible = uiVisible && openChannelKey == key
-                if (!visible) {
-                    _unread.update { it + (key to ((it[key] ?: 0) + 1)) }
-                }
+                // On screen it is read at once; otherwise the core's count goes up.
+                if (uiVisible && openChannelKey == key) markSeen(key) else refreshUnread()
                 if (!uiVisible) {
                     Notifications.showMessage(app, key, message)
                 }

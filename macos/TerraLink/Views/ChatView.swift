@@ -6,6 +6,12 @@ struct ChatView: View {
     let channel: Channel
     @State private var draft = ""
     @State private var showInfo = false
+    @State private var searching = false
+    @State private var query = ""
+    @State private var results: [ChatMessage] = []
+    /// A message to bring into view (a search result), and one to highlight briefly.
+    @State private var scrollTarget: String?
+    @State private var highlighted: String?
 
     private var messages: [ChatMessage] { model.messages[channel.key] ?? [] }
 
@@ -25,30 +31,12 @@ struct ChatView: View {
             Divider()
             if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, PeerTelemetry.isBluetooth(p) { BluetoothBanner() }
             if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(messages, id: \.messageId) { msg in
-                            Group {
-                                if let record = msg.call {
-                                    CallNotice(message: msg, record: record, peerName: peerName)
-                                } else {
-                                    MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing)
-                                }
-                            }
-                            .id(msg.messageId)
-                        }
-                    }
-                    .padding(14)
-                }
-                .onChange(of: messages.count) { _ in
-                    if let last = messages.last {
-                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(last.messageId, anchor: .bottom) }
-                    }
-                }
-                .onAppear {
-                    if let last = messages.last { proxy.scrollTo(last.messageId, anchor: .bottom) }
-                }
+            if searching {
+                searchBar
+                Divider()
+                searchResults
+            } else {
+                conversation
             }
             Divider()
             Composer(
@@ -61,6 +49,107 @@ struct ChatView: View {
             .padding(.vertical, 8)
             .frame(minHeight: bottomBarHeight)
         }
+    }
+
+    private var conversation: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if model.hasEarlier[channel.key] == true {
+                        Button("Show earlier messages") {
+                            // Keep the message that was at the top in view.
+                            if let first = model.loadEarlier(channel) {
+                                DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) }
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 4)
+                    }
+                    ForEach(messages, id: \.messageId) { msg in
+                        Group {
+                            if let record = msg.call {
+                                CallNotice(message: msg, record: record, peerName: peerName,
+                                           highlighted: highlighted == msg.messageId)
+                            } else {
+                                MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
+                                              highlighted: highlighted == msg.messageId)
+                            }
+                        }
+                        .id(msg.messageId)
+                    }
+                }
+                .padding(14)
+            }
+            // Only a new last message scrolls down: loading earlier ones keeps the place.
+            .onChange(of: messages.last?.messageId) { _ in
+                guard scrollTarget == nil, let last = messages.last else { return }
+                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(last.messageId, anchor: .bottom) }
+            }
+            .onAppear {
+                if let target = scrollTarget {
+                    show(target, proxy)
+                } else if let last = messages.last {
+                    proxy.scrollTo(last.messageId, anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    /// Scrolls to a search result and highlights it for a moment.
+    private func show(_ id: String, _ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            proxy.scrollTo(id, anchor: .center)
+            scrollTarget = nil
+            withAnimation(.easeIn(duration: 0.2)) { highlighted = id }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                if highlighted == id { withAnimation(.easeOut(duration: 0.9)) { highlighted = nil } }
+            }
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+            TextField(channel == .emergency ? "Search the Emergency Channel" : "Search this conversation", text: $query)
+                .textFieldStyle(.plain)
+                .onSubmit { results = model.search(channel, query) }
+                .onChange(of: query) { q in results = model.search(channel, q) }
+            Button("Done") { closeSearch() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        if query.trimmingCharacters(in: .whitespaces).isEmpty {
+            placeholder("Type to search messages.")
+        } else if results.isEmpty {
+            placeholder("No messages match “\(query)”.")
+        } else {
+            List(results, id: \.messageId) { m in
+                Button {
+                    model.jump(channel, to: m.messageId)
+                    scrollTarget = m.messageId
+                    closeSearch()
+                } label: {
+                    SearchResultRow(message: m, query: query)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func placeholder(_ text: String) -> some View {
+        Text(text).foregroundColor(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func closeSearch() {
+        searching = false
+        query = ""
+        results = []
     }
 
     @ViewBuilder
@@ -118,6 +207,12 @@ struct ChatView: View {
                     .help(help)
                 }
             }
+            Button { searching ? closeSearch() : (searching = true) } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut("f", modifiers: .command)
+            .help("Search messages (⌘F)")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -130,10 +225,48 @@ struct ChatView: View {
     }
 }
 
+/// A search hit: who, when, and the text with the match in bold.
+private struct SearchResultRow: View {
+    let message: ChatMessage
+    let query: String
+
+    private static let dateFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(message.isOutgoing ? "You" : message.senderName).fontWeight(.semibold)
+                Spacer()
+                Text(Self.dateFormat.string(from: Date(timeIntervalSince1970: TimeInterval(message.timestampEpoch))))
+                    .foregroundColor(.secondary)
+            }
+            .font(.caption)
+            highlightedText.lineLimit(3)
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+
+    private var highlightedText: Text {
+        let text = message.text
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty, let r = text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return Text(text)
+        }
+        return Text(text[..<r.lowerBound]) + Text(text[r]).bold() + Text(text[r.upperBound...])
+    }
+}
+
 struct MessageBubble: View {
     @EnvironmentObject private var model: AppModel
     let message: ChatMessage
     let showSender: Bool
+    var highlighted = false
 
     static let timeFormat: DateFormatter = {
         let f = DateFormatter()
@@ -168,8 +301,11 @@ struct MessageBubble: View {
             bubbleText(linked)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
-                .background(message.isOutgoing ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                // A search result flashes: the bubble lights up and fades back to its own colour.
+                .background(highlighted ? Color.orange.opacity(0.45)
+                            : message.isOutgoing ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
                 .cornerRadius(10)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange, lineWidth: 2).opacity(highlighted ? 1 : 0))
                 .contextMenu {
                     // A failed direct message goes back in the queue with a fresh set of attempts.
                     if message.isOutgoing && message.status == .failed && message.recipientId != nil {
@@ -216,6 +352,7 @@ struct CallNotice: View {
     let message: ChatMessage
     let record: CallRecord
     let peerName: String
+    var highlighted = false
 
     private var ptt: Bool { record.mode == .pushToTalk }
     private var kind: String { ptt ? "walkie-talkie call" : "voice call" }
@@ -254,7 +391,7 @@ struct CallNotice: View {
         .font(.caption)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+        .background(Capsule().fill(highlighted ? Color.orange.opacity(0.45) : Color.secondary.opacity(0.12)))
         .frame(maxWidth: .infinity)
         .padding(.vertical, 2)
     }
@@ -268,39 +405,40 @@ struct StatusMark: View {
         case .pending:
             Image(systemName: "clock").help("Queued — waiting for a route")
         case .sent:
-            TickShape.single.fill(Color.secondary).frame(width: 13, height: 13).help("Sent into the mesh")
+            Slashes(count: 1, color: .secondary).help("Sent into the mesh").accessibilityLabel("Sent")
         case .delivered:
-            TickShape.double.fill(Color.green).frame(width: 13, height: 13).help("Delivered")
+            Slashes(count: 2, color: .green).help("Delivered").accessibilityLabel("Delivered")
+        case .read:
+            Slashes(count: 3, color: .accentColor).help("Read").accessibilityLabel("Read")
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red).help("Not delivered")
         }
     }
 }
 
-/// Material "done" / "done_all" glyphs (24×24 grid), so ticks match the Android app.
-struct TickShape: Shape {
-    let polygons: [[CGPoint]]
+/// `count` slashes rising left to right, bottom-aligned: / sent, // delivered, /// read.
+struct Slashes: View {
+    let count: Int
+    let color: Color
+    private static let heights: [CGFloat] = [0.5, 0.75, 1]
+    private let height: CGFloat = 11
+    private let gap: CGFloat = 3.5
+    private let lean: CGFloat = 0.4
+    private let line: CGFloat = 1.5
 
-    static let single = TickShape(polygons: [
-        [.init(x: 9, y: 16.17), .init(x: 4.83, y: 12), .init(x: 3.41, y: 13.41), .init(x: 9, y: 19),
-         .init(x: 21, y: 7), .init(x: 19.59, y: 5.59)],
-    ])
-
-    static let double = TickShape(polygons: [
-        [.init(x: 18, y: 7), .init(x: 16.59, y: 5.59), .init(x: 10.25, y: 11.93), .init(x: 11.66, y: 13.34)],
-        [.init(x: 22.24, y: 5.59), .init(x: 11.66, y: 16.17), .init(x: 7.48, y: 12), .init(x: 6.07, y: 13.41),
-         .init(x: 11.66, y: 19), .init(x: 23.66, y: 7)],
-        [.init(x: 0.41, y: 13.41), .init(x: 6, y: 19), .init(x: 7.41, y: 17.59), .init(x: 1.83, y: 12)],
-    ])
-
-    func path(in rect: CGRect) -> Path {
-        let k = min(rect.width, rect.height) / 24
-        var path = Path()
-        for poly in polygons {
-            path.addLines(poly.map { CGPoint(x: rect.minX + $0.x * k, y: rect.minY + $0.y * k) })
-            path.closeSubpath()
+    var body: some View {
+        Path { p in
+            let pad = line / 2
+            let full = height - 2 * pad
+            for i in 0..<count {
+                let h = full * Self.heights[i]
+                let x = pad + CGFloat(i) * gap
+                p.move(to: CGPoint(x: x, y: height - pad))
+                p.addLine(to: CGPoint(x: x + h * lean, y: height - pad - h))
+            }
         }
-        return path
+        .stroke(color, style: StrokeStyle(lineWidth: line, lineCap: .round))
+        .frame(width: gap * CGFloat(count - 1) + height * lean + line, height: height)
     }
 }
 

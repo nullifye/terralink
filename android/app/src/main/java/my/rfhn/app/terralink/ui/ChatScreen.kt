@@ -1,6 +1,24 @@
 package my.rfhn.app.terralink.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.ImeAction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -139,17 +157,81 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
     val peers by NodeRepository.peers.collectAsStateWithLifecycle()
     val call by NodeRepository.call.collectAsStateWithLifecycle()
     val messages = all[channel.key].orEmpty()
+    val earlier = NodeRepository.hasEarlier.collectAsStateWithLifecycle().value[channel.key] == true
     var draft by rememberSaveable(channel.key) { mutableStateOf("") }
     val listState = rememberLazyListState()
     val emergency = channel == Channel.Emergency
+    val scope = rememberCoroutineScope()
+
+    // Search: results replace the conversation until one is picked or search is closed.
+    var searching by rememberSaveable(channel.key) { mutableStateOf(false) }
+    var query by rememberSaveable(channel.key) { mutableStateOf("") }
+    var results by remember(channel.key) { mutableStateOf<List<ChatMessage>?>(null) }
+    /** A message to bring into view once the list holds it (a search result or the page anchor). */
+    var scrollTarget by remember(channel.key) { mutableStateOf<Pair<String, Int>?>(null) }
+    var highlighted by remember(channel.key) { mutableStateOf<String?>(null) }
+    var loadingEarlier by remember(channel.key) { mutableStateOf(false) }
+    fun closeSearch() {
+        searching = false
+        query = ""
+        results = null
+    }
+    BackHandler(enabled = searching) { closeSearch() }
+    LaunchedEffect(query, searching) {
+        if (!searching || query.isBlank()) {
+            results = null
+            return@LaunchedEffect
+        }
+        delay(250)
+        results = withContext(Dispatchers.Default) { NodeRepository.search(channel, query) }
+    }
 
     DisposableEffect(channel.key) {
         NodeRepository.openChannelKey = channel.key
         NodeRepository.loadChannel(channel)
         onDispose { if (NodeRepository.openChannelKey == channel.key) NodeRepository.openChannelKey = null }
     }
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
+    val header = if (earlier) 1 else 0
+    // Follow the newest message, but not when older pages are added above.
+    LaunchedEffect(messages.lastOrNull()?.messageId) {
+        if (messages.isNotEmpty() && scrollTarget == null) listState.animateScrollToItem(header + messages.size - 1)
+    }
+    LaunchedEffect(scrollTarget, messages) {
+        val (id, offset) = scrollTarget ?: return@LaunchedEffect
+        val i = messages.indexOfFirst { it.messageId == id }
+        if (i < 0) return@LaunchedEffect
+        listState.scrollToItem(header + i, offset)
+        scrollTarget = null
+    }
+    LaunchedEffect(highlighted) {
+        if (highlighted != null) {
+            delay(2000)
+            highlighted = null
+        }
+    }
+    fun showEarlier() {
+        if (loadingEarlier) return
+        // Keep the message at the top of the screen where it is.
+        val top = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key is String }
+        val anchor = (top?.key as? String) ?: messages.firstOrNull()?.messageId ?: return
+        val offset = top?.offset?.let { -it } ?: 0
+        loadingEarlier = true
+        scope.launch {
+            val added = withContext(Dispatchers.Default) { NodeRepository.loadEarlier(channel) }
+            if (added > 0) scrollTarget = anchor to offset
+            loadingEarlier = false
+        }
+    }
+    fun open(result: ChatMessage) {
+        closeSearch()
+        scope.launch {
+            val inList = messages.any { it.messageId == result.messageId } ||
+                withContext(Dispatchers.Default) { NodeRepository.jumpTo(channel, result.messageId) }
+            if (inList) {
+                scrollTarget = result.messageId to 0
+                highlighted = result.messageId
+            }
+        }
     }
 
     val peerId = (channel as? Channel.Peer)?.peerId
@@ -169,7 +251,8 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
         contentWindowInsets = WindowInsets(0),
         topBar = {
             Column {
-                TopAppBar(
+                if (searching) SearchBar(query, onQuery = { query = it.take(100) }, onClose = ::closeSearch)
+                else TopAppBar(
                     windowInsets = WindowInsets(0),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = tl.card),
                     navigationIcon = {
@@ -220,6 +303,9 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         }
                     },
                     actions = {
+                        IconButton(onClick = { searching = true }) {
+                            Icon(Icons.Filled.Search, "Search messages", tint = tl.accent)
+                        }
                         if (direct) {
                             IconButton(onClick = { NodeRepository.placeCall(peerId!!, CallMode.FULL_DUPLEX) }, enabled = call == null) {
                                 Icon(Icons.Filled.Call, "Voice call", tint = if (call == null) tl.accent else tl.secondary)
@@ -250,7 +336,10 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
             }
         },
     ) { pad ->
-        if (messages.isEmpty()) {
+        val found = results
+        if (searching && found != null) {
+            SearchResults(found, query, emergency, Modifier.fillMaxSize().padding(pad), ::open)
+        } else if (messages.isEmpty()) {
             Column(
                 Modifier.fillMaxSize().padding(pad).padding(32.dp),
                 verticalArrangement = Arrangement.Center,
@@ -273,10 +362,20 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(14.dp),
             ) {
+                if (earlier) {
+                    item(key = 0) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = ::showEarlier, enabled = !loadingEarlier) {
+                                Text(if (loadingEarlier) "Loading…" else "Show earlier messages", color = tl.accent, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
                 items(messages, key = { it.messageId }) { m ->
                     val record = m.call
-                    if (record != null) CallNotice(m, record, peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer")
-                    else MessageBubble(m, showSender = emergency || !m.isOutgoing)
+                    val lit = highlighted == m.messageId
+                    if (record != null) CallNotice(m, record, peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer", lit)
+                    else MessageBubble(m, showSender = emergency || !m.isOutgoing, highlighted = lit)
                 }
             }
         }
@@ -284,16 +383,126 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
 }
 
 private val timeFmt: DateFormat = DateFormat.getTimeInstance(DateFormat.SHORT)
+private val dateTimeFmt: DateFormat = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+
+/** Replaces the top bar while searching this conversation. */
+@Composable
+private fun SearchBar(query: String, onQuery: (String) -> Unit, onClose: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Row(
+        Modifier.fillMaxWidth().background(tl.card).padding(start = 4.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close search", tint = tl.accent) }
+        BasicTextField(
+            value = query,
+            onValueChange = onQuery,
+            singleLine = true,
+            textStyle = TextStyle(color = tl.text, fontSize = 17.sp),
+            cursorBrush = SolidColor(tl.accent),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {}),
+            modifier = Modifier.weight(1f).focusRequester(focus),
+            decorationBox = { inner ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(tl.bg)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.Search, null, tint = tl.secondary, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (query.isEmpty()) Text("Search this chat", color = tl.secondary, fontSize = 17.sp)
+                        inner()
+                    }
+                    if (query.isNotEmpty()) {
+                        Icon(
+                            Icons.Filled.Close, "Clear", tint = tl.secondary,
+                            modifier = Modifier.size(18.dp).clip(CircleShape).clickable { onQuery("") },
+                        )
+                    }
+                }
+            },
+        )
+    }
+    HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
+}
+
+@Composable
+private fun SearchResults(
+    results: List<ChatMessage>, query: String, emergency: Boolean, modifier: Modifier, onOpen: (ChatMessage) -> Unit,
+) {
+    if (results.isEmpty()) {
+        Box(modifier.padding(32.dp), contentAlignment = Alignment.TopCenter) {
+            Text("No messages match \u201c${query.trim()}\u201d.", color = tl.secondary, textAlign = TextAlign.Center)
+        }
+        return
+    }
+    LazyColumn(modifier) {
+        item {
+            Text(
+                if (results.size == 1) "1 message" else "${results.size} messages",
+                color = tl.secondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
+        items(results, key = { it.messageId }) { m ->
+            Column(Modifier.fillMaxWidth().clickable { onOpen(m) }.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (m.isOutgoing) "You" else m.senderName, color = tl.text, fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(dateTimeFmt.format(Date(m.timestampEpoch.toLong() * 1000)), color = tl.secondary, fontSize = 12.sp)
+                }
+                Text(
+                    matchExcerpt(m.text, query.trim(), tl.accent), color = if (emergency) tl.text else tl.text.copy(alpha = 0.85f),
+                    fontSize = 15.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = tl.separator, modifier = Modifier.padding(start = 16.dp))
+        }
+    }
+}
+
+/** The text around the first match, with every match in bold. */
+private fun matchExcerpt(text: String, query: String, mark: Color): AnnotatedString {
+    val first = text.indexOf(query, ignoreCase = true)
+    // Long messages start a little before the match so it shows within three lines.
+    val start = if (first > 60) text.lastIndexOf(' ', first - 40).let { if (it < 0) first - 40 else it + 1 } else 0
+    val shown = (if (start > 0) "…" else "") + text.substring(start)
+    return buildAnnotatedString {
+        append(shown)
+        if (query.isEmpty()) return@buildAnnotatedString
+        var i = shown.indexOf(query, ignoreCase = true)
+        while (i >= 0) {
+            addStyle(SpanStyle(fontWeight = FontWeight.Bold, color = mark), i, i + query.length)
+            i = shown.indexOf(query, i + query.length, ignoreCase = true)
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage, showSender: Boolean) {
+private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Boolean = false) {
     val mine = m.isOutgoing
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
     val linkColor = if (mine) tl.text else tl.accent
     val linked = remember(m.text, linkColor) { linkify(m.text, linkColor) { openLink(ctx, it) } }
+    // A search result flashes: the bubble lights up and fades back to its own colour.
+    val fill by animateColorAsState(
+        if (highlighted) tl.amber.copy(alpha = 0.55f)
+        else if (mine) tl.accent.copy(alpha = 0.22f) else tl.secondary.copy(alpha = 0.16f),
+        animationSpec = tween(if (highlighted) 200 else 900),
+        label = "bubble",
+    )
+    val ring by animateColorAsState(
+        if (highlighted) tl.amber else Color.Transparent,
+        animationSpec = tween(if (highlighted) 200 else 900),
+        label = "ring",
+    )
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -315,7 +524,8 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean) {
         Box {
             Box(
                 Modifier.widthIn(max = 300.dp).clip(RoundedCornerShape(14.dp))
-                    .background(if (mine) tl.accent.copy(alpha = 0.22f) else tl.secondary.copy(alpha = 0.16f))
+                    .background(fill)
+                    .border(2.dp, ring, RoundedCornerShape(14.dp))
                     .combinedClickable(
                         onClick = {},
                         onLongClick = {
@@ -370,7 +580,7 @@ private fun copyToClipboard(ctx: android.content.Context, text: String) {
 
 /** Centered system-style row for a call event (completed, declined, missed …). */
 @Composable
-private fun CallNotice(m: ChatMessage, c: CallRecord, peerName: String) {
+private fun CallNotice(m: ChatMessage, c: CallRecord, peerName: String, highlighted: Boolean = false) {
     val ptt = c.mode == CallMode.PUSH_TO_TALK
     val kind = if (ptt) "walkie-talkie call" else "voice call"
     val out = m.isOutgoing
@@ -391,9 +601,14 @@ private fun CallNotice(m: ChatMessage, c: CallRecord, peerName: String) {
         CallOutcome.FAILED -> Triple(Icons.Filled.PhoneDisabled, "${kind.replaceFirstChar { it.uppercase() }} failed", true)
     }
     val tint = if (alert) tl.red else tl.secondary
+    val fill by animateColorAsState(
+        if (highlighted) tl.amber.copy(alpha = 0.55f) else tl.secondary.copy(alpha = 0.12f),
+        animationSpec = tween(if (highlighted) 200 else 900),
+        label = "notice",
+    )
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Row(
-            Modifier.clip(RoundedCornerShape(50)).background(tl.secondary.copy(alpha = 0.12f))
+            Modifier.clip(RoundedCornerShape(50)).background(fill)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
