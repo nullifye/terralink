@@ -1,0 +1,5 @@
+[env]
+# The libopus bundled with audiopus_sys declares cmake_minimum_required(VERSION 3.1).
+# CMake 4 (GitHub runners, current Homebrew) refuses that unless a policy floor is set;
+# older CMake (Android SDK 3.22.1) ignores this variable.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
