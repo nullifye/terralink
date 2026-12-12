@@ -74,25 +74,31 @@ enum PeerTelemetry {
         return "Weak"
     }
 
-    static func batteryLabel(_ p: PeerInfo) -> String {
-        guard p.batteryPercent <= 100 else { return "Not reported" }
-        return p.batteryCharging ? "\(p.batteryPercent)% · Charging" : "\(p.batteryPercent)%"
+    static func batteryLabel(_ p: PeerInfo) -> String { batteryLabel(p.batteryPercent, charging: p.batteryCharging) }
+
+    static func batteryLabel(_ percent: UInt8, charging: Bool) -> String {
+        guard percent <= 100 else { return "Not reported" }
+        return charging ? "\(percent)% · Charging" : "\(percent)%"
     }
 
-    static func batteryColor(_ p: PeerInfo) -> Color {
-        if p.batteryCharging { return .green }
-        if p.batteryPercent <= 15 { return .red }
-        if p.batteryPercent <= 30 { return .orange }
+    static func batteryColor(_ p: PeerInfo) -> Color { batteryColor(p.batteryPercent, charging: p.batteryCharging) }
+
+    static func batteryColor(_ percent: UInt8, charging: Bool) -> Color {
+        if charging { return .green }
+        if percent <= 15 { return .red }
+        if percent <= 30 { return .orange }
         return .secondary
     }
 
     /// "On · 60%", "Vibrate only", "Silent", "Do Not Disturb".
-    static func soundLabel(_ p: PeerInfo) -> String {
-        switch p.soundMode {
+    static func soundLabel(_ p: PeerInfo) -> String { soundLabel(p.soundMode, volume: p.volumePercent) }
+
+    static func soundLabel(_ mode: SoundMode, volume: UInt8) -> String {
+        switch mode {
         case .sound:
-            if p.volumePercent > 100 { return "On" }
-            if p.volumePercent == 0 { return "Volume 0% · won't hear calls" }
-            return "On · \(p.volumePercent)%"
+            if volume > 100 { return "On" }
+            if volume == 0 { return "Volume 0% · won't hear calls" }
+            return "On · \(volume)%"
         case .vibrate: return "Vibrate only"
         case .silent: return "Silent"
         case .doNotDisturb: return "Do Not Disturb"
@@ -101,10 +107,12 @@ enum PeerTelemetry {
     }
 
     /// True when an incoming call or message will probably not be heard.
-    static func isQuiet(_ p: PeerInfo) -> Bool {
-        switch p.soundMode {
+    static func isQuiet(_ p: PeerInfo) -> Bool { isQuiet(p.soundMode, volume: p.volumePercent) }
+
+    static func isQuiet(_ mode: SoundMode, volume: UInt8) -> Bool {
+        switch mode {
         case .vibrate, .silent, .doNotDisturb: return true
-        case .sound: return p.volumePercent == 0
+        case .sound: return volume == 0
         case .unknown: return false
         }
     }
@@ -138,40 +146,68 @@ enum PeerTelemetry {
     }
 }
 
-/// Shown only when the peer probably won't hear an alert (vibrate, silent, DND, volume 0).
+/// Shown only when the peer probably won't hear an alert (vibrate, silent, DND, volume 0). With
+/// `showRinging`, a ringer that is on shows too (for known devices' last known state).
 struct SoundIndicator: View {
-    let peer: PeerInfo
+    let mode: SoundMode
+    let volume: UInt8
+    var showRinging = false
     var onHighlight = false
 
+    init(peer: PeerInfo, onHighlight: Bool = false) {
+        self.init(mode: peer.soundMode, volume: peer.volumePercent, onHighlight: onHighlight)
+    }
+
+    init(mode: SoundMode, volume: UInt8, showRinging: Bool = false, onHighlight: Bool = false) {
+        self.mode = mode
+        self.volume = volume
+        self.showRinging = showRinging
+        self.onHighlight = onHighlight
+    }
+
     var body: some View {
-        if PeerTelemetry.isQuiet(peer) {
+        let quiet = PeerTelemetry.isQuiet(mode, volume: volume)
+        if quiet || (showRinging && mode == .sound) {
             let symbol: String = {
-                switch peer.soundMode {
+                switch mode {
                 case .vibrate: return "iphone.radiowaves.left.and.right"
                 case .doNotDisturb: return "moon.fill"
+                case .sound where !quiet: return "speaker.wave.2.fill"
                 default: return "speaker.slash.fill"
                 }
             }()
             Image(systemName: symbol)
                 .font(.caption2)
-                .foregroundColor(onHighlight ? .primary : .orange)
-                .help(PeerTelemetry.soundLabel(peer))
+                .foregroundColor(onHighlight ? .primary : (quiet ? .orange : .secondary))
+                .help(PeerTelemetry.soundLabel(mode, volume: volume))
         }
     }
 }
 
 /// Battery glyph + percentage; hidden when the peer does not report a battery.
 struct BatteryIndicator: View {
-    let peer: PeerInfo
+    let percent: UInt8
+    let charging: Bool
     var showText = true
     /// Plain style for rows drawn on a selection highlight.
     var onHighlight = false
 
+    init(peer: PeerInfo, showText: Bool = true, onHighlight: Bool = false) {
+        self.init(percent: peer.batteryPercent, charging: peer.batteryCharging, showText: showText, onHighlight: onHighlight)
+    }
+
+    init(percent: UInt8, charging: Bool, showText: Bool = true, onHighlight: Bool = false) {
+        self.percent = percent
+        self.charging = charging
+        self.showText = showText
+        self.onHighlight = onHighlight
+    }
+
     var body: some View {
-        if peer.batteryPercent <= 100 {
-            let pct = Int(peer.batteryPercent)
+        if percent <= 100 {
+            let pct = Int(percent)
             let symbol: String = {
-                if peer.batteryCharging { return "battery.100.bolt" }
+                if charging { return "battery.100.bolt" }
                 switch pct {
                 case 88...: return "battery.100"
                 case 63..<88: return "battery.75"
@@ -180,14 +216,14 @@ struct BatteryIndicator: View {
                 default: return "battery.0"
                 }
             }()
-            let color = onHighlight ? Color.primary : PeerTelemetry.batteryColor(peer)
+            let color = onHighlight ? Color.primary : PeerTelemetry.batteryColor(percent, charging: charging)
             HStack(spacing: 2) {
                 Image(systemName: symbol)
                 if showText { Text("\(pct)%") }
             }
             .font(.caption2)
             .foregroundColor(color)
-            .help(PeerTelemetry.batteryLabel(peer))
+            .help(PeerTelemetry.batteryLabel(percent, charging: charging))
         }
     }
 }

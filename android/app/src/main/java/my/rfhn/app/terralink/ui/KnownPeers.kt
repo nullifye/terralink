@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.SavedPeerRecord
+import uniffi.terralink_core.SoundMode
 
 /** Trust / block menu items for a peer (shared by Nearby, Known devices and the chat). */
 fun trustMenuItems(peerId: String, trusted: Boolean, blocked: Boolean, onBlockRequest: () -> Unit): List<IosMenuItem> =
@@ -85,7 +86,8 @@ fun TrustBadges(k: SavedPeerRecord?) {
     if (k == null) return
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (k.hasRequest && !k.isBlocked) Capsule("Request", tl.accent, tl.accent.copy(alpha = 0.16f))
-        if (k.isTrusted) Capsule("Trusted", tl.green, tl.green.copy(alpha = 0.18f))
+        // The same shield as a trusted peer in Nearby.
+        if (k.isTrusted) Icon(Icons.Filled.Shield, "Trusted", tint = tl.green, modifier = Modifier.size(14.dp))
         if (k.isBlocked) Capsule("Blocked", tl.red, tl.red.copy(alpha = 0.16f))
     }
 }
@@ -144,11 +146,23 @@ private fun KnownRow(k: SavedPeerRecord, onOpen: (String) -> Unit) {
                 Spacer(Modifier.width(6.dp))
                 TrustBadges(k)
             }
-            val seen = if (k.connectionCount > 1u) " · seen ${k.connectionCount}×" else ""
-            Text(
-                "Last seen ${PeerTelemetry.relativeTime(k.lastSeenEpoch).replaceFirstChar { it.lowercase() }}$seen",
-                color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
+            val seen = if (k.connectionCount > 1u) " · x${k.connectionCount}" else ""
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "~${PeerTelemetry.relativeTime(k.lastSeenEpoch).replaceFirstChar { it.lowercase() }}$seen",
+                    color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                // Last known battery and ringer, as they were when the device was last heard.
+                if (k.batteryPercent.toInt() <= 100) {
+                    Spacer(Modifier.width(8.dp))
+                    BatteryIndicator(k.batteryPercent, k.batteryCharging)
+                }
+                if (k.soundMode != SoundMode.UNKNOWN) {
+                    Spacer(Modifier.width(6.dp))
+                    SoundIndicator(k.soundMode, k.volumePercent, showRinging = true)
+                }
+            }
         }
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreHoriz, "Trust and block", tint = tl.accent) }

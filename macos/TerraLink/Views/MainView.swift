@@ -14,7 +14,8 @@ struct MainView: View {
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 HStack(spacing: 10) {
-                    AppTitle(size: 15)
+                    // Matches the badge's trailing inset inside the toolbar's rounded item.
+                    AppTitle(size: 15).padding(.leading, 8)
                     ConnectivityBadge(connectivity: model.connectivity)
                 }
             }
@@ -194,7 +195,7 @@ struct RadarSidebar: View {
                             .padding(14)
                             .frame(width: 300)
                         }
-                        Text("ID \(String(model.identity?.peerId.prefix(12) ?? ""))… · port \(model.identity?.listenPort ?? 0)")
+                        Text(verbatim: "ID \(model.identity?.peerId.prefix(12) ?? "")… · port \(model.identity?.listenPort ?? 0)")
                             .font(.caption2.monospaced())
                             .foregroundColor(.secondary)
                     }
@@ -210,6 +211,8 @@ struct RadarSidebar: View {
                 .padding(.horizontal, 12)
                 .frame(height: bottomBarHeight)
             }
+            // Translucent, so the list blurs behind it instead of showing through the text.
+            .background(.regularMaterial)
         }
     }
 }
@@ -235,14 +238,70 @@ struct HopBadge: View {
                   slow: p.slowRoute, solid: solid)
     }
 
+    private var label: String {
+        lora ? "LoRa" : hops > 1 ? (slow ? "\(hops) hops via LoRa" : "\(hops) hops") : bluetooth ? "Bluetooth" : "Direct"
+    }
+
+    /// A small coloured icon: Wi-Fi (direct), Bluetooth, LoRa, or the mesh symbol with the hop count.
     var body: some View {
         let color = lora || (hops > 1 && slow) ? PeerTelemetry.loraColor
             : hops > 1 ? Color.orange : bluetooth ? PeerTelemetry.bluetoothColor : Color.green
-        Text(lora ? "LoRa" : hops > 1 ? (slow ? "\(hops) Hops · LoRa" : "\(hops) Hops") : bluetooth ? "Bluetooth" : "Direct")
+        HStack(spacing: 2) {
+            if lora {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+            } else if hops > 1 {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                Text("\(hops)")
+            } else if bluetooth {
+                BluetoothGlyph().frame(width: 7, height: 10)
+            } else {
+                Image(systemName: "wifi")
+            }
+        }
+        .modifier(BadgeText())
+        .frame(minHeight: 15)
+        .background(solid ? color : color.opacity(0.2))
+        .foregroundColor(solid ? .white : color)
+        .clipShape(Capsule())
+        .help(label)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+}
+
+/// A relayed peer's hop count, for list rows whose icon already shows the route.
+struct HopCountBadge: View {
+    let peer: PeerInfo
+    var solid = false
+
+    var body: some View {
+        let color = peer.slowRoute ? PeerTelemetry.loraColor : Color.orange
+        let label = peer.slowRoute ? "\(peer.hopCount) hops via LoRa" : "\(peer.hopCount) hops"
+        Text("\(peer.hopCount)")
             .modifier(BadgeText())
             .background(solid ? color : color.opacity(0.2))
             .foregroundColor(solid ? .white : color)
             .clipShape(Capsule())
+            .help(label)
+            .accessibilityLabel(label)
+    }
+}
+
+/// The Bluetooth rune, which SF Symbols doesn't include. Drawn in the foreground colour.
+struct BluetoothGlyph: View {
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            Path { p in
+                p.move(to: CGPoint(x: 0, y: h * 0.27))
+                p.addLine(to: CGPoint(x: w, y: h * 0.73))
+                p.addLine(to: CGPoint(x: w * 0.5, y: h))
+                p.addLine(to: CGPoint(x: w * 0.5, y: 0))
+                p.addLine(to: CGPoint(x: w, y: h * 0.27))
+                p.addLine(to: CGPoint(x: 0, y: h * 0.73))
+            }
+            .stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+        }
     }
 }
 
@@ -280,11 +339,17 @@ struct PeerRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: PeerTelemetry.isLora(peer) ? "antenna.radiowaves.left.and.right"
-                  : peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
-                // .primary follows the selection highlight (white on blue, dark on grey).
-                .foregroundColor(selected ? .primary : MeshLayout.color(peer))
-                .frame(width: 18)
+            Group {
+                if PeerTelemetry.isBluetooth(peer) {
+                    BluetoothGlyph().frame(width: 9, height: 13)
+                } else {
+                    Image(systemName: PeerTelemetry.isLora(peer) ? "antenna.radiowaves.left.and.right"
+                          : peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
+                }
+            }
+            // .primary follows the selection highlight (white on blue, dark on grey).
+            .foregroundColor(selected ? .primary : MeshLayout.color(peer))
+            .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(peer.displayName).font(.headline).lineLimit(1)
@@ -294,7 +359,10 @@ struct PeerRow: View {
                             .foregroundColor(selected ? .primary : .green)
                             .help("Trusted peer")
                     }
-                    HopBadge(peer: peer, solid: selected)
+                    // The row icon shows the route; the badge adds only a relayed peer's hop count.
+                    if peer.hopCount > 1 && !PeerTelemetry.isLora(peer) {
+                        HopCountBadge(peer: peer, solid: selected)
+                    }
                     BatteryIndicator(peer: peer, onHighlight: selected)
                     SoundIndicator(peer: peer, onHighlight: selected)
                 }

@@ -22,11 +22,13 @@ func settingsTitle(_ title: String) -> some View {
 /// Two-column settings row: right-aligned label, control on the right.
 func settingsRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 12) {
-        Text(label + ":")
+        // An empty label leaves the column blank, for a follow-on row such as a button.
+        Text(label.isEmpty ? "" : label + ":")
             .foregroundColor(.secondary)
             .frame(width: settingsLabelWidth, alignment: .trailing)
-        content()
-        Spacer(minLength: 0)
+        // A Spacer inside the content pushes what follows it to the trailing edge.
+        HStack(alignment: .firstTextBaseline, spacing: 12) { content() }
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

@@ -21,11 +21,10 @@ struct LongRangeSettings: View {
             }
             ForEach(model.pinned, id: \.self) { site in
                 settingsRow(site.label.isEmpty ? "Site" : site.label) {
-                    Circle().fill(site.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
-                    Text("\(site.address):\(String(site.port))").font(.system(.body, design: .monospaced))
-                    Text(site.connected ? (site.peerName.isEmpty ? "connected" : site.peerName) : "not answering")
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(site.address):\(site.port)").font(.system(.body, design: .monospaced))
+                        PinStatus(site: site)
+                    }
                     Spacer(minLength: 8)
                     Button("Remove") { model.unpinSite(site) }
                 }
@@ -40,6 +39,24 @@ struct LongRangeSettings: View {
         .onAppear { model.refreshLongRange() }
         .onReceive(refresh) { _ in model.refreshLongRange() }
         .sheet(isPresented: $addingSite) { PinSiteSheet().environmentObject(model) }
+    }
+}
+
+/// A coloured dot and word for a pinned site; the device's name only when it differs from the label.
+private struct PinStatus: View {
+    let site: PinnedSite
+
+    var body: some View {
+        let color: Color = site.connected ? .green : .orange
+        let text: String = {
+            if !site.connected { return "Not answering" }
+            if !site.peerName.isEmpty, site.peerName != site.label { return "Connected to \(site.peerName)" }
+            return "Connected"
+        }()
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).font(.caption).foregroundColor(color).lineLimit(1)
+        }
     }
 }
 
@@ -67,8 +84,6 @@ private struct LoraRadioRows: View {
         } else if lora.phase == .none {
             settingsRow("Radio") {
                 Text(line).foregroundColor(lora.detail.isEmpty ? .secondary : .orange).lineLimit(2)
-                Spacer(minLength: 8)
-                Button(lora.scanning ? "Looking…" : "Find Radios") { lora.scan() }.disabled(lora.scanning)
             }
             ForEach(lora.found) { f in
                 settingsRow("") {
@@ -78,6 +93,9 @@ private struct LoraRadioRows: View {
                     Spacer(minLength: 8)
                     Button("Connect") { lora.connect(f) }
                 }
+            }
+            settingsRow("") {
+                Button(lora.scanning ? "Looking…" : "Find Radios") { lora.scan() }.disabled(lora.scanning)
             }
         } else {
             settingsRow("Radio") {

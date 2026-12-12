@@ -38,6 +38,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -129,16 +130,9 @@ fun PinnedSitesSection() {
     GroupCard {
         sites.forEachIndexed { i, s ->
             if (i > 0) RowDivider()
-            val title = s.label.ifBlank { s.peerName.ifBlank { s.address } }
-            val sub = listOf("${s.address}:${s.port}", if (s.connected) s.peerName.ifBlank { "connected" } else "not answering")
-                .joinToString(" · ")
-            ListRow(Icons.Filled.PushPin, if (s.connected) tl.green else tl.secondary, title, sub) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(if (s.connected) tl.green else tl.orange))
-                Spacer(Modifier.width(8.dp))
-                Text("Remove", color = tl.red, modifier = Modifier.clip(CircleShape).clickable {
-                    NodeRepository.unpinSite(s.address, s.port)
-                    tick++
-                }.padding(4.dp))
+            PinnedSiteRow(s) {
+                NodeRepository.unpinSite(s.address, s.port)
+                tick++
             }
         }
         if (sites.isNotEmpty()) RowDivider()
@@ -148,6 +142,44 @@ fun PinnedSitesSection() {
         "TerraLink keeps re-dialling pinned addresses. Use it for an always-on device at another site that a " +
             "routed point-to-point Wi-Fi link reaches; pin each other on both sides. Bridged links need nothing.",
     )
+}
+
+/**
+ * One pinned site: its name, a coloured status dot and word, then the address on its own line. The device's
+ * own name is added only when it differs from the label.
+ */
+@Composable
+private fun PinnedSiteRow(s: PinnedSite, onRemove: () -> Unit) {
+    val address = "${s.address}:${s.port}"
+    val title = s.label.ifBlank { s.peerName.ifBlank { address } }
+    val statusColor = if (s.connected) tl.green else tl.orange
+    val status = when {
+        !s.connected -> "Not answering"
+        s.peerName.isNotBlank() && s.peerName != title -> "Connected to ${s.peerName}"
+        else -> "Connected"
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconTile(Icons.Filled.PushPin, if (s.connected) tl.green else tl.secondary)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(statusColor))
+                Spacer(Modifier.width(6.dp))
+                Text(status, color = statusColor, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (title != address) Text(address, color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(
+            "Remove",
+            color = tl.red,
+            fontSize = 15.sp,
+            modifier = Modifier.clip(CircleShape).clickable(onClick = onRemove).padding(horizontal = 6.dp, vertical = 4.dp),
+        )
+    }
 }
 
 @Composable

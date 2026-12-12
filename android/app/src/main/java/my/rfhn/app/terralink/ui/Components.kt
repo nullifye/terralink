@@ -14,12 +14,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +35,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -130,6 +135,10 @@ fun Capsule(text: String, fg: Color, bg: Color) {
     }
 }
 
+/**
+ * How a peer is reached, as a small coloured icon: Wi-Fi (direct), Bluetooth, LoRa, or the mesh
+ * icon with the hop count. The full wording is the content description.
+ */
 @Composable
 fun HopBadge(hops: Int, bluetooth: Boolean = false, lora: Boolean = false, slow: Boolean = false) {
     val c = when {
@@ -139,16 +148,44 @@ fun HopBadge(hops: Int, bluetooth: Boolean = false, lora: Boolean = false, slow:
         bluetooth -> tl.indigo
         else -> tl.green
     }
-    Capsule(
-        when {
-            lora -> "LoRa"
-            hops > 1 && slow -> "$hops Hops · LoRa"
-            hops > 1 -> "$hops Hops"
-            bluetooth -> "Bluetooth"
-            else -> "Direct"
-        },
-        c, c.copy(alpha = 0.18f),
-    )
+    val (icon, label) = when {
+        lora -> Icons.Filled.CellTower to "LoRa"
+        hops > 1 && slow -> MeshIcon to "$hops hops via LoRa"
+        hops > 1 -> MeshIcon to "$hops hops"
+        bluetooth -> Icons.Filled.Bluetooth to "Bluetooth"
+        else -> Icons.Filled.Wifi to "Direct"
+    }
+    Row(
+        Modifier.clip(RoundedCornerShape(50)).background(c.copy(alpha = 0.18f))
+            .padding(horizontal = 5.dp, vertical = 2.dp)
+            .semantics(mergeDescendants = true) { contentDescription = label },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = c, modifier = Modifier.size(12.dp))
+        if (hops > 1 && !lora) {
+            Spacer(Modifier.width(2.dp))
+            Text(
+                "$hops", color = c, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+                style = TextStyle(
+                    lineHeight = 12.sp,
+                    lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.Both),
+                ),
+            )
+        }
+    }
+}
+
+/**
+ * For list rows, whose icon already shows the route: only a relayed peer's hop count, e.g. "2".
+ */
+@Composable
+fun HopCount(p: uniffi.terralink_core.PeerInfo) {
+    val hops = p.hopCount.toInt()
+    if (hops <= 1 || PeerTelemetry.isLora(p)) return
+    val c = if (p.slowRoute) tl.amber else tl.orange
+    Box(Modifier.semantics(mergeDescendants = true) { contentDescription = if (p.slowRoute) "$hops hops via LoRa" else "$hops hops" }) {
+        Capsule("$hops", c, c.copy(alpha = 0.18f))
+    }
 }
 
 /** HopBadge for a peer. */

@@ -1,7 +1,7 @@
 //! SQLite (WAL) chat persistence with a hard 1 MiB page cache and an outbox for
 //! store-and-forward delivery of direct messages.
 
-use crate::{CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, TerraLinkError};
+use crate::{CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError};
 use rusqlite::{params, Connection};
 use std::{collections::HashSet, path::Path, sync::Mutex};
 
@@ -194,6 +194,23 @@ impl MessageStore {
         )
         .map_err(err)?;
 
+        // v6 migration: last known battery and ring status of each known peer.
+        let has_battery: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'battery'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_battery {
+            conn.execute_batch(
+                "
+                ALTER TABLE known_peers ADD COLUMN battery INTEGER NOT NULL DEFAULT 255;
+                ALTER TABLE known_peers ADD COLUMN charging INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE known_peers ADD COLUMN sound INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE known_peers ADD COLUMN volume INTEGER NOT NULL DEFAULT 255;
+                ",
+            )
+            .map_err(err)?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -312,6 +329,22 @@ impl MessageStore {
         }
     }
 
+    /// Keeps the peer's last known battery and ring status. Unknown values (a peer heard only
+    /// over LoRa, whose hello leaves status out) never overwrite known ones.
+    pub fn set_known_status(&self, peer_id: &str, battery: u8, charging: bool, sound: u8, volume: u8) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE known_peers SET
+                    battery = CASE WHEN ?2 <= 100 THEN ?2 ELSE battery END,
+                    charging = CASE WHEN ?2 <= 100 THEN ?3 ELSE charging END,
+                    sound = CASE WHEN ?4 != 0 THEN ?4 ELSE sound END,
+                    volume = CASE WHEN ?4 != 0 THEN ?5 ELSE volume END
+                 WHERE peer_id = ?1",
+                params![peer_id, battery as i64, charging as i64, sound as i64, volume as i64],
+            );
+        }
+    }
+
     pub fn touch_known_peer(&self, peer_id: &str, now: u64) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
@@ -333,7 +366,7 @@ impl MessageStore {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT peer_id, display_name, last_ip, last_port, first_seen, last_seen, connection_count,
-                    is_trusted, is_blocked, has_request
+                    is_trusted, is_blocked, has_request, battery, charging, sound, volume
              FROM known_peers WHERE ?1 IS NULL OR peer_id = ?1
              ORDER BY is_trusted DESC, last_seen DESC LIMIT 500",
         ) else {
@@ -351,6 +384,10 @@ impl MessageStore {
                 is_trusted: r.get::<_, i64>(7)? != 0,
                 is_blocked: r.get::<_, i64>(8)? != 0,
                 has_request: r.get::<_, i64>(9)? != 0,
+                battery_percent: r.get::<_, i64>(10)?.clamp(0, 255) as u8,
+                battery_charging: r.get::<_, i64>(11)? != 0,
+                sound_mode: SoundMode::from_wire(r.get::<_, i64>(12)?.clamp(0, 255) as u8),
+                volume_percent: r.get::<_, i64>(13)?.clamp(0, 255) as u8,
             })
         });
         match rows {
@@ -718,6 +755,47 @@ mod tests {
         s.insert_message(&m).unwrap();
         assert!(s.message_exists("r1") && !s.message_exists("r2"));
         assert!(s.get_message("r1").unwrap().is_request);
+    }
+
+    #[test]
+    fn known_peers_keep_their_last_battery_and_ring_status() {
+        let s = MessageStore::in_memory();
+        s.upsert_known_peer("a", "Alpha", "10.0.0.2", 45001, 100, true);
+        let a = s.known_peer("a").unwrap();
+        assert_eq!((a.battery_percent, a.sound_mode, a.volume_percent), (255, SoundMode::Unknown, 255));
+        s.set_known_status("a", 42, true, 2, 60);
+        let a = s.known_peer("a").unwrap();
+        assert_eq!((a.battery_percent, a.battery_charging, a.sound_mode, a.volume_percent), (42, true, SoundMode::Vibrate, 60));
+        // A sighting without status (over LoRa) keeps what was known.
+        s.set_known_status("a", 255, false, 0, 255);
+        let a = s.known_peer("a").unwrap();
+        assert_eq!((a.battery_percent, a.battery_charging, a.sound_mode, a.volume_percent), (42, true, SoundMode::Vibrate, 60));
+        s.set_known_status("a", 41, false, 3, 0);
+        let a = s.known_peer("a").unwrap();
+        assert_eq!((a.battery_percent, a.battery_charging, a.sound_mode, a.volume_percent), (41, false, SoundMode::Silent, 0));
+    }
+
+    #[test]
+    fn migrates_known_peers_without_status_columns() {
+        let dir = std::env::temp_dir().join(format!("tl-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let c = Connection::open(dir.join("terralink.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE known_peers (peer_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                 last_ip TEXT NOT NULL, last_port INTEGER NOT NULL, first_seen INTEGER NOT NULL,
+                 last_seen INTEGER NOT NULL, connection_count INTEGER NOT NULL DEFAULT 1,
+                 is_trusted INTEGER NOT NULL DEFAULT 0, is_blocked INTEGER NOT NULL DEFAULT 0,
+                 has_request INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO known_peers (peer_id, display_name, last_ip, last_port, first_seen, last_seen)
+                 VALUES ('old', 'Old', '10.0.0.9', 45001, 1, 2);",
+            )
+            .unwrap();
+        }
+        let s = MessageStore::open(dir.to_str().unwrap()).unwrap();
+        let k = s.known_peer("old").unwrap();
+        assert_eq!((k.display_name.as_str(), k.battery_percent, k.sound_mode), ("Old", 255, SoundMode::Unknown));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

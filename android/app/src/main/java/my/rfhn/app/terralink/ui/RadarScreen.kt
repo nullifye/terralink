@@ -286,7 +286,7 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                         Icon(Icons.Filled.Shield, "Trusted", tint = tl.green, modifier = Modifier.size(14.dp))
                     }
                     Spacer(Modifier.width(6.dp))
-                    PeerBadge(p)
+                    HopCount(p)
                     if (k?.hasRequest == true && !k.isTrusted) {
                         Spacer(Modifier.width(4.dp))
                         Capsule("Request", tl.accent, tl.accent.copy(alpha = 0.16f))

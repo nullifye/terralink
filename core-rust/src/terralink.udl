@@ -230,6 +230,10 @@ dictionary SavedPeerRecord {
     boolean is_trusted;
     boolean is_blocked;
     boolean has_request;   // unanswered message request
+    u8 battery_percent;    // last known; 255 = never known
+    boolean battery_charging;
+    SoundMode sound_mode;  // last known alert mode
+    u8 volume_percent;     // last known; 255 = unknown
 };
 
 enum CallOutcome {

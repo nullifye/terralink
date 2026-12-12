@@ -153,6 +153,8 @@ pub struct Inner {
     clock: Instant,
     /// Last known-peers write per present peer: (when, name, ip, port). Bounds DB writes.
     known_written: Mutex<HashMap<String, (Instant, String, String, u16)>>,
+    /// Battery, charging, sound and volume last written to `known_peers`, per peer.
+    known_status: Mutex<HashMap<String, (u8, bool, u8, u8)>>,
     radio_tx: mpsc::UnboundedSender<(u32, RadioInput)>,
     lora: Mutex<LoraState>,
     pinned: Mutex<Vec<Pin>>,
@@ -297,6 +299,7 @@ impl Node {
             guard,
             clock: Instant::now(),
             known_written: Mutex::new(HashMap::new()),
+            known_status: Mutex::new(HashMap::new()),
             radio_tx,
             lora: Mutex::new(LoraState::default()),
             pinned: Mutex::new(pinned),
@@ -806,8 +809,25 @@ impl Inner {
         }
     }
 
-    /// Writes to `known_peers` only when a peer appears, changes name/address, or once a minute.
+    /// Writes to `known_peers` only when a peer appears, changes name/address, or once a minute,
+    /// and its battery and ring status whenever they change.
     fn record_known(&self, info: &PeerInfo) {
+        self.record_known_sighting(info);
+        let status = (info.battery_percent, info.battery_charging, info.sound_mode.to_wire(), info.volume_percent);
+        if status.0 > 100 && status.2 == 0 {
+            return;
+        }
+        let changed = self
+            .known_status
+            .lock()
+            .map(|mut m| m.insert(info.peer_id.clone(), status) != Some(status))
+            .unwrap_or(false);
+        if changed {
+            self.store.set_known_status(&info.peer_id, status.0, status.1, status.2, status.3);
+        }
+    }
+
+    fn record_known_sighting(&self, info: &PeerInfo) {
         let Ok(mut w) = self.known_written.lock() else { return };
         let (appeared, due) = match w.get(&info.peer_id) {
             None => (true, true),

@@ -207,6 +207,12 @@ pub struct SavedPeerRecord {
     pub is_trusted: bool,
     pub is_blocked: bool,
     pub has_request: bool,
+    /// Last known battery percentage; 255 = never known.
+    pub battery_percent: u8,
+    pub battery_charging: bool,
+    /// Last known alert sound mode and volume (255 = unknown).
+    pub sound_mode: SoundMode,
+    pub volume_percent: u8,
 }
 
 /// How a call ended, from this device's point of view.

@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -97,9 +98,11 @@ object PeerTelemetry {
     }
 
     /** "On · 60%", "Vibrate", "Silent", "Do Not Disturb". */
-    fun soundLabel(p: PeerInfo): String {
-        val vol = p.volumePercent.toInt()
-        return when (p.soundMode) {
+    fun soundLabel(p: PeerInfo): String = soundLabel(p.soundMode, p.volumePercent)
+
+    fun soundLabel(mode: SoundMode, volume: UByte): String {
+        val vol = volume.toInt()
+        return when (mode) {
             SoundMode.SOUND -> when {
                 vol > 100 -> "On"
                 vol == 0 -> "Volume 0% · won't hear calls"
@@ -113,9 +116,11 @@ object PeerTelemetry {
     }
 
     /** True when an incoming call or message will probably not be heard. */
-    fun isQuiet(p: PeerInfo): Boolean = when (p.soundMode) {
+    fun isQuiet(p: PeerInfo): Boolean = isQuiet(p.soundMode, p.volumePercent)
+
+    fun isQuiet(mode: SoundMode, volume: UByte): Boolean = when (mode) {
         SoundMode.VIBRATE, SoundMode.SILENT, SoundMode.DO_NOT_DISTURB -> true
-        SoundMode.SOUND -> p.volumePercent.toInt() == 0
+        SoundMode.SOUND -> volume.toInt() == 0
         SoundMode.UNKNOWN -> false
     }
 
@@ -145,29 +150,42 @@ object PeerTelemetry {
 
 /** Shown only when the peer probably won't hear an alert (vibrate, silent, DND, volume 0). */
 @Composable
-fun SoundIndicator(p: PeerInfo) {
-    if (!PeerTelemetry.isQuiet(p)) return
-    val icon = when (p.soundMode) {
+fun SoundIndicator(p: PeerInfo) = SoundIndicator(p.soundMode, p.volumePercent)
+
+/**
+ * The alert mode as an icon: orange when an alert probably won't be heard. With [showRinging],
+ * a ringer that is on shows too (for known devices, where every last known state matters).
+ */
+@Composable
+fun SoundIndicator(mode: SoundMode, volume: UByte, showRinging: Boolean = false) {
+    val quiet = PeerTelemetry.isQuiet(mode, volume)
+    if (!quiet && !(showRinging && mode == SoundMode.SOUND)) return
+    val icon = when (mode) {
         SoundMode.VIBRATE -> Icons.Filled.Vibration
         SoundMode.DO_NOT_DISTURB -> Icons.Filled.DoNotDisturbOn
+        SoundMode.SOUND -> if (quiet) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp
         else -> Icons.AutoMirrored.Filled.VolumeOff
     }
-    Icon(icon, PeerTelemetry.soundLabel(p), tint = tl.orange, modifier = Modifier.size(14.dp))
+    Icon(icon, PeerTelemetry.soundLabel(mode, volume), tint = if (quiet) tl.orange else tl.secondary, modifier = Modifier.size(14.dp))
 }
 
 /** Battery glyph + percentage; hidden when the peer does not report a battery. */
 @Composable
-fun BatteryIndicator(p: PeerInfo, showText: Boolean = true) {
-    val pct = p.batteryPercent.toInt()
+fun BatteryIndicator(p: PeerInfo, showText: Boolean = true) =
+    BatteryIndicator(p.batteryPercent, p.batteryCharging, showText)
+
+@Composable
+fun BatteryIndicator(percent: UByte, charging: Boolean, showText: Boolean = true) {
+    val pct = percent.toInt()
     if (pct > 100) return
     val color: Color = when {
-        p.batteryCharging -> tl.green
+        charging -> tl.green
         pct <= 15 -> tl.red
         pct <= 30 -> tl.orange
         else -> tl.secondary
     }
     val icon = when {
-        p.batteryCharging -> Icons.Filled.BatteryChargingFull
+        charging -> Icons.Filled.BatteryChargingFull
         pct >= 95 -> Icons.Filled.BatteryFull
         pct >= 80 -> Icons.Filled.Battery6Bar
         pct >= 65 -> Icons.Filled.Battery5Bar

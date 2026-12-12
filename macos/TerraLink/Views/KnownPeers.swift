@@ -63,7 +63,13 @@ struct TrustBadges: View {
         if let k = record {
             HStack(spacing: 4) {
                 if k.hasRequest && !k.isBlocked && !k.isTrusted { badge("Request", .accentColor) }
-                if k.isTrusted { badge("Trusted", .green) }
+                // The same shield as a trusted peer in Nearby.
+                if k.isTrusted {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.caption)
+                        .foregroundColor(onHighlight ? .primary : .green)
+                        .help("Trusted peer")
+                }
                 if k.isBlocked { badge("Blocked", .red) }
             }
         }
@@ -97,10 +103,17 @@ struct KnownPeerRow: View {
                         .lineLimit(1)
                     TrustBadges(record: record, onHighlight: selected)
                 }
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    // Last known battery and ringer, as they were when the device was last heard.
+                    BatteryIndicator(percent: record.batteryPercent, charging: record.batteryCharging, onHighlight: selected)
+                    if record.soundMode != .unknown {
+                        SoundIndicator(mode: record.soundMode, volume: record.volumePercent, showRinging: true, onHighlight: selected)
+                    }
+                }
             }
             Spacer()
             UnreadBadge(count: model.unread[record.peerId] ?? 0, inverted: selected)
@@ -110,8 +123,8 @@ struct KnownPeerRow: View {
 
     private var subtitle: String {
         let seen = PeerTelemetry.relativeTime(record.lastSeenEpoch, now: Date())
-        let count = record.connectionCount > 1 ? " · seen \(record.connectionCount)×" : ""
-        return "Last seen \(seen.prefix(1).lowercased() + seen.dropFirst())\(count)"
+        let count = record.connectionCount > 1 ? " · x\(record.connectionCount)" : ""
+        return "~\(seen.prefix(1).lowercased() + seen.dropFirst())\(count)"
     }
 }
 
