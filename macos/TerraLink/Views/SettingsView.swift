@@ -60,6 +60,7 @@ struct SettingsView: View {
         }
         .padding(24)
         .frame(width: 540, alignment: .leading)
+        .background(NoInitialFocus())
     }
 
     private static let labelWidth: CGFloat = 120
@@ -94,6 +95,43 @@ struct SettingsView: View {
             .lineLimit(1)
             .truncationMode(.middle)
             .textSelection(.enabled)
+    }
+}
+
+/// AppKit gives a newly shown window's focus to its first key view. With Full Keyboard Access
+/// off, the display-name field is the only one in Settings, so the window would open with the
+/// cursor in it. This clears focus each time the window opens; Tab or a click still focuses it.
+private struct NoInitialFocus: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Probe() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class Probe: NSView {
+        private var observers: [NSObjectProtocol] = []
+        private var reopening = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            guard let window = window else { return }
+            clearFocus(in: window)
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                self?.reopening = true
+            })
+            // Only on reopening: switching back from another app mid-edit keeps the cursor.
+            observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                guard let self = self, let window = window, self.reopening else { return }
+                self.reopening = false
+                self.clearFocus(in: window)
+            })
+        }
+
+        private func clearFocus(in window: NSWindow) {
+            DispatchQueue.main.async { [weak window] in window?.makeFirstResponder(nil) }
+        }
+
+        deinit { observers.forEach(NotificationCenter.default.removeObserver) }
     }
 }
 
