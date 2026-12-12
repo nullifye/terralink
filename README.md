@@ -40,6 +40,7 @@ cargo run --release --bin cli_test -- --name Alpha --port 45101
 cargo run --release --bin cli_test -- --name Bravo --port 45102 --tone 440   # 2nd terminal
 # commands: /peers /all MSG /dm PEER MSG /call PEER [ptt] /accept /hangup /ptt on|off /stats /connect IP:PORT
 #           /battery N [charging] /sound on|vibrate|silent|dnd [VOL] /net MODE /details PEER /verify PEER
+#           /known /block PEER /unblock PEER /trust PEER /untrust PEER /trustedonly on|off /flood PEER N
 ```
 
 ### Android
@@ -105,6 +106,39 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
   verified PeerID can never silently change keys.
   - Keys are stored in SQLite (`peer_keys`) after the first Noise handshake or signed broadcast. The number is
     therefore available offline.
+
+## Known devices, blocking and spam limits
+
+- **Known devices.** Every peer you have seen is remembered in SQLite (`known_peers`): name, last address,
+  first and last seen, and how many times it reappeared. Peers that are not nearby are listed under *Known
+  devices* (Android) or in the *Known Devices* sidebar section (Mac), so you can open their chat history.
+  Messages to them stay queued until a route appears.
+- **Trust and block.** Long-press a peer (Android) or right-click it (Mac), or use the peer info screen.
+  - **Block is personal.** A blocked peer is hidden, and nothing they send reaches you: direct messages,
+    emergency broadcasts and calls are all dropped. Your device still relays their traffic for other people,
+    so one user's block list can't cut a path through the mesh. Blocking clears trust, and unblocking
+    delivers anything still queued.
+  - **Trusted** peers skip the rate limits below and can always reach you.
+- **Trusted Peers Only** (Settings on both apps; also the shield button in the Mac toolbar). Direct messages from
+  peers you haven't trusted are still stored, but arrive silently as *message requests*: no notification or
+  unread count, just a *Request* badge and a banner in the chat with *Trust* and *Block*. Their calls are
+  declined automatically. Emergency broadcasts still reach you unless the sender is blocked.
+- **Rate limits** are token buckets in `core-rust/src/antispam.rs`. They are bounded to 256 entries each and
+  run no timers.
+
+  | Limit | Allowed |
+  |---|---|
+  | Direct messages per sender | burst of 10, then 1 every 2 s. A sender who empties the bucket is muted for 60 s, and dropped messages get no delivery receipt, so the sender's app retries later. |
+  | Call invites per sender | 1 every 15 s. A redial right after a decline is declined automatically; an answered call resets this. |
+  | Emergency broadcasts per sender | burst of 10, then 1 every 5 s (signature checked first) |
+  | Handshakes per sender | burst of 6, then 1 every 10 s |
+  | Relayed envelopes per sender | burst of 60, then 10/s |
+  | Frames per direct link | burst of 300, then 60/s |
+
+  Trusted peers are exempt from the per-sender limits. The relay and link limits apply to everyone, to stop one
+  device from flooding the mesh.
+  A sender's ID on the wire is not authenticated until the encrypted session, so the per-sender limits are keyed
+  by the link it arrived on as well as the claimed sender.
 
 ## Measured (Dec 2026, this repo)
 

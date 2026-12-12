@@ -82,6 +82,12 @@ final class AppModel: ObservableObject {
         didSet { setMicMuted(muted: muted) }
     }
     @Published private(set) var connectivity = Connectivity.current()
+    /// Every peer seen before (trusted first, then most recent), including blocked ones.
+    @Published private(set) var known: [SavedPeerRecord] = []
+    /// Strangers' direct messages arrive as silent requests and their calls are declined.
+    @Published private(set) var trustedOnly = false
+    /// Peer awaiting the "Block?" confirmation alert.
+    @Published var blockCandidate: String?
     @Published var beaconMode: BeaconMode = BeaconMode(rawValue: UserDefaults.standard.string(forKey: "beaconMode") ?? "") ?? .emergency {
         didSet {
             UserDefaults.standard.set(beaconMode.rawValue, forKey: "beaconMode")
@@ -108,7 +114,51 @@ final class AppModel: ObservableObject {
     }
 
     func peerName(_ id: String) -> String {
-        peers[id]?.displayName ?? "Peer \(id.prefix(6))"
+        if let p = peers[id] { return p.displayName }
+        if let k = knownPeer(id), !k.displayName.isEmpty { return k.displayName }
+        return "Peer \(id.prefix(6))"
+    }
+
+    func knownPeer(_ id: String) -> SavedPeerRecord? { known.first { $0.peerId == id } }
+
+    /// Known devices that are not nearby right now.
+    var offlineKnown: [SavedPeerRecord] { known.filter { peers[$0.peerId] == nil } }
+
+    // MARK: - Trust & blocking
+
+    func refreshKnown() {
+        guard isRunning else { return }
+        known = getKnownPeers()
+    }
+
+    func setTrustedOnly(_ enabled: Bool) {
+        guard isRunning else { return }
+        setTrustedOnlyMode(enabled: enabled)
+        trustedOnly = getTrustedOnlyMode()
+    }
+
+    func setTrusted(_ peerId: String, _ trusted: Bool) {
+        guarded("update trust") { try setPeerTrusted(peerId: peerId, trusted: trusted) }
+    }
+
+    func setBlocked(_ peerId: String, _ blocked: Bool) {
+        guarded(blocked ? "block" : "unblock") {
+            try setPeerBlocked(peerId: peerId, blocked: blocked)
+            if blocked {
+                peers.removeValue(forKey: peerId)
+                unread[peerId] = nil
+                notifier.clear(channelKey: peerId)
+            }
+        }
+    }
+
+    private func guarded(_ what: String, _ action: () throws -> Void) {
+        do {
+            try action()
+        } catch {
+            lastError = "Could not \(what): \(describe(error))"
+        }
+        refreshKnown()
     }
 
     // MARK: - Lifecycle
@@ -152,6 +202,8 @@ final class AppModel: ObservableObject {
             isRunning = true
             lastError = nil
             for p in listPeers() { peers[p.peerId] = p }
+            trustedOnly = getTrustedOnlyMode()
+            refreshKnown()
             selectionChanged()
             ble.onPeerAddress = { ip, port in
                 try? registerExternalPeer(ipAddress: ip, port: port)
@@ -287,8 +339,16 @@ final class AppModel: ObservableObject {
         return m.isOutgoing ? recipient : m.senderId
     }
 
-    fileprivate func peerUpserted(_ p: PeerInfo) { peers[p.peerId] = p }
-    fileprivate func peerLost(_ id: String) { peers.removeValue(forKey: id) }
+    fileprivate func peerUpserted(_ p: PeerInfo) {
+        let isNew = peers[p.peerId] == nil
+        peers[p.peerId] = p
+        if isNew { refreshKnown() }
+    }
+
+    fileprivate func peerLost(_ id: String) {
+        peers.removeValue(forKey: id)
+        refreshKnown()
+    }
 
     fileprivate func messageReceived(_ m: ChatMessage) {
         let key = channelKey(m)
@@ -298,8 +358,10 @@ final class AppModel: ObservableObject {
                 messages[key] = list
             }
         }
+        // Message requests (strangers in Trusted Peers Only mode) arrive silently.
+        if m.isRequest { refreshKnown() }
         // Call-history entries only alert for calls the user missed.
-        let alerts = !m.isOutgoing && (m.call == nil || m.call?.outcome == .missed)
+        let alerts = !m.isOutgoing && !m.isRequest && (m.call == nil || m.call?.outcome == .missed)
         guard alerts, !isOnScreen(key) else { return }
         unread[key, default: 0] += 1
         notifier.showMessage(m, channelKey: key)

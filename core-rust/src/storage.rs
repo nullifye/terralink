@@ -1,9 +1,9 @@
 //! SQLite (WAL) chat persistence with a hard 1 MiB page cache and an outbox for
 //! store-and-forward delivery of direct messages.
 
-use crate::{CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, TerraLinkError};
+use crate::{CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, TerraLinkError};
 use rusqlite::{params, Connection};
-use std::{path::Path, sync::Mutex};
+use std::{collections::HashSet, path::Path, sync::Mutex};
 
 pub struct MessageStore {
     conn: Mutex<Connection>,
@@ -47,7 +47,7 @@ fn status_from_i64(v: i64) -> DeliveryStatus {
 }
 
 const SELECT_COLS: &str = "message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, \
-     is_outgoing, status, call_mode, call_outcome, call_secs";
+     is_outgoing, status, call_mode, call_outcome, call_secs, is_request";
 
 fn mode_to_i64(m: CallMode) -> i64 {
     match m {
@@ -144,8 +144,35 @@ impl MessageStore {
             )
             .map_err(err)?;
         }
+        // v5 migration: message requests (direct messages from untrusted peers in trusted-only mode).
+        let has_request: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'is_request'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_request {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN is_request INTEGER NOT NULL DEFAULT 0;")
+                .map_err(err)?;
+        }
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS known_peers (
+                peer_id          TEXT PRIMARY KEY,
+                display_name     TEXT NOT NULL,
+                last_ip          TEXT NOT NULL,
+                last_port        INTEGER NOT NULL,
+                first_seen       INTEGER NOT NULL,
+                last_seen        INTEGER NOT NULL,
+                connection_count INTEGER NOT NULL DEFAULT 1,
+                is_trusted       INTEGER NOT NULL DEFAULT 0,
+                is_blocked       INTEGER NOT NULL DEFAULT 0,
+                has_request      INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_known_peers_last_seen
+                ON known_peers (last_seen DESC);
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS peer_keys (
                 peer_id     TEXT PRIMARY KEY,
                 ed25519_pub BLOB NOT NULL,
@@ -173,8 +200,8 @@ impl MessageStore {
             .execute(
                 "INSERT OR IGNORE INTO messages
                  (message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, is_outgoing, status,
-                  call_mode, call_outcome, call_secs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  call_mode, call_outcome, call_secs, is_request)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     msg.message_id,
                     msg.sender_id,
@@ -188,6 +215,7 @@ impl MessageStore {
                     msg.call.map(|c| mode_to_i64(c.mode)),
                     msg.call.map(|c| outcome_to_i64(c.outcome)),
                     msg.call.map(|c| c.duration_secs as i64),
+                    msg.is_request as i64,
                 ],
             )
             .map_err(|_| TerraLinkError::StorageFailure)?;
@@ -247,6 +275,166 @@ impl MessageStore {
             let _ = conn.execute(
                 "UPDATE messages SET attempts = attempts + 1, last_attempt = ?2 WHERE message_id = ?1",
                 params![message_id, now as i64],
+            );
+        }
+    }
+
+    pub fn message_exists(&self, message_id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.prepare_cached("SELECT 1 FROM messages WHERE message_id = ?1")
+            .and_then(|mut s| s.exists(params![message_id]))
+            .unwrap_or(false)
+    }
+
+    // ---- known peers -------------------------------------------------------
+
+    /// Records a sighting. `appeared` = the peer just (re)appeared, which counts as a new connection;
+    /// otherwise only the name, address and last-seen time are refreshed.
+    pub fn upsert_known_peer(&self, peer_id: &str, name: &str, ip: &str, port: u16, now: u64, appeared: bool) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO known_peers (peer_id, display_name, last_ip, last_port, first_seen, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(peer_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    last_ip = CASE WHEN excluded.last_ip != '' THEN excluded.last_ip ELSE last_ip END,
+                    last_port = CASE WHEN excluded.last_ip != '' THEN excluded.last_port ELSE last_port END,
+                    last_seen = MAX(last_seen, excluded.last_seen),
+                    connection_count = connection_count + ?6",
+                params![peer_id, name, ip, port, now as i64, appeared as i64],
+            );
+        }
+    }
+
+    pub fn touch_known_peer(&self, peer_id: &str, now: u64) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE known_peers SET last_seen = MAX(last_seen, ?2) WHERE peer_id = ?1",
+                params![peer_id, now as i64],
+            );
+        }
+    }
+
+    pub fn get_known_peers(&self) -> Vec<SavedPeerRecord> {
+        self.query_known(None)
+    }
+
+    pub fn known_peer(&self, peer_id: &str) -> Option<SavedPeerRecord> {
+        self.query_known(Some(peer_id)).into_iter().next()
+    }
+
+    fn query_known(&self, peer_id: Option<&str>) -> Vec<SavedPeerRecord> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT peer_id, display_name, last_ip, last_port, first_seen, last_seen, connection_count,
+                    is_trusted, is_blocked, has_request
+             FROM known_peers WHERE ?1 IS NULL OR peer_id = ?1
+             ORDER BY is_trusted DESC, last_seen DESC LIMIT 500",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![peer_id], |r| {
+            Ok(SavedPeerRecord {
+                peer_id: r.get(0)?,
+                display_name: r.get(1)?,
+                last_ip: r.get(2)?,
+                last_port: r.get::<_, i64>(3)?.clamp(0, u16::MAX as i64) as u16,
+                first_seen_epoch: r.get::<_, i64>(4)?.max(0) as u64,
+                last_seen_epoch: r.get::<_, i64>(5)?.max(0) as u64,
+                connection_count: r.get::<_, i64>(6)?.clamp(0, u32::MAX as i64) as u32,
+                is_trusted: r.get::<_, i64>(7)? != 0,
+                is_blocked: r.get::<_, i64>(8)? != 0,
+                has_request: r.get::<_, i64>(9)? != 0,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Blocking clears trust and any pending message request. Creates the row if needed.
+    pub fn set_peer_blocked(&self, peer_id: &str, blocked: bool, now: u64) -> Result<(), TerraLinkError> {
+        let conn = self.conn.lock().map_err(|_| TerraLinkError::StorageFailure)?;
+        conn.execute(
+            "INSERT INTO known_peers (peer_id, display_name, last_ip, last_port, first_seen, last_seen,
+                                      connection_count, is_blocked)
+             VALUES (?1, '', '', 0, ?3, ?3, 0, ?2)
+             ON CONFLICT(peer_id) DO UPDATE SET is_blocked = ?2,
+                is_trusted = CASE WHEN ?2 = 1 THEN 0 ELSE is_trusted END,
+                has_request = CASE WHEN ?2 = 1 THEN 0 ELSE has_request END",
+            params![peer_id, blocked as i64, now as i64],
+        )
+        .map(|_| ())
+        .map_err(|_| TerraLinkError::StorageFailure)
+    }
+
+    /// Trusting clears a block and accepts any pending message request.
+    pub fn set_peer_trusted(&self, peer_id: &str, trusted: bool, now: u64) -> Result<(), TerraLinkError> {
+        let conn = self.conn.lock().map_err(|_| TerraLinkError::StorageFailure)?;
+        conn.execute(
+            "INSERT INTO known_peers (peer_id, display_name, last_ip, last_port, first_seen, last_seen,
+                                      connection_count, is_trusted)
+             VALUES (?1, '', '', 0, ?3, ?3, 0, ?2)
+             ON CONFLICT(peer_id) DO UPDATE SET is_trusted = ?2,
+                is_blocked = CASE WHEN ?2 = 1 THEN 0 ELSE is_blocked END,
+                has_request = CASE WHEN ?2 = 1 THEN 0 ELSE has_request END",
+            params![peer_id, trusted as i64, now as i64],
+        )
+        .map(|_| ())
+        .map_err(|_| TerraLinkError::StorageFailure)
+    }
+
+    /// Flags a pending message request from an untrusted peer.
+    pub fn mark_request(&self, peer_id: &str, name: &str, now: u64) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO known_peers (peer_id, display_name, last_ip, last_port, first_seen, last_seen,
+                                          connection_count, has_request)
+                 VALUES (?1, ?2, '', 0, ?3, ?3, 0, 1)
+                 ON CONFLICT(peer_id) DO UPDATE SET has_request = 1",
+                params![peer_id, name, now as i64],
+            );
+        }
+    }
+
+    /// (blocked, trusted) PeerIDs, loaded once at start for in-memory filtering.
+    pub fn load_blocked_and_trusted_sets(&self) -> (HashSet<String>, HashSet<String>) {
+        let mut blocked = HashSet::new();
+        let mut trusted = HashSet::new();
+        if let Ok(conn) = self.conn.lock() {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT peer_id, is_blocked FROM known_peers WHERE is_blocked = 1 OR is_trusted = 1")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))) {
+                    for (id, is_blocked) in rows.flatten() {
+                        if is_blocked {
+                            blocked.insert(id);
+                        } else {
+                            trusted.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        (blocked, trusted)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().ok()?;
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
             );
         }
     }
@@ -385,6 +573,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
             }),
             _ => None,
         },
+        is_request: row.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -404,6 +593,7 @@ mod tests {
             is_outgoing: out,
             status,
             call: None,
+            is_request: false,
         }
     }
 
@@ -449,6 +639,51 @@ mod tests {
         s.insert_message(&msg("b1", None, true, DeliveryStatus::Sent)).unwrap(); // broadcast: excluded
         let st = s.peer_stats("bob");
         assert_eq!(st, PeerStats { first_contact: Some(1), sent: 1, received: 1, calls: 1 });
+    }
+
+    #[test]
+    fn known_peers_trust_block_and_requests() {
+        let s = MessageStore::in_memory();
+        s.upsert_known_peer("a", "Alpha", "10.0.0.2", 45001, 100, true);
+        s.upsert_known_peer("a", "Alpha2", "", 0, 150, false); // relayed sighting keeps the address
+        s.upsert_known_peer("a", "Alpha2", "10.0.0.3", 45002, 200, true);
+        s.upsert_known_peer("b", "Bravo", "", 0, 300, true);
+        let k = s.get_known_peers();
+        assert_eq!(k.len(), 2);
+        assert_eq!(k[0].peer_id, "b"); // most recent first
+        let a = s.known_peer("a").unwrap();
+        assert_eq!((a.display_name.as_str(), a.last_ip.as_str(), a.last_port), ("Alpha2", "10.0.0.3", 45002));
+        assert_eq!((a.first_seen_epoch, a.last_seen_epoch, a.connection_count), (100, 200, 2));
+        s.touch_known_peer("a", 250);
+        s.touch_known_peer("a", 240); // never goes backwards
+        assert_eq!(s.known_peer("a").unwrap().last_seen_epoch, 250);
+
+        s.set_peer_trusted("a", true, 0).unwrap();
+        assert_eq!(s.get_known_peers()[0].peer_id, "a"); // trusted first
+        s.set_peer_blocked("a", true, 0).unwrap();
+        let a = s.known_peer("a").unwrap();
+        assert!(a.is_blocked && !a.is_trusted);
+        // blocking someone never seen creates the row
+        s.set_peer_blocked("z", true, 400).unwrap();
+        s.mark_request("b", "Bravo", 500);
+        assert!(s.known_peer("b").unwrap().has_request);
+        s.set_peer_trusted("b", true, 0).unwrap();
+        let b = s.known_peer("b").unwrap();
+        assert!(b.is_trusted && !b.has_request);
+        let (blocked, trusted) = s.load_blocked_and_trusted_sets();
+        assert_eq!(blocked, HashSet::from(["a".to_string(), "z".to_string()]));
+        assert_eq!(trusted, HashSet::from(["b".to_string()]));
+
+        assert_eq!(s.get_setting("trusted_only"), None);
+        s.set_setting("trusted_only", "1");
+        s.set_setting("trusted_only", "0");
+        assert_eq!(s.get_setting("trusted_only").as_deref(), Some("0"));
+
+        let mut m = msg("r1", Some("me"), false, DeliveryStatus::Delivered);
+        m.is_request = true;
+        s.insert_message(&m).unwrap();
+        assert!(s.message_exists("r1") && !s.message_exists("r2"));
+        assert!(s.get_message("r1").unwrap().is_request);
     }
 
     #[test]

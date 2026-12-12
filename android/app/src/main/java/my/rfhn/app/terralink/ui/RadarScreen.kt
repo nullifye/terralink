@@ -1,7 +1,10 @@
 package my.rfhn.app.terralink.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -157,6 +160,7 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
                 SectionHeader("Wi-Fi Direct")
                 WifiDirectCard()
             }
+            item { KnownDevicesSection { onOpen(Channel.Peer(it)) } }
             item { Spacer(Modifier.height(24.dp)) }
         }
     }
@@ -190,54 +194,77 @@ fun ListRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> Unit) {
     val direct = p.hopCount.toInt() <= 1
     var menu by remember { mutableStateOf(false) }
-    Row(
-        Modifier.fillMaxWidth().clickable(onClick = onMessage).padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconTile(if (direct) Icons.Filled.Sensors else Icons.Filled.Hub, if (direct) tl.green else tl.orange)
-        Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    var trustMenu by remember { mutableStateOf(false) }
+    var confirmBlock by remember { mutableStateOf(false) }
+    if (confirmBlock) BlockConfirm(p.peerId) { confirmBlock = false }
+    val known by NodeRepository.known.collectAsStateWithLifecycle()
+    val k = known.firstOrNull { it.peerId == p.peerId }
+    Box {
+        IosMenu(
+            expanded = trustMenu,
+            onDismiss = { trustMenu = false },
+            items = trustMenuItems(p.peerId, k?.isTrusted == true, false) { confirmBlock = true },
+        )
+        Row(
+            Modifier.fillMaxWidth()
+                .combinedClickable(onClick = onMessage, onLongClick = { trustMenu = true })
+                .padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconTile(if (direct) Icons.Filled.Sensors else Icons.Filled.Hub, if (direct) tl.green else tl.orange)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        p.displayName, color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (k?.isTrusted == true) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Filled.Shield, "Trusted", tint = tl.green, modifier = Modifier.size(14.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    HopBadge(p.hopCount.toInt())
+                    if (k?.hasRequest == true && !k.isTrusted) {
+                        Spacer(Modifier.width(4.dp))
+                        Capsule("Request", tl.accent, tl.accent.copy(alpha = 0.16f))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    BatteryIndicator(p)
+                    Spacer(Modifier.width(4.dp))
+                    SoundIndicator(p)
+                }
+                val where = if (direct) PeerTelemetry.shortDistance(p) ?: p.ipAddress else "via mesh relay"
                 Text(
-                    p.displayName, color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                    listOf(PeerTelemetry.deviceLabel(p), where).filter { it.isNotBlank() }.joinToString(" · "),
+                    color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.width(6.dp))
-                HopBadge(p.hopCount.toInt())
-                Spacer(Modifier.width(6.dp))
-                BatteryIndicator(p)
-                Spacer(Modifier.width(4.dp))
-                SoundIndicator(p)
             }
-            val where = if (direct) PeerTelemetry.shortDistance(p) ?: p.ipAddress else "via mesh relay"
-            Text(
-                listOf(PeerTelemetry.deviceLabel(p), where).filter { it.isNotBlank() }.joinToString(" · "),
-                color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-        }
-        UnreadBadge(unread)
-        IconButton(onClick = onMessage) { Icon(Icons.Filled.ChatBubble, "Message", tint = tl.accent) }
-        Box {
-            val enabled = direct && !inCall
-            IconButton(onClick = { menu = true }, enabled = enabled) {
-                Icon(Icons.Filled.Call, if (direct) "Call" else "Voice calls need a direct link", tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f))
+            UnreadBadge(unread)
+            IconButton(onClick = onMessage) { Icon(Icons.Filled.ChatBubble, "Message", tint = tl.accent) }
+            Box {
+                val enabled = direct && !inCall
+                IconButton(onClick = { menu = true }, enabled = enabled) {
+                    Icon(Icons.Filled.Call, if (direct) "Call" else "Voice calls need a direct link", tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f))
+                }
+                IosMenu(
+                    expanded = menu,
+                    onDismiss = { menu = false },
+                    items = listOf(
+                        IosMenuItem("Voice call", "Full duplex", Icons.Filled.Call) {
+                            NodeRepository.placeCall(p.peerId, CallMode.FULL_DUPLEX)
+                        },
+                        IosMenuItem("Walkie-talkie", "Push-to-talk", Icons.Filled.Sensors) {
+                            NodeRepository.placeCall(p.peerId, CallMode.PUSH_TO_TALK)
+                        },
+                    ),
+                )
             }
-            IosMenu(
-                expanded = menu,
-                onDismiss = { menu = false },
-                items = listOf(
-                    IosMenuItem("Voice call", "Full duplex", Icons.Filled.Call) {
-                        NodeRepository.placeCall(p.peerId, CallMode.FULL_DUPLEX)
-                    },
-                    IosMenuItem("Walkie-talkie", "Push-to-talk", Icons.Filled.Sensors) {
-                        NodeRepository.placeCall(p.peerId, CallMode.PUSH_TO_TALK)
-                    },
-                ),
-            )
         }
     }
 }

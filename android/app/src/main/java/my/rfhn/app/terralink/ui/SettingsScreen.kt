@@ -32,6 +32,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BeaconMode
 import my.rfhn.app.terralink.core.NodeRepository
@@ -101,6 +104,32 @@ fun SettingsScreen(onBack: () -> Unit, onQuit: () -> Unit) {
                 }
             }
             SectionFooter("Emergency mode finds peers fastest; Eco mode saves battery.")
+
+            val trustedOnly by NodeRepository.trustedOnly.collectAsStateWithLifecycle()
+            SectionHeader("Privacy")
+            GroupCard {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconTile(Icons.Filled.Shield, tl.green)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Trusted Peers Only", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Text("Strangers' messages become requests", color = tl.secondary, fontSize = 13.sp)
+                    }
+                    Switch(
+                        checked = trustedOnly,
+                        onCheckedChange = { NodeRepository.setTrustedOnly(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
+                    )
+                }
+            }
+            SectionFooter(
+                "When on, only trusted peers can call you or send messages that alert you. Messages from others " +
+                    "arrive silently as requests. Emergency broadcasts still reach you unless the sender is blocked. " +
+                    "Long-press a nearby peer to trust or block it.",
+            )
 
             SectionHeader("Identity")
             GroupCard {

@@ -184,6 +184,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                     },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
+                if (peerId != null) ChatTrustBanner(peerId)
             }
         },
         bottomBar = {

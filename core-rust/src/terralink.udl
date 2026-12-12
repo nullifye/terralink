@@ -27,6 +27,19 @@ namespace terralink_core {
     // Human-readable connectivity label shown to peers (e.g. "Wi-Fi Direct · host").
     void set_network_mode(string mode);
     PeerDetails? get_peer_details(string peer_id);
+
+    // ---- Known devices & anti-spam -----------------------------------------
+    // Every peer seen before, trusted first, then most recently seen.
+    sequence<SavedPeerRecord> get_known_peers();
+    // Personal block: nothing from the peer reaches this user (still relayed for others).
+    [Throws=TerraLinkError]
+    void set_peer_blocked(string peer_id, boolean blocked);
+    // Trusted peers skip rate limits and may message/call in trusted-only mode.
+    [Throws=TerraLinkError]
+    void set_peer_trusted(string peer_id, boolean trusted);
+    // Direct messages from untrusted peers become silent message requests; their calls are declined.
+    void set_trusted_only_mode(boolean enabled);
+    boolean get_trusted_only_mode();
     [Throws=TerraLinkError]
     void set_peer_verified(string peer_id, boolean verified);
     sequence<NetInterface> network_interfaces();
@@ -112,6 +125,10 @@ dictionary PeerDetails {
     u32 messages_sent;
     u32 messages_received;
     u32 calls;
+    boolean trusted;
+    boolean blocked;
+    u32 connection_count;
+    u64? known_since_epoch;
 };
 
 dictionary NetInterface {
@@ -138,6 +155,20 @@ dictionary ChatMessage {
     boolean is_outgoing;
     DeliveryStatus status;
     CallRecord? call; // set for call-history entries
+    boolean is_request; // message request from an untrusted peer (do not alert)
+};
+
+dictionary SavedPeerRecord {
+    string peer_id;
+    string display_name;
+    string last_ip;        // empty if only ever reached through relays
+    u16 last_port;
+    u64 first_seen_epoch;
+    u64 last_seen_epoch;
+    u32 connection_count;  // times the peer (re)appeared
+    boolean is_trusted;
+    boolean is_blocked;
+    boolean has_request;   // unanswered message request
 };
 
 enum CallOutcome {

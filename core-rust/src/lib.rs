@@ -1,5 +1,6 @@
 //! TerraLink core engine (shared by the Android and macOS apps through UniFFI).
 
+mod antispam;
 mod audio;
 mod crypto;
 mod discovery;
@@ -130,6 +131,10 @@ pub struct PeerDetails {
     pub messages_sent: u32,
     pub messages_received: u32,
     pub calls: u32,
+    pub trusted: bool,
+    pub blocked: bool,
+    pub connection_count: u32,
+    pub known_since_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +165,23 @@ pub struct ChatMessage {
     pub status: DeliveryStatus,
     /// Present for call-history entries (local only, never sent over the mesh).
     pub call: Option<CallRecord>,
+    /// Direct message from an untrusted peer received in trusted-only mode (no alert).
+    pub is_request: bool,
+}
+
+/// A peer this device has seen before (persisted across runs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPeerRecord {
+    pub peer_id: String,
+    pub display_name: String,
+    pub last_ip: String,
+    pub last_port: u16,
+    pub first_seen_epoch: u64,
+    pub last_seen_epoch: u64,
+    pub connection_count: u32,
+    pub is_trusted: bool,
+    pub is_blocked: bool,
+    pub has_request: bool,
 }
 
 /// How a call ended, from this device's point of view.
@@ -290,6 +312,28 @@ pub fn set_battery_status(percent: u8, charging: bool) {
     if let Ok(n) = node() {
         n.set_battery_status(percent, charging);
     }
+}
+
+pub fn get_known_peers() -> Vec<SavedPeerRecord> {
+    node().map(|n| n.known_peers()).unwrap_or_default()
+}
+
+pub fn set_peer_blocked(peer_id: String, blocked: bool) -> Result<(), TerraLinkError> {
+    node()?.set_peer_blocked(&peer_id, blocked)
+}
+
+pub fn set_peer_trusted(peer_id: String, trusted: bool) -> Result<(), TerraLinkError> {
+    node()?.set_peer_trusted(&peer_id, trusted)
+}
+
+pub fn set_trusted_only_mode(enabled: bool) {
+    if let Ok(n) = node() {
+        n.set_trusted_only_mode(enabled);
+    }
+}
+
+pub fn get_trusted_only_mode() -> bool {
+    node().map(|n| n.trusted_only_mode()).unwrap_or(false)
 }
 
 pub fn set_sound_status(mode: SoundMode, volume_percent: u8) {

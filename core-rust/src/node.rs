@@ -7,6 +7,7 @@
 //!   code may call back into the core from inside a callback.
 
 use crate::{
+    antispam::{AntiSpamGuard, Verdict},
     audio::{AudioPipeline, VoiceEncoder, FRAME_SAMPLES, MAX_OPUS_BYTES},
     crypto::{
         broadcast_signing_input, random_bytes, verify_broadcast, CryptoEngine, DecryptError, HsStep,
@@ -21,7 +22,7 @@ use crate::{
     telemetry::safety_number,
     transport::{self, LinkManager},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
-    NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, SoundMode, TerraLinkError,
+    NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, SavedPeerRecord, SoundMode, TerraLinkError,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -56,6 +57,9 @@ const LOW_BATTERY: u8 = 15;
 /// Delivery receipts older than this no longer produce latency samples.
 const RTT_SAMPLE_MAX: Duration = Duration::from_secs(30);
 const MAX_PENDING_RTT: usize = 256;
+/// How often a still-present peer's `last_seen` is written to the known-peers table.
+const KNOWN_REFRESH: Duration = Duration::from_secs(60);
+const SETTING_TRUSTED_ONLY: &str = "trusted_only";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -123,6 +127,11 @@ pub struct Inner {
     pending_rtt: Mutex<HashMap<String, (String, Instant)>>,
     /// Peers whose identity key is already persisted (avoids a DB write per broadcast).
     known_keys: Mutex<HashSet<String>>,
+    guard: AntiSpamGuard,
+    /// Monotonic origin for the anti-spam clock.
+    clock: Instant,
+    /// Last known-peers write per present peer: (when, name, ip, port). Bounds DB writes.
+    known_written: Mutex<HashMap<String, (Instant, String, String, u16)>>,
 }
 
 struct Control {
@@ -184,6 +193,9 @@ impl Node {
             },
         }))
         .ok_or(TerraLinkError::NetworkFailure)?;
+        let (blocked, trusted) = store.load_blocked_and_trusted_sets();
+        let trusted_only = store.get_setting(SETTING_TRUSTED_ONLY).as_deref() == Some("1");
+        let guard = AntiSpamGuard::new(blocked, trusted, trusted_only);
         let (interval_tx, _) = watch::channel(config.beacon_interval_secs.clamp(2, 300));
         let (session_events, _) = broadcast::channel(64);
 
@@ -215,6 +227,9 @@ impl Node {
             network_mode: RwLock::new(String::new()),
             pending_rtt: Mutex::new(HashMap::new()),
             known_keys: Mutex::new(HashSet::new()),
+            guard,
+            clock: Instant::now(),
+            known_written: Mutex::new(HashMap::new()),
         });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -305,7 +320,7 @@ impl Node {
             Err(_) => return,
         };
         if let Some(info) = info {
-            self.inner.handler.on_peer_upserted(info);
+            self.inner.emit_peer(info);
         }
     }
 
@@ -357,6 +372,7 @@ impl Node {
             return None;
         }
         let key = inner.store.peer_key(peer_id);
+        let known = inner.store.known_peer(peer_id);
         let rtt_ms = inner.routes.lock().ok().and_then(|r| r.rtt_ms(peer_id));
         let stats = inner.store.peer_stats(peer_id);
         Some(PeerDetails {
@@ -368,6 +384,10 @@ impl Node {
             messages_sent: stats.sent,
             messages_received: stats.received,
             calls: stats.calls,
+            trusted: inner.guard.is_trusted(peer_id),
+            blocked: inner.guard.is_blocked(peer_id),
+            connection_count: known.as_ref().map(|k| k.connection_count).unwrap_or(0),
+            known_since_epoch: known.map(|k| k.first_seen_epoch).filter(|&e| e > 0),
         })
     }
 
@@ -413,8 +433,65 @@ impl Node {
         Ok(())
     }
 
+    /// Peers currently reachable, without blocked ones (they stay in the routing table so the mesh
+    /// keeps relaying through and for them).
     pub fn list_peers(&self) -> Vec<PeerInfo> {
-        self.inner.routes.lock().map(|r| r.list()).unwrap_or_default()
+        let mut v = self.inner.routes.lock().map(|r| r.list()).unwrap_or_default();
+        v.retain(|p| !self.inner.guard.is_blocked(&p.peer_id));
+        v
+    }
+
+    pub fn known_peers(&self) -> Vec<SavedPeerRecord> {
+        let mut v = self.inner.store.get_known_peers();
+        v.retain(|p| p.peer_id != self.inner.id);
+        v
+    }
+
+    /// Personal block: drops the peer's traffic to this user, hides it, ends a call with it and
+    /// pauses queued messages to it. Its traffic is still relayed for other peers.
+    pub fn set_peer_blocked(&self, peer_id: &str, blocked: bool) -> Result<(), TerraLinkError> {
+        let inner = &self.inner;
+        if !valid_peer_id(peer_id) || peer_id == inner.id {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        inner.store.set_peer_blocked(peer_id, blocked, now_epoch())?;
+        inner.guard.set_blocked(peer_id, blocked);
+        if blocked {
+            let in_call = inner.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id == peer_id)).unwrap_or(false);
+            if in_call {
+                inner.end_call();
+            }
+            inner.crypto.drop_session(peer_id);
+            inner.handler.on_peer_lost(peer_id.to_string());
+        } else {
+            inner.reveal_peer(peer_id);
+        }
+        Ok(())
+    }
+
+    /// Trusted peers skip rate limits and reach this user in trusted-only mode. Trusting also
+    /// unblocks the peer and accepts any pending message request.
+    pub fn set_peer_trusted(&self, peer_id: &str, trusted: bool) -> Result<(), TerraLinkError> {
+        let inner = &self.inner;
+        if !valid_peer_id(peer_id) || peer_id == inner.id {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        let was_blocked = inner.guard.is_blocked(peer_id);
+        inner.store.set_peer_trusted(peer_id, trusted, now_epoch())?;
+        inner.guard.set_trusted(peer_id, trusted);
+        if trusted && was_blocked {
+            inner.reveal_peer(peer_id);
+        }
+        Ok(())
+    }
+
+    pub fn set_trusted_only_mode(&self, enabled: bool) {
+        self.inner.guard.set_trusted_only(enabled);
+        self.inner.store.set_setting(SETTING_TRUSTED_ONLY, if enabled { "1" } else { "0" });
+    }
+
+    pub fn trusted_only_mode(&self) -> bool {
+        self.inner.guard.trusted_only()
     }
 
     pub fn send_direct_message(&self, peer_id: &str, text: &str) -> Result<String, TerraLinkError> {
@@ -524,6 +601,57 @@ impl Inner {
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+
+    /// Single exit for peer updates: records the sighting and hides blocked peers from the UI.
+    fn emit_peer(&self, info: PeerInfo) {
+        self.record_known(&info);
+        if !self.guard.is_blocked(&info.peer_id) {
+            self.handler.on_peer_upserted(info);
+        }
+    }
+
+    /// Writes to `known_peers` only when a peer appears, changes name/address, or once a minute.
+    fn record_known(&self, info: &PeerInfo) {
+        let Ok(mut w) = self.known_written.lock() else { return };
+        let (appeared, due) = match w.get(&info.peer_id) {
+            None => (true, true),
+            Some((at, name, ip, port)) => (
+                false,
+                at.elapsed() >= KNOWN_REFRESH
+                    || *name != info.display_name
+                    || (!info.ip_address.is_empty() && (*ip != info.ip_address || *port != info.port)),
+            ),
+        };
+        if !due {
+            return;
+        }
+        w.insert(
+            info.peer_id.clone(),
+            (Instant::now(), info.display_name.clone(), info.ip_address.clone(), info.port),
+        );
+        drop(w);
+        self.store.upsert_known_peer(
+            &info.peer_id,
+            &info.display_name,
+            &info.ip_address,
+            info.port,
+            now_epoch(),
+            appeared,
+        );
+    }
+
+    /// Re-shows an unblocked peer that is still in range.
+    fn reveal_peer(&self, peer_id: &str) {
+        let info = self.routes.lock().ok().and_then(|r| r.info(peer_id));
+        if let Some(info) = info {
+            self.handler.on_peer_upserted(info);
+        }
+        self.outbox_kick.notify_one();
+    }
+
     /// Persists a peer's verified identity key (once per run per peer).
     fn remember_key(&self, peer: &str, ed_pub: &[u8; 32]) {
         let new = self.known_keys.lock().map(|mut k| k.insert(peer.to_string())).unwrap_or(false);
@@ -562,7 +690,7 @@ impl Inner {
             Err(_) => return,
         };
         if let Some(info) = changed {
-            self.handler.on_peer_upserted(info);
+            self.emit_peer(info);
         }
         if is_new {
             self.send_announce_to(&peer_id);
@@ -627,11 +755,43 @@ impl Inner {
         if !self.mark_seen(&env.id) || env.src == self.id || !valid_peer_id(&env.src) {
             return;
         }
+        let now = self.now_ms();
+        // Limits are keyed by (link, source): a forged `src` can only exhaust its own link's budget.
+        let key = format!("{}|{}", from.as_deref().unwrap_or(""), env.src);
+        let blocked = self.guard.is_blocked(&env.src);
+        if let Body::Broadcast(b) = &env.body {
+            // Only correctly signed broadcasts are delivered or relayed; replays under a new
+            // envelope id are dropped by message id; floods are capped per source.
+            if env.dst.is_some()
+                || !verify_broadcast(&env.src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts)
+            {
+                return;
+            }
+            if let Ok(u) = Uuid::parse_str(&b.message_id) {
+                if !self.mark_seen(u.as_bytes()) {
+                    return;
+                }
+            }
+            if !self.guard.is_trusted(&env.src) && !self.guard.allow_broadcast(&key, now) {
+                return;
+            }
+        }
         match env.dst.as_deref() {
-            Some(d) if d == self.id => self.deliver(env),
-            Some(_) => self.forward(env, from),
+            // Personal block: nothing from a blocked peer reaches this user.
+            Some(d) if d == self.id => {
+                if !blocked {
+                    self.deliver(env);
+                }
+            }
+            Some(_) => {
+                if self.guard.allow_relay(&key, now) {
+                    self.forward(env, from);
+                }
+            }
             None => {
-                self.deliver(env.clone());
+                if !blocked {
+                    self.deliver(env.clone());
+                }
                 self.forward(env, from);
             }
         }
@@ -650,7 +810,12 @@ impl Inner {
         let src = env.src;
         let hops = env.hops.saturating_add(1);
         match env.body {
-            Body::Handshake { stage, data } => self.on_handshake(src, stage, &data),
+            Body::Handshake { stage, data } => {
+                if stage == 1 && !self.guard.allow_handshake(&src, self.now_ms()) {
+                    return;
+                }
+                self.on_handshake(src, stage, &data)
+            }
             Body::Secure { data } => match self.crypto.decrypt(&src, &data) {
                 Ok(plain) => {
                     if let Ok(p) = rmp_serde::from_slice::<SecurePayload>(&plain) {
@@ -672,7 +837,7 @@ impl Inner {
                 };
                 let any = !changed.is_empty();
                 for info in changed {
-                    self.handler.on_peer_upserted(info);
+                    self.emit_peer(info);
                 }
                 if any {
                     self.outbox_kick.notify_one();
@@ -803,6 +968,7 @@ impl Inner {
             is_outgoing: true,
             status: DeliveryStatus::Pending,
             call: None,
+            is_request: false,
         };
         self.store.insert_message(&msg)?;
         let id = msg.message_id.clone();
@@ -833,6 +999,7 @@ impl Inner {
             is_outgoing: true,
             status: DeliveryStatus::Sent,
             call: None,
+            is_request: false,
         };
         self.store.insert_message(&msg)?;
         self.originate(
@@ -851,10 +1018,8 @@ impl Inner {
     }
 
     fn on_broadcast(&self, src: String, hops: u8, b: BroadcastMsg) {
+        // The signature was verified in `handle_envelope` before delivery.
         if b.text.is_empty() || b.text.len() > MAX_TEXT_BYTES {
-            return;
-        }
-        if !verify_broadcast(&src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts) {
             return;
         }
         if let Ok(key) = <[u8; 32]>::try_from(b.ed_pub.as_slice()) {
@@ -871,6 +1036,7 @@ impl Inner {
             is_outgoing: false,
             status: DeliveryStatus::Delivered,
             call: None,
+            is_request: false,
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             self.handler.on_message_received(msg);
@@ -888,6 +1054,14 @@ impl Inner {
                 if text.is_empty() || text.len() > MAX_TEXT_BYTES {
                     return;
                 }
+                // Retries of stored messages are re-acknowledged without spending tokens. Over the
+                // limit: no ACK, so the sender's outbox retries after its backoff (natural throttling).
+                if !self.store.message_exists(&message_id)
+                    && self.guard.allow_message(&src, self.now_ms()) != Verdict::Allow
+                {
+                    return;
+                }
+                let request = self.guard.trusted_only() && !self.guard.is_trusted(&src);
                 let msg = ChatMessage {
                     message_id: message_id.clone(),
                     sender_id: src.clone(),
@@ -899,11 +1073,15 @@ impl Inner {
                     is_outgoing: false,
                     status: DeliveryStatus::Delivered,
                     call: None,
+                    is_request: request,
                 };
                 let inserted = self.store.insert_message(&msg).unwrap_or(false);
                 // Always (re-)acknowledge: the previous ACK may have been lost.
-                self.spawn_secure(src, SecurePayload::Ack { message_id });
+                self.spawn_secure(src.clone(), SecurePayload::Ack { message_id });
                 if inserted {
+                    if request {
+                        self.store.mark_request(&src, &msg.sender_name, now_epoch());
+                    }
                     self.handler.on_message_received(msg);
                 }
             }
@@ -937,6 +1115,9 @@ impl Inner {
                         .on_message_status(item.message_id.clone(), DeliveryStatus::Failed);
                 }
                 continue;
+            }
+            if self.guard.is_blocked(&item.recipient_id) {
+                continue; // paused while blocked
             }
             let reachable = self
                 .routes
@@ -985,12 +1166,34 @@ impl Inner {
             Err(_) => return,
         };
         let call_peer = self.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id.clone()));
+        let now = now_epoch();
         for id in lost {
             if call_peer.as_deref() == Some(id.as_str()) {
                 self.finish_call(None, CallState::Ended, EndCause::Lost);
             }
             self.crypto.drop_session(&id);
+            if self.known_written.lock().map(|mut w| w.remove(&id).is_some()).unwrap_or(false) {
+                self.store.touch_known_peer(&id, now);
+            }
             self.handler.on_peer_lost(id);
+        }
+        // Keep last_seen of present peers fresh (at most one write per peer per minute).
+        let stale: Vec<String> = self
+            .known_written
+            .lock()
+            .map(|mut w| {
+                let ids: Vec<String> =
+                    w.iter().filter(|(_, e)| e.0.elapsed() >= KNOWN_REFRESH).map(|(id, _)| id.clone()).collect();
+                for id in &ids {
+                    if let Some(e) = w.get_mut(id) {
+                        e.0 = Instant::now();
+                    }
+                }
+                ids
+            })
+            .unwrap_or_default();
+        for id in stale {
+            self.store.touch_known_peer(&id, now);
         }
         let neighbors: Vec<String> = self
             .routes
@@ -1029,6 +1232,9 @@ impl Inner {
     fn start_call(self: &Arc<Self>, peer_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
         if self.is_stopped() {
             return Err(TerraLinkError::NotRunning);
+        }
+        if self.guard.is_blocked(peer_id) {
+            return Err(TerraLinkError::PeerNotFound);
         }
         let addr = {
             let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
@@ -1107,6 +1313,8 @@ impl Inner {
         self.start_media(sid);
         self.handler
             .on_call_state_changed(peer.clone(), CallState::Connected, mode);
+        // An answered call is wanted: the caller may redial right away.
+        self.guard.call_answered(&peer);
         self.spawn_secure(peer, SecurePayload::Signal(CallSignal::Accept { session_id: sid }));
         Ok(())
     }
@@ -1233,6 +1441,7 @@ impl Inner {
             is_outgoing: outgoing,
             status: DeliveryStatus::Delivered,
             call: Some(CallRecord { mode, outcome, duration_secs: secs }),
+            is_request: false,
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             self.handler.on_message_received(msg);
@@ -1242,6 +1451,13 @@ impl Inner {
     fn on_call_signal(self: &Arc<Self>, src: String, sig: CallSignal) {
         match sig {
             CallSignal::Invite { session_id, salt, ptt } => {
+                // Trusted-only mode refuses strangers; repeated invites are declined, not ignored,
+                // so the caller sees "declined" instead of ringing into the void.
+                let stranger = self.guard.trusted_only() && !self.guard.is_trusted(&src);
+                if stranger || !self.guard.allow_call_invite(&src, self.now_ms()) {
+                    self.spawn_secure(src, SecurePayload::Signal(CallSignal::Reject { session_id }));
+                    return;
+                }
                 let mode = if ptt { CallMode::PushToTalk } else { CallMode::FullDuplex };
                 let addr = self.routes.lock().ok().and_then(|r| r.direct_addr(&src));
                 let hh = self.crypto.handshake_hash(&src);
@@ -1394,6 +1610,10 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
     while let Ok(Some(wire)) = timeout(CONN_IDLE, transport::read_wire(&mut reader)).await {
         match wire {
             Wire::Env(env) => {
+                // Mesh-wide flood limit per neighbour link (fresh identities can't bypass it).
+                if !inner.guard.allow_link(&peer, inner.now_ms()) {
+                    continue;
+                }
                 if let Ok(mut r) = inner.routes.lock() {
                     r.touch_direct(&peer, Instant::now());
                 }

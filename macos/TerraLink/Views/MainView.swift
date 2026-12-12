@@ -18,6 +18,19 @@ struct MainView: View {
                     ConnectivityBadge(connectivity: model.connectivity)
                 }
             }
+            // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
+            ToolbarItem { Spacer() }
+            ToolbarItem {
+                Toggle(isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) })) {
+                    Label("Trusted Peers Only", systemImage: "shield.lefthalf.filled")
+                }
+                .toggleStyle(.button)
+                .tint(.green)
+                .disabled(!model.isRunning)
+                .help(model.trustedOnly
+                      ? "Trusted Peers Only is on: strangers' messages arrive silently as requests and their calls are declined"
+                      : "Trusted Peers Only: turn on to silence messages and calls from peers you haven't trusted")
+            }
             ToolbarItem {
                 Picker("Beacons", selection: $model.beaconMode) {
                     ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
@@ -27,6 +40,7 @@ struct MainView: View {
             }
         }
         .sheet(isPresented: $showAddPeer) { AddPeerSheet() }
+        .modifier(BlockConfirmation())
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
     }
 
@@ -77,6 +91,7 @@ struct RadarSidebar: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showAddPeer: Bool
     @State private var showRename = false
+    @State private var showAllKnown = false
 
     var body: some View {
         List(selection: $model.selection) {
@@ -107,6 +122,23 @@ struct RadarSidebar: View {
                 ForEach(model.sortedPeers, id: \.peerId) { peer in
                     PeerRow(peer: peer)
                         .tag(Channel.peer(peer.peerId))
+                        .contextMenu { PeerTrustMenu(peerId: peer.peerId) }
+                }
+            }
+
+            let offline = model.offlineKnown
+            if !offline.isEmpty {
+                Section("Known Devices (\(offline.count))") {
+                    ForEach(showAllKnown ? offline : Array(offline.prefix(8)), id: \.peerId) { k in
+                        KnownPeerRow(record: k)
+                            .tag(Channel.peer(k.peerId))
+                            .contextMenu { PeerTrustMenu(peerId: k.peerId) }
+                    }
+                    if offline.count > 8 {
+                        Button(showAllKnown ? "Show fewer" : "Show all \(offline.count)") { showAllKnown.toggle() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
                 }
             }
         }
@@ -209,6 +241,12 @@ struct PeerRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(peer.displayName).font(.headline).lineLimit(1)
+                    if model.knownPeer(peer.peerId)?.isTrusted == true {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.caption)
+                            .foregroundColor(selected ? .primary : .green)
+                            .help("Trusted peer")
+                    }
                     HopBadge(hops: peer.hopCount, solid: selected)
                     BatteryIndicator(peer: peer, onHighlight: selected)
                     SoundIndicator(peer: peer, onHighlight: selected)
@@ -219,6 +257,9 @@ struct PeerRow: View {
                     .lineLimit(1)
             }
             Spacer()
+            if let k = model.knownPeer(peer.peerId), k.hasRequest, !k.isTrusted {
+                TrustBadges(record: k, onHighlight: selected)
+            }
             UnreadBadge(count: model.unread[peer.peerId] ?? 0, inverted: selected)
             Button {
                 model.selection = .peer(peer.peerId)

@@ -22,3 +22,4 @@ xcuserdata/
 
 .DS_Store
 macos/dist/
+.vscode

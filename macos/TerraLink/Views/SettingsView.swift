@@ -17,6 +17,17 @@ struct SettingsView: View {
 
             Divider().padding(.vertical, 4)
 
+            sectionTitle("Privacy")
+            row("Trusted Peers Only") {
+                Toggle("", isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!model.isRunning)
+            }
+            note("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
+
+            Divider().padding(.vertical, 4)
+
             sectionTitle("Identity")
             row("Display name") { RenameField() }
             note("Nearby devices see the new name within a few seconds.")

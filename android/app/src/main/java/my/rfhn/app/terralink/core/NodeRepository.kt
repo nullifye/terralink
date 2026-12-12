@@ -28,6 +28,7 @@ import uniffi.terralink_core.NodeConfig
 import uniffi.terralink_core.NodeEventHandler
 import uniffi.terralink_core.PeerDetails
 import uniffi.terralink_core.PeerInfo
+import uniffi.terralink_core.SavedPeerRecord
 import uniffi.terralink_core.SoundMode
 import uniffi.terralink_core.TerraLinkException
 import java.io.File
@@ -90,6 +91,13 @@ object NodeRepository {
 
     private val _connectivity = MutableStateFlow(ConnectivityInfo("Offline", null))
     val connectivity: StateFlow<ConnectivityInfo> = _connectivity.asStateFlow()
+
+    /** Every peer seen before (trusted first, then most recent), from the core's database. */
+    private val _known = MutableStateFlow<List<SavedPeerRecord>>(emptyList())
+    val known: StateFlow<List<SavedPeerRecord>> = _known.asStateFlow()
+
+    private val _trustedOnly = MutableStateFlow(false)
+    val trustedOnly: StateFlow<Boolean> = _trustedOnly.asStateFlow()
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
@@ -174,6 +182,8 @@ object NodeRepository {
         advertisedMode = null
         battery?.let { (p, c) -> uniffi.terralink_core.setBatteryStatus(p, c) }
         sound?.let { (m, v) -> uniffi.terralink_core.setSoundStatus(m, v) }
+        _trustedOnly.value = uniffi.terralink_core.getTrustedOnlyMode()
+        refreshKnown()
         loadChannel(Channel.Emergency)
         netJob?.cancel()
         wifiDirect.refresh()
@@ -290,7 +300,42 @@ object NodeRepository {
         }
     }
 
-    fun peerName(id: String): String = _peers.value[id]?.displayName ?: "Peer ${id.take(6)}"
+    fun peerName(id: String): String = _peers.value[id]?.displayName
+        ?: _known.value.firstOrNull { it.peerId == id }?.displayName?.ifBlank { null }
+        ?: "Peer ${id.take(6)}"
+
+    fun knownPeer(id: String): SavedPeerRecord? = _known.value.firstOrNull { it.peerId == id }
+
+    // ---------------------------------------------------------------- known devices & anti-spam
+
+    /** Reloads the known-devices list (only on events that can change it, never polled). */
+    fun refreshKnown() {
+        if (!_running.value) return
+        scope.launch { _known.value = uniffi.terralink_core.getKnownPeers() }
+    }
+
+    fun setTrustedOnly(enabled: Boolean) {
+        uniffi.terralink_core.setTrustedOnlyMode(enabled)
+        _trustedOnly.value = uniffi.terralink_core.getTrustedOnlyMode()
+    }
+
+    fun setTrusted(peerId: String, trusted: Boolean) = guarded("update trust") {
+        uniffi.terralink_core.setPeerTrusted(peerId, trusted)
+    }
+
+    fun setBlocked(peerId: String, blocked: Boolean) = guarded(if (blocked) "block" else "unblock") {
+        uniffi.terralink_core.setPeerBlocked(peerId, blocked)
+        if (blocked) _peers.update { it - peerId }
+    }
+
+    private fun guarded(what: String, action: () -> Unit) {
+        try {
+            action()
+        } catch (e: Exception) {
+            _error.value = "Could not $what: ${describe(e)}"
+        }
+        refreshKnown()
+    }
 
     private fun channelKey(m: ChatMessage): String = when {
         m.recipientId == null -> Channel.Emergency.key
@@ -345,11 +390,14 @@ object NodeRepository {
 
     private object EventBridge : NodeEventHandler {
         override fun onPeerUpserted(peer: PeerInfo) {
+            val isNew = peer.peerId !in _peers.value
             _peers.update { it + (peer.peerId to peer) }
+            if (isNew && _known.value.none { it.peerId == peer.peerId }) refreshKnown()
         }
 
         override fun onPeerLost(peerId: String) {
             _peers.update { it - peerId }
+            refreshKnown() // moves to "Known devices" with a fresh last-seen time
         }
 
         override fun onMessageReceived(message: ChatMessage) {
@@ -358,9 +406,12 @@ object NodeRepository {
                 val list = all[key] ?: return@update all
                 if (list.any { it.messageId == message.messageId }) all else all + (key to (list + message))
             }
-            // Call-history entries only alert for calls the user missed.
+            // Call-history entries only alert for calls the user missed; message requests
+            // (strangers in trusted-only mode) never alert.
             val call = message.call
-            val alerts = !message.isOutgoing && (call == null || call.outcome == CallOutcome.MISSED)
+            if (message.isRequest) refreshKnown()
+            val alerts = !message.isOutgoing && !message.isRequest &&
+                (call == null || call.outcome == CallOutcome.MISSED)
             if (alerts) {
                 val visible = uiVisible && openChannelKey == key
                 if (!visible) {

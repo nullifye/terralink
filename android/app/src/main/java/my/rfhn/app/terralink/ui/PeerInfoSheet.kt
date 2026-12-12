@@ -202,6 +202,10 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                 else "Appears after the first encrypted message or emergency broadcast from this peer.",
             )
 
+            val known by NodeRepository.known.collectAsStateWithLifecycle()
+            val k = known.firstOrNull { it.peerId == peerId }
+            TrustCard(peerId, trusted = k?.isTrusted ?: (details?.trusted == true), blocked = k?.isBlocked ?: (details?.blocked == true))
+
             SectionHeader("History")
             GroupCard {
                 val d = details
@@ -210,6 +214,11 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                 InfoRow("Messages", d?.let { "${it.messagesSent} sent · ${it.messagesReceived} received" } ?: "—")
                 RowDivider(16.dp)
                 InfoRow("Calls", d?.calls?.toString() ?: "—")
+                val count = k?.connectionCount ?: d?.connectionCount ?: 0u
+                if (count > 0u) {
+                    RowDivider(16.dp)
+                    InfoRow("Encounters", "Seen $count×" + (d?.knownSinceEpoch?.let { " since ${PeerTelemetry.dateTime(it)}" } ?: ""))
+                }
             }
         }
     }

@@ -57,13 +57,15 @@ fn start(name: &str) -> (Node, Arc<Recorder>) {
     (node, rec)
 }
 
+/// Unique per node, also across tests running in parallel threads.
 fn uuid_like() -> String {
-    format!("{:x}", Instant::now().elapsed().as_nanos() ^ std::process::id() as u128 ^ rand_seed())
-}
-
-fn rand_seed() -> u128 {
-    let x = Box::new(0u8);
-    &*x as *const u8 as u128
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{:x}-{}", std::process::id(), nanos, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
@@ -182,6 +184,17 @@ fn multi_hop_mesh_chat_broadcast_and_voice() {
     assert_eq!(last(&a, b.peer_id()).outcome, CallOutcome::Declined);
     assert_eq!(last(&b, a.peer_id()).outcome, CallOutcome::Declined);
     assert_eq!(last(&b, a.peer_id()).mode, CallMode::PushToTalk);
+
+    // Redialling within 15 s of a declined call is refused automatically (anti-spam) ...
+    rb.calls.lock().unwrap().clear();
+    ra.calls.lock().unwrap().clear();
+    a.start_call(b.peer_id(), CallMode::FullDuplex).unwrap();
+    wait_until("A's quick redial is declined", Duration::from_secs(10), || {
+        ra.calls.lock().unwrap().iter().any(|(_, s)| *s == CallState::Rejected)
+    });
+    assert!(rb.calls.lock().unwrap().is_empty(), "B rang during the invite cooldown");
+    // ... unless the caller is trusted.
+    b.set_peer_trusted(a.peer_id(), true).unwrap();
 
     // Hanging up an unanswered incoming call counts as declining it, on both sides.
     rb.calls.lock().unwrap().clear();
@@ -327,4 +340,90 @@ fn telemetry_meta_battery_safety_rtt_and_stats() {
     a.set_peer_verified(c.peer_id(), true).unwrap();
     assert!(a.peer_details(c.peer_id()).unwrap().verified);
     assert!(a.peer_details(a.peer_id()).is_none());
+}
+
+#[test]
+fn block_is_personal_and_relayed_for_others() {
+    let (a, _ra) = start("Alpha");
+    let (b, rb) = start("Bravo");
+    let (c, rc) = start("Charlie");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("A sees C", Duration::from_secs(10), || {
+        a.list_peers().iter().any(|p| p.peer_id == c.peer_id())
+    });
+    // B blocks A: A disappears from B's list, but B still relays A's traffic to C.
+    b.set_peer_blocked(a.peer_id(), true).unwrap();
+    assert!(b.list_peers().iter().all(|p| p.peer_id != a.peer_id()));
+    assert!(b.known_peers().iter().any(|k| k.peer_id == a.peer_id() && k.is_blocked));
+    let id = a.send_direct_message(c.peer_id(), "through the blocker").unwrap();
+    wait_until("C receives A's DM via B", Duration::from_secs(10), || {
+        rc.messages.lock().unwrap().iter().any(|m| m.message_id == id)
+    });
+    let bid = a.send_broadcast_message("broadcast from A").unwrap();
+    wait_until("C receives A's broadcast via B", Duration::from_secs(10), || {
+        rc.messages.lock().unwrap().iter().any(|m| m.message_id == bid)
+    });
+    let dm = a.send_direct_message(b.peer_id(), "let me in").unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    let got = rb.messages.lock().unwrap();
+    assert!(got.iter().all(|m| m.message_id != bid && m.message_id != dm), "B received from blocked A");
+    drop(got);
+    assert!(b.start_call(a.peer_id(), CallMode::FullDuplex).is_err());
+    // Unblocking shows A again and lets queued traffic through (A's outbox retries).
+    b.set_peer_blocked(a.peer_id(), false).unwrap();
+    assert!(b.list_peers().iter().any(|p| p.peer_id == a.peer_id()));
+    wait_until("B gets A's DM after unblock", Duration::from_secs(30), || {
+        rb.messages.lock().unwrap().iter().any(|m| m.message_id == dm)
+    });
+}
+
+#[test]
+fn trusted_only_requests_calls_and_rate_limit() {
+    let (a, _ra) = start("Alpha");
+    let (b, rb) = start("Bravo");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("A and B see each other", Duration::from_secs(10), || {
+        a.list_peers().iter().any(|p| p.peer_id == b.peer_id()) && b.list_peers().iter().any(|p| p.peer_id == a.peer_id())
+    });
+    assert!(b.known_peers().iter().any(|k| k.peer_id == a.peer_id() && k.connection_count == 1));
+
+    // Flood: 15 DMs at once from an untrusted peer → a burst of 10 gets in, then a 60 s mute.
+    for i in 0..15 {
+        a.send_direct_message(b.peer_id(), &format!("spam {i}")).unwrap();
+    }
+    wait_until("B gets the burst", Duration::from_secs(10), || {
+        rb.messages.lock().unwrap().iter().filter(|m| m.text.starts_with("spam")).count() >= 10
+    });
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(rb.messages.lock().unwrap().iter().filter(|m| m.text.starts_with("spam")).count(), 10);
+
+    // Trusted-only mode: calls from strangers are declined, DMs become silent requests.
+    let (d, _rd) = start("Delta");
+    d.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("B sees D", Duration::from_secs(10), || {
+        b.list_peers().iter().any(|p| p.peer_id == d.peer_id())
+    });
+    b.set_trusted_only_mode(true);
+    assert!(b.trusted_only_mode());
+    let rid = d.send_direct_message(b.peer_id(), "hello stranger").unwrap();
+    wait_until("B stores a message request", Duration::from_secs(10), || {
+        rb.messages.lock().unwrap().iter().any(|m| m.message_id == rid && m.is_request)
+    });
+    assert!(b.known_peers().iter().any(|k| k.peer_id == d.peer_id() && k.has_request));
+    d.start_call(b.peer_id(), CallMode::FullDuplex).unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(rb.calls.lock().unwrap().is_empty(), "B rang for a stranger");
+    // Trusting accepts the request; the trusted peer can now call.
+    b.set_peer_trusted(d.peer_id(), true).unwrap();
+    let k = b.known_peers().into_iter().find(|k| k.peer_id == d.peer_id()).unwrap();
+    assert!(k.is_trusted && !k.has_request);
+    let det = b.peer_details(d.peer_id()).unwrap();
+    assert!(det.trusted && !det.blocked);
+    d.end_call();
+    thread::sleep(Duration::from_millis(300));
+    d.start_call(b.peer_id(), CallMode::FullDuplex).unwrap();
+    wait_until("B rings for trusted D", Duration::from_secs(10), || {
+        rb.calls.lock().unwrap().iter().any(|(p, s)| p == d.peer_id() && *s == CallState::RingingIncoming)
+    });
 }

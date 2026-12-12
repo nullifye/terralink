@@ -70,7 +70,11 @@ impl NodeEventHandler for CliHandler {
         prompt();
     }
     fn on_message_received(&self, m: ChatMessage) {
-        let ch = if m.recipient_id.is_none() { "EMERGENCY" } else { "DM" };
+        let ch = match (m.recipient_id.is_none(), m.is_request) {
+            (true, _) => "EMERGENCY",
+            (false, true) => "DM REQUEST",
+            (false, false) => "DM",
+        };
         let who = if m.is_outgoing { "you".to_string() } else { m.sender_name.clone() };
         println!("\n[{ch} | hops:{} | {:?}] {who}: {}  (id {})", m.hops, m.status, m.text, short(&m.message_id));
         prompt();
@@ -101,14 +105,20 @@ impl NodeEventHandler for CliHandler {
     }
 }
 
+/// Nearby peers first, then known (including blocked/offline) peers.
 fn resolve_peer(node: &Node, needle: &str) -> Option<String> {
-    let peers = node.list_peers();
-    peers
+    if needle.is_empty() {
+        return None;
+    }
+    let mut cands: Vec<(String, String)> =
+        node.list_peers().into_iter().map(|p| (p.peer_id, p.display_name)).collect();
+    cands.extend(node.known_peers().into_iter().map(|k| (k.peer_id, k.display_name)));
+    cands
         .iter()
-        .find(|p| p.peer_id == needle)
-        .or_else(|| peers.iter().find(|p| p.peer_id.starts_with(needle)))
-        .or_else(|| peers.iter().find(|p| p.display_name.eq_ignore_ascii_case(needle)))
-        .map(|p| p.peer_id.clone())
+        .find(|(id, _)| id == needle)
+        .or_else(|| cands.iter().find(|(id, _)| id.starts_with(needle)))
+        .or_else(|| cands.iter().find(|(_, name)| name.eq_ignore_ascii_case(needle)))
+        .map(|(id, _)| id.clone())
 }
 
 fn main() {
@@ -184,7 +194,7 @@ fn main() {
         }
     }
     println!(
-        "commands: /peers  /all MSG  /dm PEER MSG  /history [PEER]  /call PEER [ptt]  /accept  /reject\n          /hangup  /ptt on|off  /mute on|off  /stats  /connect IP:PORT  /eco  /emergency\n          /battery N [charging]  /sound on|vibrate|silent|dnd [VOL]  /net MODE  /details PEER  /verify PEER  /quit\n(PEER = full id, id prefix or display name)"
+        "commands: /peers  /all MSG  /dm PEER MSG  /history [PEER]  /call PEER [ptt]  /accept  /reject\n          /hangup  /ptt on|off  /mute on|off  /stats  /connect IP:PORT  /eco  /emergency\n          /battery N [charging]  /sound on|vibrate|silent|dnd [VOL]  /net MODE  /details PEER  /verify PEER\n          /known  /block PEER  /unblock PEER  /trust PEER  /untrust PEER  /trustedonly on|off  /flood PEER N  /quit\n(PEER = full id, id prefix or display name)"
     );
 
     // Simulated audio device: 20 ms tone in, measure what comes out.
@@ -359,6 +369,53 @@ fn main() {
                 }
                 None => println!("unknown peer"),
             },
+            "/known" => {
+                let known = node.known_peers();
+                println!("--- {} known peer(s){} ---", known.len(), if node.trusted_only_mode() { " · trusted-only mode" } else { "" });
+                for k in known {
+                    let flags = [(k.is_trusted, "trusted"), (k.is_blocked, "BLOCKED"), (k.has_request, "request")]
+                        .iter()
+                        .filter(|(on, _)| *on)
+                        .map(|(_, l)| *l)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    println!(
+                        "  {:<16} {}  seen {}×  last {}  {}:{}  {}",
+                        k.display_name, short(&k.peer_id), k.connection_count, k.last_seen_epoch, k.last_ip, k.last_port, flags
+                    );
+                }
+            }
+            "/block" | "/unblock" | "/trust" | "/untrust" => match resolve_peer(&node, rest) {
+                Some(pid) => {
+                    let r = match cmd {
+                        "/block" => node.set_peer_blocked(&pid, true),
+                        "/unblock" => node.set_peer_blocked(&pid, false),
+                        "/trust" => node.set_peer_trusted(&pid, true),
+                        _ => node.set_peer_trusted(&pid, false),
+                    };
+                    match r {
+                        Ok(()) => println!("{} {}", &cmd[1..], short(&pid)),
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+                None => println!("unknown peer"),
+            },
+            "/trustedonly" => {
+                node.set_trusted_only_mode(rest == "on");
+                println!("trusted-only mode {}", if node.trusted_only_mode() { "ON" } else { "off" });
+            }
+            "/flood" => {
+                let (who, n) = rest.rsplit_once(' ').unwrap_or((rest, "20"));
+                match (resolve_peer(&node, who), n.parse::<u32>()) {
+                    (Some(pid), Ok(n)) => {
+                        for i in 1..=n {
+                            let _ = node.send_direct_message(&pid, &format!("flood {i}/{n}"));
+                        }
+                        println!("queued {n} messages to {}", short(&pid));
+                    }
+                    _ => println!("usage: /flood PEER N"),
+                }
+            }
             "/eco" => {
                 node.set_beacon_interval(30);
                 println!("beacons every 30 s");

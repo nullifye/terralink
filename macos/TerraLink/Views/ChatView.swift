@@ -23,6 +23,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {

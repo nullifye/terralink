@@ -8,6 +8,7 @@ struct PeerInfoView: View {
     let peerId: String
     @State private var details: PeerDetails?
     @State private var now = Date()
+    @State private var confirmBlock = false
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var peer: PeerInfo? { model.peers[peerId] }
@@ -24,6 +25,7 @@ struct PeerInfoView: View {
                     header
                     if let p = peer { liveSections(p) }
                     security
+                    trust
                     history
                 }
                 .padding(.horizontal, 20)
@@ -34,6 +36,14 @@ struct PeerInfoView: View {
         .onAppear(perform: reload)
         .onChange(of: peer?.lastSeenEpoch) { _ in reload() }
         .onChange(of: model.messages[peerId]?.count) { _ in reload() }
+        .onChange(of: model.knownPeer(peerId)?.isTrusted) { _ in reload() }
+        .onChange(of: model.knownPeer(peerId)?.isBlocked) { _ in reload() }
+        .alert("Block \(model.peerName(peerId))?", isPresented: $confirmBlock) {
+            Button("Block", role: .destructive) { model.setBlocked(peerId, true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(blockExplanation)
+        }
         .onReceive(ticker) { now = $0 }
     }
 
@@ -135,11 +145,40 @@ struct PeerInfoView: View {
         }
     }
 
+    private var trust: some View {
+        let blocked = details?.blocked ?? model.knownPeer(peerId)?.isBlocked ?? false
+        let trusted = details?.trusted ?? model.knownPeer(peerId)?.isTrusted ?? false
+        return InfoSection("Trust", footer: blocked
+            ? "Blocked: their messages, broadcasts and calls don't reach you. You still relay their traffic for others."
+            : "Trusted peers skip spam limits and can reach you in Trusted Peers Only mode.") {
+            if !blocked {
+                Toggle(isOn: Binding(get: { trusted }, set: { model.setTrusted(peerId, $0); reload() })) {
+                    Label("Trusted peer", systemImage: "checkmark.shield.fill")
+                }
+                .toggleStyle(.switch)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider().padding(.leading, 12)
+            }
+            HStack {
+                Button(blocked ? "Unblock" : "Block…", role: blocked ? nil : .destructive) {
+                    if blocked { model.setBlocked(peerId, false); reload() } else { confirmBlock = true }
+                }
+                .buttonStyle(.borderless)
+                .foregroundColor(blocked ? .accentColor : .red)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+        }
+    }
+
     private var history: some View {
         InfoSection("History") {
             InfoRow("First contact", details?.firstContactEpoch.map(PeerTelemetry.dateTime) ?? "No messages yet")
             InfoRow("Messages", details.map { "\($0.messagesSent) sent · \($0.messagesReceived) received" } ?? "—")
             InfoRow("Calls", details.map { "\($0.calls)" } ?? "—")
+            InfoRow("Encounters", details.map { $0.connectionCount == 0 ? "—" : "\($0.connectionCount)" } ?? "—")
         }
     }
 
