@@ -23,7 +23,7 @@ struct MainView: View {
             ToolbarItem { Spacer() }
             ToolbarItem {
                 Toggle(isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) })) {
-                    Label("Trusted Peers Only", systemImage: "shield.lefthalf.filled")
+                    Label { Text("Trusted Peers Only") } icon: { TrustShield(on: model.trustedOnly) }
                 }
                 .toggleStyle(.button)
                 .tint(.green)
@@ -54,6 +54,32 @@ struct MainView: View {
             MeshMapView()
         }
     }
+}
+
+/// The toolbar's Trusted Peers Only shield. While on, the button turns green and the shield
+/// white. The toolbar draws template images in its own colour, so the "on" shield is a
+/// non-template image coloured white here.
+private struct TrustShield: View {
+    let on: Bool
+
+    var body: some View {
+        if on, let image = Self.whiteShield {
+            Image(nsImage: image)
+        } else {
+            Image(systemName: "shield.lefthalf.filled")
+        }
+    }
+
+    private static let whiteShield: NSImage? = {
+        // Toolbars draw symbols at the large scale of the body font; match it, or the "on"
+        // shield comes out smaller than the "off" one.
+        let config = NSImage.SymbolConfiguration(pointSize: NSFont.systemFontSize, weight: .regular, scale: .large)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
+        let image = NSImage(systemSymbolName: "shield.lefthalf.filled", accessibilityDescription: "Trusted Peers Only")?
+            .withSymbolConfiguration(config)
+        image?.isTemplate = false
+        return image
+    }()
 }
 
 /// "TerraLink" with the version as a small superscript.

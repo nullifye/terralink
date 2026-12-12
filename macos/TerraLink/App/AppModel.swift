@@ -110,6 +110,7 @@ final class AppModel: ObservableObject {
     private var sound: SoundMonitor?
     private var advertisedMode: String?
     private let notifier = Notifier()
+    private let ringback = Ringback()
     private var statsTimer: Timer?
     private var networkTimer: Timer?
     private var didAutoStart = false
@@ -309,6 +310,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Puts a failed direct message back in the queue with a fresh set of attempts.
+    func retry(_ messageId: String) {
+        do {
+            try retryMessage(messageId: messageId)
+        } catch {
+            lastError = "Couldn't retry: \(describe(error))"
+        }
+    }
+
     func send(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, let sel = selection else { return }
@@ -484,8 +494,10 @@ final class AppModel: ObservableObject {
 
     fileprivate func callStateChanged(_ peerId: String, _ state: CallState, _ mode: CallMode) {
         switch state {
-        case .ringingIncoming, .ringingOutgoing:
+        case .ringingIncoming, .ringingOutgoing, .ringingRemote:
             call = ActiveCall(peerId: peerId, state: state, mode: mode)
+            // The caller hears the other device ringing.
+            if state == .ringingRemote { ringback.start() }
             if state == .ringingIncoming {
                 notifier.startRinging()
                 if !windowOnScreen() {
@@ -495,6 +507,7 @@ final class AppModel: ObservableObject {
             }
         case .connected:
             notifier.stopRinging()
+            ringback.stop()
             notifier.cancelIncomingCall()
             call = ActiveCall(peerId: peerId, state: state, mode: mode)
             muted = false
@@ -510,6 +523,7 @@ final class AppModel: ObservableObject {
             }
         case .ended, .rejected:
             notifier.stopRinging()
+            ringback.stop()
             notifier.cancelIncomingCall()
             statsTimer?.invalidate()
             statsTimer = nil

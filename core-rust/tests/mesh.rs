@@ -862,3 +862,66 @@ fn pinned_site_reconnects_after_the_far_end_restarts() {
     a.remove_pinned_site("127.0.0.1", port);
     assert!(a.pinned_sites().is_empty());
 }
+
+#[test]
+fn caller_hears_when_the_callee_rings() {
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().into_owned();
+    // Both on 0.5.2: the callee says it is ringing.
+    let (a, ra) = start_in("Alpha", &tmp("Alpha"), 0, "0.5.2");
+    let (b, rb) = start_in("Bravo", &tmp("Bravo"), 0, "0.5.2");
+    // An older callee never says so.
+    let (c, rc) = start("Charlie");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    a.register_external_peer("127.0.0.1", c.port()).unwrap();
+    wait_until("A sees B and C directly", Duration::from_secs(10), || {
+        let p = a.list_peers();
+        [b.peer_id(), c.peer_id()].iter().all(|id| p.iter().any(|x| x.peer_id == *id && x.hop_count == 1))
+    });
+    let states = |r: &Recorder| r.calls.lock().unwrap().iter().map(|(_, s)| *s).collect::<Vec<_>>();
+
+    a.start_call(b.peer_id(), CallMode::FullDuplex).unwrap();
+    wait_until("A hears B ringing", Duration::from_secs(10), || states(&ra).contains(&CallState::RingingRemote));
+    assert!(states(&rb).contains(&CallState::RingingIncoming));
+    b.accept_call().unwrap();
+    wait_until("A connected", Duration::from_secs(10), || states(&ra).contains(&CallState::Connected));
+    assert_eq!(
+        states(&ra),
+        vec![CallState::RingingOutgoing, CallState::RingingRemote, CallState::Connected],
+        "ringing is reported once, between calling and connected"
+    );
+    a.end_call();
+    wait_until("B sees Ended", Duration::from_secs(10), || states(&rb).contains(&CallState::Ended));
+
+    // The older callee: the invite reaching it counts as ringing.
+    ra.calls.lock().unwrap().clear();
+    a.start_call(c.peer_id(), CallMode::PushToTalk).unwrap();
+    wait_until("C rings", Duration::from_secs(10), || states(&rc).contains(&CallState::RingingIncoming));
+    wait_until("A shows C ringing", Duration::from_secs(10), || states(&ra).contains(&CallState::RingingRemote));
+    a.end_call();
+}
+
+#[test]
+fn a_stopping_neighbour_leaves_at_once() {
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().into_owned();
+    let sees = |n: &Node, id: &str| n.list_peers().iter().any(|p| p.peer_id == id);
+
+    // On 0.5.2 a stopping node says goodbye.
+    let (a, _ra) = start_in("Alpha", &tmp("Alpha"), 0, "0.5.2");
+    let (b, _rb) = start_in("Bravo", &tmp("Bravo"), 0, "0.5.2");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("A and B see each other", Duration::from_secs(10), || sees(&a, b.peer_id()) && sees(&b, a.peer_id()));
+    let bid = b.peer_id().to_string();
+    b.stop();
+    // Well inside the 15 s it takes a silent neighbour to time out.
+    wait_until("A drops B after its goodbye", Duration::from_secs(3), || !sees(&a, &bid));
+
+    // An older node can't be told goodbye: its link to the stopped node closes, the reconnect is
+    // refused, and that drops it just as quickly.
+    let (c, _rc) = start("Charlie");
+    let (d, _rd) = start_in("Delta", &tmp("Delta"), 0, "0.5.2");
+    c.register_external_peer("127.0.0.1", d.port()).unwrap();
+    wait_until("C and D see each other", Duration::from_secs(10), || sees(&c, d.peer_id()) && sees(&d, c.peer_id()));
+    let did = d.peer_id().to_string();
+    d.stop();
+    wait_until("C drops D after a refused reconnect", Duration::from_secs(5), || !sees(&c, &did));
+}

@@ -131,6 +131,7 @@ struct ChatView: View {
 }
 
 struct MessageBubble: View {
+    @EnvironmentObject private var model: AppModel
     let message: ChatMessage
     let showSender: Bool
 
@@ -170,6 +171,14 @@ struct MessageBubble: View {
                 .background(message.isOutgoing ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
                 .cornerRadius(10)
                 .contextMenu {
+                    // A failed direct message goes back in the queue with a fresh set of attempts.
+                    if message.isOutgoing && message.status == .failed && message.recipientId != nil {
+                        Button {
+                            model.retry(message.messageId)
+                        } label: {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
+                    }
                     Button {
                         MessageLinks.copy(message.text)
                     } label: {

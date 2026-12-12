@@ -75,6 +75,11 @@ namespace terralink_core {
     [Throws=TerraLinkError]
     string send_direct_message(string peer_id, string text);
 
+    // Puts a failed direct message back in the queue with a fresh set of attempts (and 24 h).
+    // InvalidInput when it isn't a failed outgoing direct message.
+    [Throws=TerraLinkError]
+    void retry_message(string message_id);
+
     [Throws=TerraLinkError]
     string send_broadcast_message(string text);
 
@@ -258,7 +263,8 @@ enum CallMode {
 
 enum CallState {
     "RingingIncoming",
-    "RingingOutgoing",
+    "RingingOutgoing",  // calling; the callee not reached yet
+    "RingingRemote",    // the callee's device is ringing
     "Connected",
     "Ended",
     "Rejected",

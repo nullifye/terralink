@@ -67,6 +67,9 @@ pub enum Wire {
     /// First frame on every outbound connection: identifies the sender & its listen port.
     Hello(Hello),
     Env(Envelope),
+    /// The sender is shutting down: drop it now instead of waiting for it to go quiet. Sent
+    /// only to builds from 0.5.2, as older ones close a link on a frame they can't read.
+    Bye { peer_id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -274,6 +277,17 @@ pub fn supports_slow(app: &str) -> bool {
     app_at_least(app, SLOW_SINCE)
 }
 
+/// From 0.5.2 a callee says when it starts ringing, and a node says goodbye when it stops.
+const V0_5_2: (u32, u32, u32) = (0, 5, 2);
+
+pub fn sends_ringing(app: &str) -> bool {
+    app_at_least(app, V0_5_2)
+}
+
+pub fn understands_bye(app: &str) -> bool {
+    app_at_least(app, V0_5_2)
+}
+
 /// Plaintext carried inside `Body::Secure`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum SecurePayload {
@@ -302,6 +316,8 @@ pub enum CallSignal {
     End { session_id: u32 },
     PttStart { session_id: u32 },
     PttStop { session_id: u32 },
+    /// The callee is ringing (sent from 0.5.2). Older builds can't decode it and drop it.
+    Ringing { session_id: u32 },
 }
 
 pub fn valid_peer_id(id: &str) -> bool {
@@ -972,6 +988,49 @@ impl RoutingTable {
         Some((id, info, lost))
     }
 
+    /// A direct neighbour said goodbye on a link that is really its own: its TCP connection from
+    /// its address (`ip`), or its Bluetooth link (`ble`). Removes it and everything routed through
+    /// it, and returns its Bluetooth link to close and every peer lost.
+    pub fn drop_departed(
+        &mut self,
+        id: &str,
+        ip: Option<std::net::IpAddr>,
+        ble: Option<u32>,
+        now: Instant,
+    ) -> Option<(Option<u32>, Vec<String>)> {
+        let e = self.peers.get(id)?;
+        let own_link = e.via.is_none()
+            && (ip.is_some_and(|ip| e.addr.is_some_and(|a| a.ip() == ip)) || ble.is_some_and(|b| e.ble == Some(b)));
+        if !own_link {
+            return None;
+        }
+        let link = e.ble;
+        self.peers.remove(id);
+        let mut lost = vec![id.to_string()];
+        self.remove_orphans(&mut lost, now);
+        Some((link, lost))
+    }
+
+    /// Nothing listens at `addr` any more (the connection was refused): its neighbour is gone,
+    /// unless Bluetooth or LoRa still reaches it, which then carries its traffic. Returns its new
+    /// info in that case, and every peer lost.
+    pub fn ip_refused(&mut self, addr: SocketAddr, now: Instant) -> Option<(Option<PeerInfo>, Vec<String>)> {
+        let id = self
+            .peers
+            .iter()
+            .find(|(_, e)| e.via.is_none() && e.addr == Some(addr))
+            .map(|(id, _)| id.clone())?;
+        let e = self.peers.get_mut(&id)?;
+        if e.ble.is_some() || e.lora.is_some() {
+            e.ip_seen = None;
+            return Some((self.emit(&id, now), Vec::new()));
+        }
+        self.peers.remove(&id);
+        let mut lost = vec![id];
+        self.remove_orphans(&mut lost, now);
+        Some((None, lost))
+    }
+
     /// A LoRa radio went away. Returns peers whose route changed and every peer lost with it.
     pub fn drop_lora(&mut self, radio: u32, now: Instant) -> (Vec<PeerInfo>, Vec<String>) {
         let ids: Vec<String> = self
@@ -1331,6 +1390,42 @@ mod tests {
         let (_, info, lost) = t.drop_ble(9, Instant::now()).unwrap();
         assert!(lost.is_empty());
         assert_eq!(info.unwrap().link_kind, LinkKind::Ip);
+    }
+
+    #[test]
+    fn goodbyes_count_only_on_the_peers_own_link_and_take_its_routes() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        direct(&mut t, &b, addr(2), now);
+        t.apply_announce(&b, &[ap(&c, "C", 1)], None, now);
+        // A goodbye from another address, or on a Bluetooth link B doesn't use, is ignored.
+        assert!(t.drop_departed(&b, Some(SocketAddr::from(([10, 0, 0, 9], 2)).ip()), None, now).is_none());
+        assert!(t.drop_departed(&b, None, Some(4), now).is_none());
+        assert!(t.info(&b).is_some());
+        // From B's own address: B goes, and C, reached through it, with it.
+        let (ble, mut lost) = t.drop_departed(&b, Some(addr(2).ip()), None, now).unwrap();
+        lost.sort();
+        assert_eq!((ble, lost), (None, vec![b.clone(), c.clone()]));
+        assert!(t.info(&b).is_none() && t.info(&c).is_none());
+    }
+
+    #[test]
+    fn a_refused_neighbour_goes_unless_bluetooth_still_reaches_it() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        direct(&mut t, &b, addr(2), now);
+        // C's IP went quiet, so a Bluetooth link took over its traffic.
+        direct(&mut t, &c, addr(3), now - Duration::from_secs(60));
+        ble(&mut t, &c, 7, now);
+        assert!(t.ip_refused(addr(9), now).is_none());
+        assert_eq!(t.ip_refused(addr(2), now).unwrap().1, vec![b.clone()]);
+        // C keeps its Bluetooth link, which now carries its traffic.
+        let (info, lost) = t.ip_refused(addr(3), now).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(info.unwrap().link_kind, LinkKind::Bluetooth);
+        assert_eq!(t.direct_link(&c), Some(LinkTarget::Ble(7)));
     }
 
     #[test]

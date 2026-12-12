@@ -80,6 +80,11 @@ const RTT_SAMPLE_MAX: Duration = Duration::from_secs(30);
 const MAX_PENDING_RTT: usize = 256;
 /// How often a still-present peer's `last_seen` is written to the known-peers table.
 const KNOWN_REFRESH: Duration = Duration::from_secs(60);
+/// After its TCP port refused us, a neighbour's beacons are ignored this long, so a device whose
+/// app stopped listening doesn't flicker back into the list with every beacon.
+const REFUSED_HOLD: Duration = Duration::from_secs(30);
+/// How long `stop` waits for goodbyes to go out.
+const BYE_FLUSH: Duration = Duration::from_millis(250);
 const SETTING_TRUSTED_ONLY: &str = "trusted_only";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +121,8 @@ struct CallSession {
     created: Instant,
     connected_at: Option<Instant>,
     tx_task: Option<tokio::task::JoinHandle<()>>,
+    /// Outgoing calls: the callee's device is known to be ringing.
+    remote_ringing: bool,
 }
 
 pub struct Inner {
@@ -155,6 +162,8 @@ pub struct Inner {
     known_written: Mutex<HashMap<String, (Instant, String, String, u16)>>,
     /// Battery, charging, sound and volume last written to `known_peers`, per peer.
     known_status: Mutex<HashMap<String, (u8, bool, u8, u8)>>,
+    /// Neighbour addresses whose TCP port refused a connection, and when.
+    refused_at: Mutex<HashMap<SocketAddr, Instant>>,
     radio_tx: mpsc::UnboundedSender<(u32, RadioInput)>,
     lora: Mutex<LoraState>,
     pinned: Mutex<Vec<Pin>>,
@@ -300,10 +309,18 @@ impl Node {
             clock: Instant::now(),
             known_written: Mutex::new(HashMap::new()),
             known_status: Mutex::new(HashMap::new()),
+            refused_at: Mutex::new(HashMap::new()),
             radio_tx,
             lora: Mutex::new(LoraState::default()),
             pinned: Mutex::new(pinned),
         });
+
+        let weak = Arc::downgrade(&inner);
+        inner.links.set_on_refused(Arc::new(move |addr| {
+            if let Some(i) = weak.upgrade() {
+                i.on_refused(addr);
+            }
+        }));
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task_inner = inner.clone();
@@ -348,9 +365,10 @@ impl Node {
         let Some(ctl) = ctl else { return };
         let had_call = self.inner.call.lock().map(|c| c.is_some()).unwrap_or(false);
         self.inner.end_call(); // notifies the remote side while the runtime is still up
+        let said_bye = self.inner.say_goodbye();
         self.inner.stopped.store(true, Ordering::SeqCst);
-        if had_call && std::thread::current().id() != ctl.thread_id {
-            std::thread::sleep(Duration::from_millis(150)); // let CALL_END flush
+        if (had_call || said_bye) && std::thread::current().id() != ctl.thread_id {
+            std::thread::sleep(BYE_FLUSH); // let CALL_END and goodbyes flush
         }
         self.inner.audio.deactivate();
         self.inner.links.close_all();
@@ -694,6 +712,16 @@ impl Node {
         self.inner.send_direct(peer_id, text)
     }
 
+    /// Puts a failed direct message back in the queue: a fresh set of attempts and 24 h.
+    pub fn retry_message(&self, message_id: &str) -> Result<(), TerraLinkError> {
+        if !self.inner.store.requeue_failed(message_id, now_epoch()) {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        self.inner.handler.on_message_status(message_id.to_string(), DeliveryStatus::Pending);
+        self.inner.outbox_kick.notify_one();
+        Ok(())
+    }
+
     pub fn send_broadcast_message(&self, text: &str) -> Result<String, TerraLinkError> {
         self.inner.send_broadcast(text)
     }
@@ -959,6 +987,75 @@ impl Inner {
         }
     }
 
+    /// Tells direct neighbours on 0.5.2 or later that we are stopping. True when any was told.
+    fn say_goodbye(&self) -> bool {
+        let Some(frame) = transport::encode_wire(&Wire::Bye { peer_id: self.id.clone() }) else { return false };
+        let targets: Vec<LinkTarget> = match self.routes.lock() {
+            Ok(r) => r
+                .neighbors()
+                .into_iter()
+                .filter(|(id, link)| {
+                    link.radio().is_none()
+                        && r.info(id).is_some_and(|i| crate::mesh::understands_bye(&i.app_version))
+                })
+                .map(|(_, link)| link)
+                .collect(),
+            Err(_) => return false,
+        };
+        for t in &targets {
+            self.links.send(*t, frame.clone(), Priority::High);
+        }
+        !targets.is_empty()
+    }
+
+    /// A neighbour said goodbye on its own link (`ip` of its TCP connection, or its Bluetooth
+    /// `ble` link): it goes now, with everything routed through it.
+    fn on_bye(&self, peer: &str, ip: Option<IpAddr>, ble: Option<u32>) {
+        let dropped = match self.routes.lock() {
+            Ok(mut r) => r.drop_departed(peer, ip, ble, Instant::now()),
+            Err(_) => return,
+        };
+        let Some((link, lost)) = dropped else { return };
+        if let Some(l) = link {
+            self.links.close_ble(l);
+        }
+        let changed = self.routes.lock().map(|mut r| r.take_changed()).unwrap_or_default();
+        for info in changed {
+            self.emit_peer(info);
+        }
+        self.peers_lost(lost);
+    }
+
+    /// Nothing listens at a neighbour's TCP address any more: it goes now unless Bluetooth or
+    /// LoRa still reaches it, and its beacons are ignored for REFUSED_HOLD.
+    fn on_refused(&self, addr: SocketAddr) {
+        if let Ok(mut r) = self.refused_at.lock() {
+            r.retain(|_, t| t.elapsed() < REFUSED_HOLD);
+            r.insert(addr, Instant::now());
+        }
+        let dropped = match self.routes.lock() {
+            Ok(mut r) => r.ip_refused(addr, Instant::now()),
+            Err(_) => return,
+        };
+        let Some((info, lost)) = dropped else { return };
+        if let Some(info) = info {
+            self.emit_peer(info);
+        }
+        let changed = self.routes.lock().map(|mut r| r.take_changed()).unwrap_or_default();
+        for info in changed {
+            self.emit_peer(info);
+        }
+        self.peers_lost(lost);
+    }
+
+    /// True while beacons from `addr` are ignored after a refused connection.
+    pub(crate) fn refused_recently(&self, addr: SocketAddr) -> bool {
+        self.refused_at
+            .lock()
+            .map(|r| r.get(&addr).is_some_and(|t| t.elapsed() < REFUSED_HOLD))
+            .unwrap_or(false)
+    }
+
     /// A Bluetooth link ended: the peer it served is lost unless IP still reaches it.
     fn on_ble_closed(&self, link: u32) {
         let dropped = match self.routes.lock() {
@@ -1037,6 +1134,8 @@ impl Inner {
             r.touch_lora(radio, node, now);
         }
         match wire {
+            // LoRa neighbours age out on their own; goodbyes aren't worth the airtime.
+            Wire::Bye { .. } => {}
             Wire::Hello(h) => self.on_lora_hello(radio, node, h, now),
             Wire::Env(env) => {
                 let peer = self.routes.lock().ok().and_then(|r| r.lora_peer(radio, node));
@@ -1661,7 +1760,7 @@ impl Inner {
         }
         let now = now_epoch();
         for item in self.store.outbox(64) {
-            if now.saturating_sub(item.timestamp) > MESSAGE_EXPIRY_SECS || item.attempts >= MAX_ATTEMPTS {
+            if now.saturating_sub(item.queued_at) > MESSAGE_EXPIRY_SECS || item.attempts >= MAX_ATTEMPTS {
                 if self.store.set_status(&item.message_id, DeliveryStatus::Failed, None) {
                     self.handler
                         .on_message_status(item.message_id.clone(), DeliveryStatus::Failed);
@@ -1838,6 +1937,7 @@ impl Inner {
                 created: Instant::now(),
                 connected_at: None,
                 tx_task: None,
+                remote_ringing: false,
             });
         }
         self.handler
@@ -1869,6 +1969,12 @@ impl Inner {
             });
             if !proceed || me.send_secure(&peer, &invite).await.is_err() {
                 me.finish_call(Some(session_id), CallState::Ended, EndCause::Failed);
+                return;
+            }
+            // Builds before 0.5.2 never say they ring: the invite reaching them is the best sign.
+            let app = me.routes.lock().ok().and_then(|r| r.info(&peer)).map(|i| i.app_version).unwrap_or_default();
+            if !crate::mesh::sends_ringing(&app) {
+                me.remote_ringing(&peer, session_id);
             }
         });
         Ok(())
@@ -2051,12 +2157,15 @@ impl Inner {
                             created: Instant::now(),
                             connected_at: None,
                             tx_task: None,
+                            remote_ringing: false,
                         });
                         true
                     }
                     _ => false,
                 };
                 if accepted {
+                    // Tells the caller to play its ringback tone.
+                    self.spawn_secure(src.clone(), SecurePayload::Signal(CallSignal::Ringing { session_id }));
                     self.handler
                         .on_call_state_changed(src, CallState::RingingIncoming, mode);
                 } else {
@@ -2087,6 +2196,7 @@ impl Inner {
                     self.handler.on_call_state_changed(src, CallState::Connected, mode);
                 }
             }
+            CallSignal::Ringing { session_id } => self.remote_ringing(&src, session_id),
             CallSignal::Reject { session_id } => {
                 if self.call_matches(&src, session_id) {
                     self.finish_call(Some(session_id), CallState::Rejected, EndCause::Remote);
@@ -2103,6 +2213,25 @@ impl Inner {
                     self.handler.on_remote_ptt(src, talking);
                 }
             }
+        }
+    }
+
+    /// The callee of our outgoing call is ringing: tells the UI once, while still unanswered.
+    fn remote_ringing(&self, peer: &str, sid: u32) {
+        let mode = match self.call.lock() {
+            Ok(mut c) => match c.as_mut() {
+                Some(s)
+                    if s.peer_id == peer && s.session_id == sid && s.phase == Phase::RingingOut && !s.remote_ringing =>
+                {
+                    s.remote_ringing = true;
+                    Some(s.mode)
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(mode) = mode {
+            self.handler.on_call_state_changed(peer.to_string(), CallState::RingingRemote, mode);
         }
     }
 
@@ -2182,6 +2311,10 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
         return;
     };
     let peer = hello.peer_id.clone();
+    // It connected to us, so it listens again.
+    if let Ok(mut r) = inner.refused_at.lock() {
+        r.remove(&SocketAddr::new(addr.ip(), hello.port));
+    }
     inner.on_neighbor_seen(hello.peer_id, hello.name, &hello.meta, &hello.status, addr.ip(), hello.port);
     while let Ok(Some(wire)) = timeout(CONN_IDLE, transport::read_wire(&mut reader)).await {
         match wire {
@@ -2196,6 +2329,8 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
                 inner.handle_envelope(env, Some(peer.clone()));
             }
             Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, &h.meta, &h.status, addr.ip(), h.port),
+            Wire::Bye { peer_id } if peer_id == peer => inner.on_bye(&peer, Some(addr.ip()), None),
+            Wire::Bye { .. } => {}
         }
     }
 }
@@ -2231,6 +2366,12 @@ async fn ble_reader(inner: Arc<Inner>, link: u32, mut rx: mpsc::Receiver<Vec<u8>
                     }
                     peer = Some(h.peer_id.clone());
                     inner.on_ble_hello(link, h);
+                }
+                Ok(Some(Wire::Bye { peer_id })) => {
+                    if peer.as_deref() == Some(peer_id.as_str()) {
+                        inner.on_bye(&peer_id, None, Some(link));
+                        break 'link;
+                    }
                 }
                 Ok(Some(Wire::Env(env))) => {
                     let Some(p) = peer.clone() else { break 'link };

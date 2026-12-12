@@ -150,7 +150,7 @@ pub async fn run(inner: Arc<Inner>) {
             r = socket.recv_from(&mut buf) => {
                 if let Ok((n, src)) = r {
                     if let Ok(b) = rmp_serde::from_slice::<Beacon>(&buf[..n]) {
-                        if b.v == BEACON_VERSION {
+                        if b.v == BEACON_VERSION && !inner.refused_recently(SocketAddr::new(src.ip(), b.port)) {
                             inner.on_neighbor_seen(b.peer_id, b.name, &b.meta, &b.status, src.ip(), b.port);
                         }
                     }

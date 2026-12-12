@@ -86,7 +86,8 @@ struct CallView: View {
         let kind = call.mode == .pushToTalk ? "Walkie-talkie" : "Voice call"
         switch call.state {
         case .ringingIncoming: return "Incoming \(kind.lowercased())…"
-        case .ringingOutgoing: return "Calling… (\(kind.lowercased()))"
+        case .ringingOutgoing: return "Connecting… (\(kind.lowercased()))"
+        case .ringingRemote: return "Ringing… (\(kind.lowercased()))"
         case .connected: return "\(kind) · \(format(model.stats?.durationSecs ?? 0))"
         case .ended, .rejected: return "Call ended"
         }

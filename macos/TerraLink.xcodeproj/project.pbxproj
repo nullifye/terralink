@@ -16,6 +16,7 @@
 		4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */; };
 		42CF90092A76A9C33536A975 /* Updater.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E8BB4A32D02487A770B01E /* Updater.swift */; };
 		49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */; };
+		4E07FFC44414D95F7988973F /* Ringback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32319CC4842A5D7257DCA97B /* Ringback.swift */; };
 		53DA69A3AA655AF91EA95A75 /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 120685FB0C66D825454CA20B /* IOKit.framework */; };
 		6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B77C24A9E07419B17F427520 /* MacAudioEngine.swift */; };
 		6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */; };
@@ -41,6 +42,7 @@
 		120685FB0C66D825454CA20B /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
 		1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageLinks.swift; sourceTree = "<group>"; };
 		2B68ACA6FE6351C83BD52E7B /* LoraRadio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoraRadio.swift; sourceTree = "<group>"; };
+		32319CC4842A5D7257DCA97B /* Ringback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ringback.swift; sourceTree = "<group>"; };
 		3A91661F942FF87AEFAA9C77 /* LongRangeSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LongRangeSettings.swift; sourceTree = "<group>"; };
 		41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		473B395765516A5F62EDED5E /* TerraLink.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TerraLink.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -106,6 +108,7 @@
 				62E811F95447D681DC819D39 /* AppModel.swift */,
 				1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */,
 				E325387BC1A043695C613549 /* Notifier.swift */,
+				32319CC4842A5D7257DCA97B /* Ringback.swift */,
 				783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */,
 				0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */,
 				B0E8BB4A32D02487A770B01E /* Updater.swift */,
@@ -308,6 +311,7 @@
 				6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */,
 				7418A9CBBAB93A9C3331BBD3 /* PeerInfoView.swift in Sources */,
 				49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */,
+				4E07FFC44414D95F7988973F /* Ringback.swift in Sources */,
 				4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */,
 				A0433D643AC53B0D7E603F47 /* TerraLinkApp.swift in Sources */,
 				D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */,
@@ -446,7 +450,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -457,7 +461,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.5.1;
+				MARKETING_VERSION = 0.5.2;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;
 				PRODUCT_NAME = TerraLink;
@@ -475,7 +479,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -487,7 +491,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.5.1;
+				MARKETING_VERSION = 0.5.2;
 				ONLY_ACTIVE_ARCH = NO;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;

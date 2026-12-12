@@ -95,7 +95,7 @@ impl NodeEventHandler for CliHandler {
             CallState::Connected => self.in_call.store(true, Ordering::SeqCst),
             CallState::Ended | CallState::Rejected => self.in_call.store(false, Ordering::SeqCst),
             CallState::RingingIncoming => println!("    type /accept or /reject"),
-            CallState::RingingOutgoing => {}
+            CallState::RingingOutgoing | CallState::RingingRemote => {}
         }
         prompt();
     }

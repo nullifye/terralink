@@ -83,7 +83,8 @@ fun CallScreen(call: ActiveCall) {
         Text(
             when (call.state) {
                 CallState.RINGING_INCOMING -> "Incoming ${kind.lowercase()}…"
-                CallState.RINGING_OUTGOING -> "Calling… (${kind.lowercase()})"
+                CallState.RINGING_OUTGOING -> "Connecting… (${kind.lowercase()})"
+                CallState.RINGING_REMOTE -> "Ringing… (${kind.lowercase()})"
                 CallState.CONNECTED -> "$kind · ${duration(secs)}"
                 else -> "Call ended"
             },
@@ -128,7 +129,8 @@ fun CallScreen(call: ActiveCall) {
                     RoundAction(Icons.Filled.CallEnd, "Decline", tl.red) { NodeRepository.declineCall() }
                     RoundAction(if (isPtt) Icons.Filled.Sensors else Icons.Filled.Call, "Accept", tl.green) { NodeRepository.acceptCall() }
                 }
-                CallState.RINGING_OUTGOING -> RoundAction(Icons.Filled.CallEnd, "Cancel", tl.red) { NodeRepository.hangUp() }
+                CallState.RINGING_OUTGOING, CallState.RINGING_REMOTE ->
+                    RoundAction(Icons.Filled.CallEnd, "Cancel", tl.red) { NodeRepository.hangUp() }
                 CallState.CONNECTED -> {
                     ToggleAction(if (muted) Icons.Filled.MicOff else Icons.Filled.Mic, if (muted) "Muted" else "Mute", muted) {
                         NodeRepository.setMuted(!muted)

@@ -3,6 +3,7 @@ package my.rfhn.app.terralink.core
 import android.content.Context
 import android.util.Log
 import my.rfhn.app.terralink.audio.CallAudio
+import my.rfhn.app.terralink.audio.Ringback
 import my.rfhn.app.terralink.audio.Ringer
 import my.rfhn.app.terralink.net.WifiDirect
 import my.rfhn.app.terralink.service.Notifications
@@ -51,6 +52,7 @@ object NodeRepository {
         private set
     private lateinit var callAudio: CallAudio
     private lateinit var ringer: Ringer
+    private val ringback = Ringback()
 
     private val _running = MutableStateFlow(false)
     val running: StateFlow<Boolean> = _running.asStateFlow()
@@ -326,6 +328,17 @@ object NodeRepository {
         Notifications.cancelMessages(app, channel.key)
     }
 
+    /** Puts a failed direct message back in the queue with a fresh set of attempts. */
+    fun retry(messageId: String) {
+        scope.launch {
+            try {
+                uniffi.terralink_core.retryMessage(messageId)
+            } catch (e: Exception) {
+                _error.value = "Couldn't retry: ${describe(e)}"
+            }
+        }
+    }
+
     fun send(channel: Channel, text: String) {
         val t = text.trim()
         if (t.isEmpty()) return
@@ -483,8 +496,10 @@ object NodeRepository {
 
         override fun onCallStateChanged(peerId: String, state: CallState, mode: CallMode) {
             when (state) {
-                CallState.RINGING_INCOMING, CallState.RINGING_OUTGOING -> {
+                CallState.RINGING_INCOMING, CallState.RINGING_OUTGOING, CallState.RINGING_REMOTE -> {
                     _call.value = ActiveCall(peerId, state, mode)
+                    // The caller hears the other phone ringing.
+                    if (state == CallState.RINGING_REMOTE) ringback.start()
                     if (state == CallState.RINGING_INCOMING) {
                         // On screen: ring in-app. In background: the insistent notification rings.
                         if (uiVisible) ringer.start() else Notifications.showIncomingCall(app, peerName(peerId), mode)
@@ -492,6 +507,7 @@ object NodeRepository {
                 }
                 CallState.CONNECTED -> {
                     ringer.stop()
+                    ringback.stop()
                     _call.value = ActiveCall(peerId, state, mode)
                     Notifications.cancelIncomingCall(app)
                     _muted.value = false
@@ -511,6 +527,7 @@ object NodeRepository {
                 }
                 CallState.ENDED, CallState.REJECTED -> {
                     ringer.stop()
+                    ringback.stop()
                     Notifications.cancelIncomingCall(app)
                     statsJob?.cancel()
                     callAudio.stop()

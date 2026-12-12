@@ -8,6 +8,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import android.content.ClipData
@@ -81,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
+import uniffi.terralink_core.DeliveryStatus
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.CallOutcome
 import uniffi.terralink_core.CallRecord
@@ -309,7 +311,7 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean) {
             }
             if (mine) StatusMark(m.status)
         }
-        // Long-press for the message menu (Copy).
+        // Long-press for the message menu (Retry for a failed message, Copy).
         Box {
             Box(
                 Modifier.widthIn(max = 300.dp).clip(RoundedCornerShape(14.dp))
@@ -330,6 +332,15 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean) {
                 expanded = menu,
                 onDismiss = { menu = false },
                 items = buildList {
+                    // A failed direct message goes back in the queue with a fresh set of attempts.
+                    if (mine && m.status == DeliveryStatus.FAILED && m.recipientId != null) {
+                        add(
+                            IosMenuItem("Retry", icon = Icons.Filled.Refresh) {
+                                menu = false
+                                NodeRepository.retry(m.messageId)
+                            },
+                        )
+                    }
                     add(
                         IosMenuItem("Copy", icon = Icons.Filled.ContentCopy) {
                             menu = false

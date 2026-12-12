@@ -110,7 +110,11 @@ pub struct LinkManager {
     delegate: Mutex<Option<Arc<dyn LinkDelegate>>>,
     ble: Mutex<HashMap<u32, BleLink>>,
     pub radios: lora::Radios,
+    /// Told when a neighbour's TCP port refuses a connection: nothing listens there any more.
+    refused: Arc<std::sync::OnceLock<RefusedSink>>,
 }
+
+pub type RefusedSink = Arc<dyn Fn(SocketAddr) + Send + Sync>;
 
 struct BleLink {
     /// Inbound bytes for the link's reader task.
@@ -129,7 +133,13 @@ impl LinkManager {
             delegate: Mutex::new(None),
             ble: Mutex::new(HashMap::new()),
             radios: lora::Radios::default(),
+            refused: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Where refused connections are reported. Set once, at start.
+    pub fn set_on_refused(&self, sink: RefusedSink) {
+        let _ = self.refused.set(sink);
     }
 
     /// Sends a frame. LoRa gives it `prio` on the air; other links send in order.
@@ -161,7 +171,7 @@ impl LinkManager {
         let (tx, rx) = mpsc::channel(LINK_QUEUE);
         let _ = tx.try_send(frame);
         links.insert(addr, tx);
-        self.rt.spawn(run_link(addr, rx, self.hello.load_full()));
+        self.rt.spawn(run_link(addr, rx, self.hello.load_full(), self.refused.clone()));
     }
 
     /// Sends the full hello. LoRa gets its own slimmer hello from the node instead.
@@ -288,19 +298,73 @@ impl LinkManager {
     }
 }
 
-async fn run_link(addr: SocketAddr, mut rx: mpsc::Receiver<Frame>, hello: Frame) {
-    let Ok(Ok(mut stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
-        return;
-    };
-    let _ = stream.set_nodelay(true);
-    if stream.write_all(&hello).await.is_err() {
-        return;
-    }
-    while let Ok(Some(frame)) = timeout(LINK_IDLE, rx.recv()).await {
-        if stream.write_all(&frame).await.is_err() {
+/// One outbound connection: our hello, then frames in order until idle for LINK_IDLE.
+///
+/// The far end never writes on it, so reading only notices it closing. Its reader keeps a link
+/// open longer than LINK_IDLE, so a close means its app stopped or crashed (or a frame failed):
+/// one reconnect then tells "restarted" from "gone", and a refused connection is reported.
+async fn run_link(
+    addr: SocketAddr,
+    mut rx: mpsc::Receiver<Frame>,
+    hello: Frame,
+    refused: Arc<std::sync::OnceLock<RefusedSink>>,
+) {
+    let Some((mut read, mut write)) = connect(addr, &hello, &refused).await else { return };
+    let mut reconnected: Option<Instant> = None;
+    let mut buf = [0u8; 256];
+    loop {
+        // A frame that couldn't be written: retried once on a fresh connection.
+        let failed = tokio::select! {
+            next = timeout(LINK_IDLE, rx.recv()) => match next {
+                Ok(Some(frame)) => match write.write_all(&frame).await {
+                    Ok(()) => continue,
+                    Err(_) => Some(frame),
+                },
+                _ => return,
+            },
+            n = read.read(&mut buf) => match n {
+                Ok(n) if n > 0 => continue,
+                _ => None,
+            },
+        };
+        // At most one reconnect a minute: a peer that keeps closing on us isn't probed in a loop.
+        if reconnected.is_some_and(|t| t.elapsed() < LINK_IDLE) {
             return;
         }
+        reconnected = Some(Instant::now());
+        let Some((r, w)) = connect(addr, &hello, &refused).await else { return };
+        (read, write) = (r, w);
+        if let Some(frame) = failed {
+            if write.write_all(&frame).await.is_err() {
+                return;
+            }
+        }
     }
+}
+
+/// Connects and sends our hello. A refused connection is reported; a timeout isn't (the
+/// neighbour may only be out of reach for a moment).
+async fn connect(
+    addr: SocketAddr,
+    hello: &Frame,
+    refused: &std::sync::OnceLock<RefusedSink>,
+) -> Option<(tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf)> {
+    let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                if let Some(report) = refused.get() {
+                    report(addr);
+                }
+            }
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let _ = stream.set_nodelay(true);
+    let (read, mut write) = stream.into_split();
+    write.write_all(hello).await.ok()?;
+    Some((read, write))
 }
 
 #[cfg(test)]

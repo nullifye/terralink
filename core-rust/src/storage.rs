@@ -26,6 +26,8 @@ pub struct OutboxItem {
     pub timestamp: u64,
     pub attempts: u32,
     pub last_attempt: u64,
+    /// When it (last) entered the queue: sent, or put back after failing. Expiry counts from here.
+    pub queued_at: u64,
 }
 
 fn status_to_i64(s: DeliveryStatus) -> i64 {
@@ -194,6 +196,15 @@ impl MessageStore {
         )
         .map_err(err)?;
 
+        // v7 migration: when a failed message was put back in the queue (its 24 h start again).
+        let has_retried: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'retried_at'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_retried {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN retried_at INTEGER NOT NULL DEFAULT 0;")
+                .map_err(err)?;
+        }
         // v6 migration: last known battery and ring status of each known peer.
         let has_battery: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'battery'")
@@ -269,7 +280,8 @@ impl MessageStore {
     pub fn outbox(&self, limit: u32) -> Vec<OutboxItem> {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT message_id, recipient_id, sender_name, text, timestamp_epoch, attempts, last_attempt
+            "SELECT message_id, recipient_id, sender_name, text, timestamp_epoch, attempts, last_attempt,
+                    MAX(timestamp_epoch, retried_at)
              FROM messages
              WHERE is_outgoing = 1 AND status IN (0, 1) AND recipient_id IS NOT NULL
              ORDER BY timestamp_epoch ASC LIMIT ?1",
@@ -285,12 +297,26 @@ impl MessageStore {
                 timestamp: r.get::<_, i64>(4)? as u64,
                 attempts: r.get::<_, i64>(5)? as u32,
                 last_attempt: r.get::<_, i64>(6)? as u64,
+                queued_at: r.get::<_, i64>(7)?.max(0) as u64,
             })
         });
         match rows {
             Ok(rows) => rows.flatten().collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Puts a failed outgoing direct message back in the queue with a fresh count and a fresh
+    /// expiry. Returns false when it isn't one.
+    pub fn requeue_failed(&self, message_id: &str, now: u64) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE messages SET status = 0, attempts = 0, last_attempt = 0, retried_at = ?2
+             WHERE message_id = ?1 AND is_outgoing = 1 AND status = 3 AND recipient_id IS NOT NULL",
+            params![message_id, now as i64],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
     pub fn mark_attempt(&self, message_id: &str, now: u64) {
@@ -683,6 +709,26 @@ mod tests {
         assert!(s.outbox(10).is_empty());
         assert_eq!(s.get_message("m1").unwrap().status, DeliveryStatus::Delivered);
         assert_eq!(s.get_history(Some("bob"), 10).len(), 1);
+    }
+
+    #[test]
+    fn failed_messages_go_back_in_the_queue_with_a_fresh_count() {
+        let s = MessageStore::in_memory();
+        s.insert_message(&msg("m1", Some("bob"), true, DeliveryStatus::Pending)).unwrap();
+        s.insert_message(&msg("in", Some("me"), false, DeliveryStatus::Delivered)).unwrap();
+        s.insert_message(&msg("bc", None, true, DeliveryStatus::Sent)).unwrap();
+        s.mark_attempt("m1", 50);
+        // Only a failed outgoing direct message can be retried.
+        assert!(!s.requeue_failed("m1", 100));
+        assert!(s.set_status("m1", DeliveryStatus::Failed, None));
+        assert!(s.outbox(10).is_empty());
+        assert!(!s.requeue_failed("in", 100) && !s.requeue_failed("bc", 100));
+        assert!(s.requeue_failed("m1", 100_000));
+        let o = s.outbox(10);
+        assert_eq!(o.len(), 1);
+        assert_eq!((o[0].attempts, o[0].last_attempt, o[0].timestamp, o[0].queued_at), (0, 0, 1, 100_000));
+        assert_eq!(s.get_message("m1").unwrap().status, DeliveryStatus::Pending);
+        assert!(!s.requeue_failed("m1", 100_001)); // already queued
     }
 
     #[test]

@@ -248,7 +248,10 @@ pub enum CallMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallState {
     RingingIncoming,
+    /// This device is calling; the callee hasn't been reached yet.
     RingingOutgoing,
+    /// The callee's device is ringing.
+    RingingRemote,
     Connected,
     Ended,
     Rejected,
@@ -536,6 +539,11 @@ pub fn network_interfaces() -> Vec<NetInterface> {
 
 pub fn send_direct_message(peer_id: String, text: String) -> Result<String, TerraLinkError> {
     node()?.send_direct_message(&peer_id, &text)
+}
+
+/// Puts a failed direct message back in the queue with a fresh set of attempts.
+pub fn retry_message(message_id: String) -> Result<(), TerraLinkError> {
+    node()?.retry_message(&message_id)
 }
 
 pub fn send_broadcast_message(text: String) -> Result<String, TerraLinkError> {
