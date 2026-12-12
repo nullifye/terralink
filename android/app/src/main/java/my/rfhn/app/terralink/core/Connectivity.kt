@@ -6,7 +6,10 @@ import my.rfhn.app.terralink.net.P2pState
 object Connectivity {
     private val hotspotNames = setOf("ap0", "swlan0", "softap0", "wlan1", "wlan2")
 
-    fun current(p2p: P2pState): ConnectivityInfo {
+    /** Shown when no IP network is up but Bluetooth links can still carry messages. */
+    const val BLUETOOTH_ONLY = "Bluetooth only"
+
+    fun current(p2p: P2pState, bluetooth: Boolean): ConnectivityInfo {
         val ifs = uniffi.terralink_core.networkInterfaces()
         val p2pIf = ifs.firstOrNull { it.name.startsWith("p2p") }
         when (p2p.role) {
@@ -25,6 +28,6 @@ object Connectivity {
         ifs.firstOrNull { !it.name.startsWith("rmnet") && !it.name.startsWith("tun") }?.let {
             return ConnectivityInfo("Local network", it.ipAddress)
         }
-        return ConnectivityInfo("Offline", null)
+        return ConnectivityInfo(if (bluetooth) BLUETOOTH_ONLY else "Offline", null)
     }
 }

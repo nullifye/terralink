@@ -19,6 +19,7 @@
 		6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B77C24A9E07419B17F427520 /* MacAudioEngine.swift */; };
 		6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */; };
 		7418A9CBBAB93A9C3331BBD3 /* PeerInfoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB4B11BFBE5D80ADC8AEDF80 /* PeerInfoView.swift */; };
+		74387E945999CBEF5DE07D0E /* BleLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 484B30123E7B0E89CCE60392 /* BleLinks.swift */; };
 		78EA6FDC2DAAE38BBBA6382C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */; };
 		85A6C1E761156A4A41D9A191 /* MessageLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */; };
 		8F19676EB599635DDCA9D4F9 /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE4F75610BE153C206DCA206 /* MainView.swift */; };
@@ -39,6 +40,7 @@
 		1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageLinks.swift; sourceTree = "<group>"; };
 		41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		473B395765516A5F62EDED5E /* TerraLink.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TerraLink.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		484B30123E7B0E89CCE60392 /* BleLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BleLinks.swift; sourceTree = "<group>"; };
 		59736C7F6D126AF15ABA6676 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		60A82E21D102B0DE85E77A72 /* TerraLink.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TerraLink.entitlements; sourceTree = "<group>"; };
 		62E811F95447D681DC819D39 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -153,6 +155,7 @@
 			isa = PBXGroup;
 			children = (
 				B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */,
+				484B30123E7B0E89CCE60392 /* BleLinks.swift */,
 			);
 			path = BLE;
 			sourceTree = "<group>";
@@ -275,6 +278,7 @@
 			files = (
 				E97B9E0F56268124E7298144 /* AppModel.swift in Sources */,
 				18658C48B18A41AB5A4B9F9A /* BleBeacon.swift in Sources */,
+				74387E945999CBEF5DE07D0E /* BleLinks.swift in Sources */,
 				C449861DAD5772CF412B2358 /* CallView.swift in Sources */,
 				B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */,
 				1CB1477EC796E249FF0F7E35 /* DeviceTelemetry.swift in Sources */,
@@ -426,7 +430,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -437,7 +441,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.4.5;
+				MARKETING_VERSION = 0.4.6;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;
 				PRODUCT_NAME = TerraLink;
@@ -455,7 +459,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -467,7 +471,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.4.5;
+				MARKETING_VERSION = 0.4.6;
 				ONLY_ACTIVE_ARCH = NO;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;

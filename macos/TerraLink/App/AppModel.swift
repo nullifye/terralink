@@ -81,7 +81,9 @@ final class AppModel: ObservableObject {
     @Published var muted = false {
         didSet { setMicMuted(muted: muted) }
     }
-    @Published private(set) var connectivity = Connectivity.current()
+    @Published private(set) var connectivity = Connectivity.current(bluetooth: false)
+    /// Bluetooth is on, so Bluetooth links can carry messages when no IP network is up.
+    private var bluetoothOn = false
     /// Every peer seen before (trusted first, then most recent), including blocked ones.
     @Published private(set) var known: [SavedPeerRecord] = []
     /// Strangers' direct messages arrive as silent requests and their calls are declined.
@@ -209,6 +211,11 @@ final class AppModel: ObservableObject {
                 try? registerExternalPeer(ipAddress: ip, port: port)
             }
             ble.onRssi = { prefix, rssi in updatePeerRssi(peerRef: prefix, rssiDbm: rssi) }
+            ble.onPower = { [weak self] on in
+                self?.bluetoothOn = on
+                self?.refreshNetwork()
+            }
+            setLinkDelegate(delegate: ble.links)
             advertisedMode = nil
             battery = BatteryMonitor { pct, charging in setBatteryStatus(percent: pct, charging: charging) }
             battery?.start()
@@ -257,16 +264,14 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshNetwork() {
-        let c = Connectivity.current()
+        let c = Connectivity.current(bluetooth: bluetoothOn)
         if c != connectivity { connectivity = c }
         if isRunning, c.mode != advertisedMode {
             advertisedMode = c.mode
             setNetworkMode(mode: c.mode)
         }
-        if let id = identity, let ip = c.address {
-            ble.start(advertising: BeaconCodec.encode(ip: ip, port: id.listenPort, peerId: id.peerId), ownPeerId: id.peerId)
-        } else {
-            ble.start(advertising: nil, ownPeerId: identity?.peerId ?? "")
+        if let id = identity {
+            ble.start(ip: c.address, port: id.listenPort, ownPeerId: id.peerId)
         }
     }
 
@@ -505,6 +510,7 @@ func describe(_ error: Error) -> String {
         case .StorageFailure: return "storage failure"
         case .PeerNotFound: return "peer not reachable"
         case .PeerNotDirect: return "voice calls need a direct (1-hop) link"
+        case .VoiceNeedsWifi: return "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
         case .CallInProgress: return "another call is in progress"
         case .NoActiveCall: return "no active call"
         case .InvalidInput: return "invalid input"
@@ -518,7 +524,10 @@ struct Connectivity: Equatable {
     var mode: String
     var address: String?
 
-    static func current() -> Connectivity {
+    /// Shown when no IP network is up but Bluetooth links can still carry messages.
+    static let bluetoothOnly = "Bluetooth only"
+
+    static func current(bluetooth: Bool) -> Connectivity {
         let ifs = networkInterfaces().filter { !$0.name.hasPrefix("utun") && !$0.name.hasPrefix("bridge") }
         func prefixed(_ p: String) -> NetInterface? { ifs.first { $0.ipAddress.hasPrefix(p) } }
         if let i = prefixed("192.168.49.") { return Connectivity(mode: "Wi-Fi Direct", address: i.ipAddress) }
@@ -528,6 +537,6 @@ struct Connectivity: Equatable {
         if let i = ifs.first(where: { $0.name.hasPrefix("en") }) ?? ifs.first {
             return Connectivity(mode: "Local LAN", address: i.ipAddress)
         }
-        return Connectivity(mode: "Offline", address: nil)
+        return Connectivity(mode: bluetooth ? bluetoothOnly : "Offline", address: nil)
     }
 }

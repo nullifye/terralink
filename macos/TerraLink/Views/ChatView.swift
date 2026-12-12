@@ -23,6 +23,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if let p = peer, PeerTelemetry.isBluetooth(p) { BluetoothBanner() }
             if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -83,7 +84,7 @@ struct ChatView: View {
                             HStack(spacing: 6) {
                                 Text(model.peerName(id)).font(.headline)
                                 if let p = peer {
-                                    HopBadge(hops: p.hopCount)
+                                    HopBadge(hops: p.hopCount, bluetooth: PeerTelemetry.isBluetooth(p))
                                     BatteryIndicator(peer: p)
                                     SoundIndicator(peer: p)
                                 }
@@ -103,15 +104,18 @@ struct ChatView: View {
                     PeerInfoView(peerId: id).environmentObject(model)
                 }
                 Spacer()
-                if let p = peer, p.hopCount <= 1 {
+                if let p = peer, PeerTelemetry.isDirect(p) {
+                    let help = PeerTelemetry.canCall(p) ? "" : PeerTelemetry.voiceNeedsWifi
                     Button { model.placeCall(to: id, mode: .fullDuplex) } label: {
                         Label("Call", systemImage: "phone.fill")
                     }
-                    .disabled(model.call != nil)
+                    .disabled(model.call != nil || !PeerTelemetry.canCall(p))
+                    .help(help)
                     Button { model.placeCall(to: id, mode: .pushToTalk) } label: {
                         Label("PTT", systemImage: "dot.radiowaves.left.and.right")
                     }
-                    .disabled(model.call != nil)
+                    .disabled(model.call != nil || !PeerTelemetry.canCall(p))
+                    .help(help)
                 }
             }
         }
@@ -422,5 +426,20 @@ struct GrowingTextView: NSViewRepresentable {
             }
             tv.scrollRangeToVisible(tv.selectedRange())
         }
+    }
+}
+
+/// Shown in a chat whose peer is reached over a Bluetooth link.
+struct BluetoothBanner: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "dot.radiowaves.left.and.right").foregroundColor(PeerTelemetry.bluetoothColor)
+            Text("Bluetooth link: encrypted messages work. \(PeerTelemetry.voiceNeedsWifi).")
+                .font(.callout)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(PeerTelemetry.bluetoothColor.opacity(0.12))
     }
 }

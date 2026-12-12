@@ -129,7 +129,10 @@ object MeshLayout {
         }.ifEmpty { "?" }
 
     fun subtitle(p: PeerInfo): String =
-        if (PeerTelemetry.isDirect(p)) listOfNotNull("Direct", PeerTelemetry.shortDistance(p)).joinToString(" · ")
+        if (PeerTelemetry.isDirect(p)) {
+            val kind = if (PeerTelemetry.isBluetooth(p)) "Bluetooth" else "Direct"
+            listOfNotNull(kind, PeerTelemetry.shortDistance(p)).joinToString(" · ")
+        }
         else "${p.hopCount} hops"
 }
 
@@ -179,7 +182,11 @@ fun MeshMap(
             val a = Math.toRadians(n.angle.toDouble())
             n.peer.peerId to center + Offset((cos(a) * r).toFloat(), (sin(a) * r).toFloat())
         }
-        fun color(p: PeerInfo) = if (PeerTelemetry.isDirect(p)) c.green else c.orange
+        fun color(p: PeerInfo) = when {
+            PeerTelemetry.isBluetooth(p) -> c.indigo
+            PeerTelemetry.isDirect(p) -> c.green
+            else -> c.orange
+        }
 
         Canvas(Modifier.fillMaxSize()) {
             val hair = 1.dp.toPx()
@@ -218,8 +225,10 @@ fun MeshMap(
             // Routes: a dotted line from each peer to the node before it.
             val dash = PathEffect.dashPathEffect(floatArrayOf(4 * hair, 5 * hair))
             for (n in nodes) {
+                // Bluetooth links to this device in indigo.
+                val line = if (PeerTelemetry.isBluetooth(n.peer)) c.indigo.copy(alpha = 0.8f) else c.accent.copy(alpha = 0.55f)
                 drawLine(
-                    c.accent.copy(alpha = 0.55f), n.parentId?.let(pos::get) ?: center, pos.getValue(n.peer.peerId),
+                    line, n.parentId?.let(pos::get) ?: center, pos.getValue(n.peer.peerId),
                     strokeWidth = 2 * hair, pathEffect = dash, cap = StrokeCap.Round,
                 )
             }

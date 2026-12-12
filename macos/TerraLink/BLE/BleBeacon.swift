@@ -1,9 +1,14 @@
 import CoreBluetooth
 import Foundation
+import os
 
-/// Cross-platform BLE beacon used only for out-of-band IP/port exchange.
+private let log = Logger(subsystem: "my.rfhn.app.terralink", category: "ble")
+
+/// Cross-platform BLE beacon: out-of-band IP/port exchange plus the channel for Bluetooth links.
 ///
-/// Payload (11 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4]
+/// Payload (13 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2]
+/// * With no IP the address is 0.0.0.0:0; a PSM of 0 means no Bluetooth links.
+/// * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
 /// * Android advertises it as Service Data on the 16-bit UUID 0x4460.
 /// * macOS cannot advertise service data, so it advertises the Local Name
 ///   "T" + base64url(payload). Both platforms parse both forms.
@@ -11,14 +16,26 @@ enum BeaconCodec {
     static let serviceUUID = CBUUID(string: "4460")
     static let version: UInt8 = 1
 
-    static func encode(ip: String, port: UInt16, peerId: String) -> Data? {
-        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
-        guard parts.count == 4 else { return nil }
+    struct Advert {
+        var ip: String?
+        var port: UInt16
+        var prefix: [UInt8]
+        var psm: UInt16
+    }
+
+    /// Nil when there is nothing to advertise (no IP and no Bluetooth link channel).
+    static func encode(ip: String?, port: UInt16, peerId: String, psm: UInt16) -> Data? {
+        let parts = ip?.split(separator: ".").compactMap { UInt8($0) }
+        let addr = parts?.count == 4 ? parts : nil
+        guard addr != nil || psm != 0 else { return nil }
+        let p: UInt16 = addr == nil ? 0 : port
         var d = Data([version])
-        d.append(contentsOf: parts)
-        d.append(UInt8(port >> 8))
-        d.append(UInt8(port & 0xff))
+        d.append(contentsOf: addr ?? [0, 0, 0, 0])
+        d.append(UInt8(p >> 8))
+        d.append(UInt8(p & 0xff))
         d.append(contentsOf: idPrefix(peerId))
+        d.append(UInt8(psm >> 8))
+        d.append(UInt8(psm & 0xff))
         return d
     }
 
@@ -34,13 +51,19 @@ enum BeaconCodec {
         return out
     }
 
-    static func decode(_ d: Data) -> (ip: String, port: UInt16, prefix: [UInt8])? {
+    static func decode(_ d: Data) -> Advert? {
         let b = [UInt8](d)
         guard b.count >= 11, b[0] == version else { return nil }
-        let ip = "\(b[1]).\(b[2]).\(b[3]).\(b[4])"
         let port = UInt16(b[5]) << 8 | UInt16(b[6])
-        guard port > 0, b[1] != 0 else { return nil }
-        return (ip, port, Array(b[7..<11]))
+        let hasIp = port > 0 && b[1] != 0
+        let psm: UInt16 = b.count >= 13 ? UInt16(b[11]) << 8 | UInt16(b[12]) : 0
+        guard hasIp || psm != 0 else { return nil }
+        return Advert(
+            ip: hasIp ? "\(b[1]).\(b[2]).\(b[3]).\(b[4])" : nil,
+            port: hasIp ? port : 0,
+            prefix: Array(b[7..<11]),
+            psm: psm
+        )
     }
 
     static func localName(for payload: Data) -> String {
@@ -60,45 +83,107 @@ enum BeaconCodec {
     }
 }
 
-final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate {
+final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate, CBPeripheralDelegate {
     var onPeerAddress: ((String, UInt16) -> Void)?
     /// (PeerID prefix as 8 hex chars, RSSI dBm), called on the BLE queue at most once a second per peer.
     var onRssi: ((String, Int16) -> Void)?
+    /// Bluetooth turned on or off; called on the main queue.
+    var onPower: ((Bool) -> Void)?
+    /// Byte pipes for Bluetooth-only messaging; registered with the core as its link delegate.
+    let links = BleLinks()
+
+    /// Retry spacing per peer, and how long the side with the higher PeerID prefix waits so
+    /// that usually only one side dials.
+    private static let retryInterval: TimeInterval = 30
+    private static let deferInterval: TimeInterval = 8
+    private static let connectTimeout: TimeInterval = 15
+    /// When both sides have an IP, Wi-Fi usually connects them within a beacon: give it time.
+    private static let ipGrace: TimeInterval = 10
 
     private let queue = DispatchQueue(label: "terralink.ble", qos: .utility)
     private var central: CBCentralManager?
     private var peripheral: CBPeripheralManager?
     private var advertisement: Data?
+    private var ownPeerId = ""
+    private var ip: String?
+    private var port: UInt16 = 0
+    /// Our published L2CAP channel (0 = none). bluetoothd keeps a published channel across radio
+    /// power cycles and even after the app exits, and has room for only about 20 system-wide, so
+    /// every channel published here must be unpublished: on stop, before republishing, and on quit.
+    private var psm: CBL2CAPPSM = 0
+    private var publishing = false
+    /// True while the radio node runs (start called, stop not yet).
+    private var active = false
+    private var publishFailures = 0
     private var ownPrefix: [UInt8] = []
     private var lastReported: [String: Date] = [:]
     private var lastRssi: [String: Date] = [:]
+    /// PeerID prefix → (first sighting, last attempt).
+    private var sightings: [String: (first: Date, attempt: Date)] = [:]
+    /// Peripherals being dialled or carrying a link, with the PSM to open.
+    private var dialing: [UUID: (peripheral: CBPeripheral, psm: CBL2CAPPSM)] = [:]
+    private var linked: [UUID: CBPeripheral] = [:]
 
-    func start(advertising payload: Data?, ownPeerId: String) {
+    func start(ip: String?, port: UInt16, ownPeerId: String) {
         queue.async {
+            self.ownPeerId = ownPeerId
             self.ownPrefix = BeaconCodec.idPrefix(ownPeerId)
-            let changed = payload != self.advertisement
-            self.advertisement = payload
+            self.ip = ip
+            self.port = port
+            if !self.active {
+                self.active = true
+                self.publishFailures = 0
+            }
             if self.central == nil {
                 self.central = CBCentralManager(delegate: self, queue: self.queue)
                 self.peripheral = CBPeripheralManager(delegate: self, queue: self.queue)
-            } else if changed {
+            } else {
+                if self.central?.state == .poweredOn, self.central?.isScanning == false { self.startScan() }
+                self.ensurePublished()
                 self.applyAdvertising()
             }
         }
     }
 
+    /// Synchronous, so the channel is released even when called as the app quits.
     func stop() {
-        queue.async {
+        queue.sync {
+            self.active = false
             self.central?.stopScan()
             self.peripheral?.stopAdvertising()
+            self.unpublish()
             self.advertisement = nil
+            self.links.closeAll()
+            for p in self.dialing.values.map(\.peripheral) + Array(self.linked.values) {
+                self.central?.cancelPeripheralConnection(p)
+            }
+            self.dialing.removeAll()
+            self.linked.removeAll()
         }
+    }
+
+    /// Releases our channel. Only possible while powered on; otherwise `psm` is kept and released
+    /// at the next power-on.
+    private func unpublish() {
+        guard psm != 0, let p = peripheral, p.state == .poweredOn else { return }
+        p.unpublishL2CAPChannel(psm)
+        log.info("unpublished L2CAP PSM \(self.psm)")
+        psm = 0
+    }
+
+    private func ensurePublished() {
+        guard active, psm == 0, !publishing, let p = peripheral, p.state == .poweredOn else { return }
+        publishing = true
+        p.publishL2CAPChannel(withEncryption: false)
     }
 
     private func applyAdvertising() {
         guard let p = peripheral, p.state == .poweredOn else { return }
+        let payload = BeaconCodec.encode(ip: ip, port: port, peerId: ownPeerId, psm: psm)
+        guard payload != advertisement else { return }
+        advertisement = payload
         p.stopAdvertising()
-        guard let payload = advertisement else { return }
+        guard let payload else { return }
         p.startAdvertising([
             CBAdvertisementDataServiceUUIDsKey: [BeaconCodec.serviceUUID],
             CBAdvertisementDataLocalNameKey: BeaconCodec.localName(for: payload),
@@ -106,15 +191,65 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard central.state == .poweredOn else { return }
-        central.scanForPeripherals(
+        let on = central.state == .poweredOn
+        let callback = onPower
+        DispatchQueue.main.async { callback?(on) }
+        guard on else {
+            // The radio went away with every connection.
+            links.closeAll()
+            dialing.removeAll()
+            linked.removeAll()
+            return
+        }
+        if active { startScan() }
+    }
+
+    private func startScan() {
+        central?.scanForPeripherals(
             withServices: [BeaconCodec.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state == .poweredOn {
+            // A channel from before the power cycle may still be registered: release it first.
+            unpublish()
+            ensurePublished()
+        } else {
+            publishing = false
+            advertisement = nil
+        }
         applyAdvertising()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didPublishL2CAPChannel PSM: CBL2CAPPSM, error: Error?) {
+        publishing = false
+        if let error {
+            publishFailures += 1
+            log.error("publish L2CAP failed (\(self.publishFailures)): \(error.localizedDescription, privacy: .public)")
+            // Retry a few times, slowly: a full channel table frees up only when others release theirs.
+            if publishFailures < 5 {
+                queue.asyncAfter(deadline: .now() + 60) { [weak self] in self?.ensurePublished() }
+            }
+            return
+        }
+        publishFailures = 0
+        // Published after stop() was called: give it straight back.
+        guard active else {
+            peripheral.unpublishL2CAPChannel(PSM)
+            return
+        }
+        psm = PSM
+        log.info("published L2CAP PSM \(PSM)")
+        applyAdvertising()
+    }
+
+    /// A peer opened a Bluetooth link to us.
+    func peripheralManager(_ peripheral: CBPeripheralManager, didOpen channel: CBL2CAPChannel?, error: Error?) {
+        guard let channel, error == nil else { return }
+        log.info("incoming Bluetooth link open")
+        links.register(channel, outgoing: false)
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
@@ -134,10 +269,81 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
             lastRssi[hex] = Date()
             onRssi?(hex, Int16(rssi))
         }
-        let key = "\(beacon.ip):\(beacon.port)"
+        if beacon.psm != 0 {
+            maybeDial(peripheral, prefix: hex, psm: CBL2CAPPSM(beacon.psm), bothHaveIp: beacon.ip != nil && ip != nil)
+        }
+        guard let ip = beacon.ip else { return }
+        let key = "\(ip):\(beacon.port)"
         if let last = lastReported[key], Date().timeIntervalSince(last) < 30 { return }
         lastReported[key] = Date()
         let callback = onPeerAddress
-        DispatchQueue.main.async { callback?(beacon.ip, beacon.port) }
+        let port = beacon.port
+        DispatchQueue.main.async { callback?(ip, port) }
+    }
+
+    // MARK: - Bluetooth links (central side)
+
+    /// Opens a link to an advertising peer when the core wants one (no IP path to it). Dialling out
+    /// works even when our own channel could not be published.
+    private func maybeDial(_ p: CBPeripheral, prefix: String, psm: CBL2CAPPSM, bothHaveIp: Bool) {
+        guard active, dialing[p.identifier] == nil, linked[p.identifier] == nil else { return }
+        let now = Date()
+        var s = sightings[prefix] ?? (first: now, attempt: .distantPast)
+        defer { sightings[prefix] = s }
+        if now.timeIntervalSince(s.attempt) < Self.retryInterval { return }
+        let ownHex = ownPrefix.map { String(format: "%02x", $0) }.joined()
+        if ownHex > prefix, now.timeIntervalSince(s.first) < Self.deferInterval { return }
+        if bothHaveIp, now.timeIntervalSince(s.first) < Self.ipGrace { return }
+        guard linkWanted(idPrefix: prefix) else {
+            // Reachable already: count the peer as new when it is next wanted.
+            s.first = now
+            return
+        }
+        s.attempt = now
+        log.info("dialing \(prefix, privacy: .public) on PSM \(psm)")
+        dialing[p.identifier] = (p, psm)
+        central?.connect(p, options: nil)
+        let id = p.identifier
+        queue.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
+            guard let self, let d = self.dialing.removeValue(forKey: id) else { return }
+            self.central?.cancelPeripheralConnection(d.peripheral)
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard let d = dialing[peripheral.identifier] else {
+            if linked[peripheral.identifier] == nil { central.cancelPeripheralConnection(peripheral) }
+            return
+        }
+        peripheral.delegate = self
+        peripheral.openL2CAPChannel(d.psm)
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        log.info("connect failed: \(error?.localizedDescription ?? "unknown", privacy: .public)")
+        dialing[peripheral.identifier] = nil
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        dialing[peripheral.identifier] = nil
+        linked[peripheral.identifier] = nil
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
+        let id = peripheral.identifier
+        guard dialing.removeValue(forKey: id) != nil else { return }
+        guard let channel, error == nil else {
+            log.info("open L2CAP failed: \(error?.localizedDescription ?? "unknown", privacy: .public)")
+            central?.cancelPeripheralConnection(peripheral)
+            return
+        }
+        log.info("outgoing Bluetooth link open")
+        linked[id] = peripheral
+        links.register(channel, outgoing: true) { [weak self] in
+            self?.queue.async {
+                guard let self, let p = self.linked.removeValue(forKey: id) else { return }
+                self.central?.cancelPeripheralConnection(p)
+            }
+        }
     }
 }

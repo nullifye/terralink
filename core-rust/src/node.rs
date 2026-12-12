@@ -15,14 +15,14 @@ use crate::{
     },
     discovery::{self, now_epoch},
     mesh::{
-        clean_meta, clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, DeviceMeta, Envelope, Hello,
-        PeerStatus, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
+        clean_meta, clean_name, valid_peer_id, Body, BroadcastMsg, CallSignal, DeviceMeta, DirectLink, DirectUpdate,
+        Envelope, Hello, PeerStatus, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
     },
     storage::MessageStore,
     telemetry::safety_number,
-    transport::{self, LinkManager},
+    transport::{self, LinkManager, LinkTarget, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
-    NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, SavedPeerRecord, SoundMode, TerraLinkError,
+    LinkDelegate, NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, SavedPeerRecord, SoundMode, TerraLinkError,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -39,8 +39,8 @@ use tokio::{
     io::BufReader,
     net::{TcpListener, TcpStream, UdpSocket},
     runtime::{Builder, Handle},
-    sync::{broadcast, oneshot, watch, Notify},
-    time::{interval, sleep, timeout, MissedTickBehavior},
+    sync::{broadcast, mpsc, oneshot, watch, Notify},
+    time::{interval, sleep, timeout, timeout_at, MissedTickBehavior},
 };
 use uuid::Uuid;
 
@@ -416,8 +416,8 @@ impl Node {
         }
         inner.refresh_hello();
         let neighbors = inner.routes.lock().map(|r| r.neighbors()).unwrap_or_default();
-        for (_, addr) in neighbors {
-            inner.links.send_hello(addr);
+        for (_, link) in neighbors {
+            inner.links.send_hello(link);
         }
         // Wakes the discovery loop for an immediate beacon with the new name.
         inner.interval_tx.send_modify(|_| {});
@@ -429,8 +429,45 @@ impl Node {
         if port == 0 || ip.is_unspecified() || ip.is_multicast() {
             return Err(TerraLinkError::InvalidInput);
         }
-        self.inner.links.send_hello(SocketAddr::new(ip, port));
+        self.inner.links.send_hello(LinkTarget::Tcp(SocketAddr::new(ip, port)));
         Ok(())
+    }
+
+    pub fn set_link_delegate(&self, delegate: Arc<dyn LinkDelegate>) {
+        self.inner.links.set_delegate(delegate);
+    }
+
+    /// The platform opened a Bluetooth link: the core says hello on it and reads from it.
+    pub fn link_opened(&self, link_id: u32, outgoing: bool) {
+        let inner = &self.inner;
+        // A reused id would break the platform's contract; leave the open link alone.
+        if inner.is_stopped() || inner.links.ble_outgoing(link_id).is_some() {
+            return;
+        }
+        match inner.links.ble_opened(link_id, outgoing) {
+            Some(rx) => {
+                inner.rt.spawn(ble_reader(inner.clone(), link_id, rx));
+            }
+            // Too many links: refuse this one.
+            None => inner.links.refuse_ble(link_id),
+        }
+    }
+
+    pub fn link_data(&self, link_id: u32, data: Vec<u8>) {
+        self.inner.links.ble_data(link_id, data);
+    }
+
+    pub fn link_closed(&self, link_id: u32) {
+        self.inner.links.ble_closed(link_id);
+    }
+
+    /// Whether a Bluetooth link to the device advertising `id_prefix` would help: none is open
+    /// to it, IP doesn't reach it, and there is room for another link.
+    pub fn link_wanted(&self, id_prefix: &str) -> bool {
+        let inner = &self.inner;
+        !inner.is_stopped()
+            && inner.links.ble_count() < MAX_BLE_LINKS
+            && inner.routes.lock().map(|r| r.ble_wanted(id_prefix)).unwrap_or(false)
     }
 
     /// Peers currently reachable, without blocked ones (they stay in the routing table so the mesh
@@ -672,6 +709,7 @@ impl Inner {
     // Neighbours & routing
     // ---------------------------------------------------------------------
 
+    /// A hello (or beacon) arrived over IP.
     pub(crate) fn on_neighbor_seen(
         self: &Arc<Self>,
         peer_id: String,
@@ -684,31 +722,86 @@ impl Inner {
         if peer_id == self.id || !valid_peer_id(&peer_id) || port == 0 {
             return;
         }
-        let addr = SocketAddr::new(ip, port);
-        let (changed, is_new) = match self.routes.lock() {
-            Ok(mut r) => r.upsert_direct(&peer_id, &name, meta, status, addr, Instant::now()),
+        let link = DirectLink::Ip(SocketAddr::new(ip, port));
+        let update = match self.routes.lock() {
+            Ok(mut r) => r.upsert_link(&peer_id, &name, meta, status, link, Instant::now()),
             Err(_) => return,
         };
-        if let Some(info) = changed {
+        self.apply_direct_update(&peer_id, update);
+    }
+
+    /// A hello arrived on Bluetooth link `link`. When two links reach the same peer (both sides
+    /// connected at once), both ends keep the one opened by the lower PeerID.
+    fn on_ble_hello(self: &Arc<Self>, link: u32, h: Hello) {
+        // Bytes still buffered from a link that has since closed.
+        let Some(outgoing) = self.links.ble_outgoing(link) else { return };
+        let peer = h.peer_id;
+        if peer == self.id || !valid_peer_id(&peer) {
+            self.links.close_ble(link);
+            return;
+        }
+        let mut use_link = link;
+        let mut replaced = None;
+        let existing = self.routes.lock().ok().and_then(|r| r.ble_link(&peer));
+        if let Some(other) = existing.filter(|o| *o != link) {
+            let keep_new = if outgoing { self.id < peer } else { peer < self.id };
+            if keep_new {
+                replaced = Some(other);
+            } else {
+                use_link = other;
+            }
+        }
+        let update = match self.routes.lock() {
+            Ok(mut r) => r.upsert_link(&peer, &h.name, &h.meta, &h.status, DirectLink::Ble(use_link), Instant::now()),
+            Err(_) => return,
+        };
+        if use_link != link {
+            self.links.close_ble(link);
+        }
+        if let Some(other) = replaced {
+            self.links.close_ble(other);
+        }
+        self.apply_direct_update(&peer, update);
+    }
+
+    fn apply_direct_update(self: &Arc<Self>, peer_id: &str, update: DirectUpdate) {
+        if let Some(link) = update.close_ble {
+            self.links.close_ble(link);
+        }
+        if let Some(info) = update.info {
             self.emit_peer(info);
         }
-        if is_new {
-            self.send_announce_to(&peer_id);
+        if update.is_new {
+            self.send_announce_to(peer_id);
             self.outbox_kick.notify_one();
         }
     }
 
-    fn send_announce_to(&self, neighbor: &str) {
-        let (peers, addr) = match self.routes.lock() {
-            Ok(r) => (r.announce_for(neighbor), r.direct_addr(neighbor)),
+    /// A Bluetooth link ended: the peer it served is lost unless IP still reaches it.
+    fn on_ble_closed(&self, link: u32) {
+        let dropped = match self.routes.lock() {
+            Ok(mut r) => r.drop_ble(link, Instant::now()),
             Err(_) => return,
         };
-        let Some(addr) = addr else { return };
+        if let Some((_, info, lost)) = dropped {
+            if let Some(info) = info {
+                self.emit_peer(info);
+            }
+            self.peers_lost(lost);
+        }
+    }
+
+    fn send_announce_to(&self, neighbor: &str) {
+        let (peers, link) = match self.routes.lock() {
+            Ok(r) => (r.announce_for(neighbor), r.direct_link(neighbor)),
+            Err(_) => return,
+        };
+        let Some(link) = link else { return };
         let status = Some(self.status());
         let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers, status });
         self.mark_seen(&env.id);
         if let Some(frame) = transport::encode_wire(&Wire::Env(env)) {
-            self.links.send(addr, frame);
+            self.links.send(link, frame);
         }
     }
 
@@ -739,15 +832,15 @@ impl Inner {
         let targets = match self.routes.lock() {
             Ok(r) => match env.dst.as_deref() {
                 Some(d) => match r.next_hop(d) {
-                    Some((hop, addr)) if Some(hop.as_str()) != exclude => vec![addr],
+                    Some((hop, link)) if Some(hop.as_str()) != exclude => vec![link],
                     _ => r.neighbors_except(exclude),
                 },
                 None => r.neighbors_except(exclude),
             },
             Err(_) => return,
         };
-        for addr in targets {
-            self.links.send(addr, frame.clone());
+        for link in targets {
+            self.links.send(link, frame.clone());
         }
     }
 
@@ -1161,22 +1254,18 @@ impl Inner {
     }
 
     fn tick(self: &Arc<Self>) {
-        let lost = match self.routes.lock() {
-            Ok(mut r) => r.prune(Instant::now(), self.peer_timeout()),
+        let (lost, ble_in_use) = match self.routes.lock() {
+            Ok(mut r) => {
+                // IP counts as working while traffic arrives about every beacon.
+                r.set_ip_window(self.peer_timeout() * 2 / 3);
+                (r.prune(Instant::now(), self.peer_timeout()), r.ble_in_use())
+            }
             Err(_) => return,
         };
-        let call_peer = self.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id.clone()));
+        self.peers_lost(lost);
+        // Links of pruned, duplicate or IP-reachable peers, and links that never said hello.
+        self.links.gc_ble(&ble_in_use, HELLO_TIMEOUT);
         let now = now_epoch();
-        for id in lost {
-            if call_peer.as_deref() == Some(id.as_str()) {
-                self.finish_call(None, CallState::Ended, EndCause::Lost);
-            }
-            self.crypto.drop_session(&id);
-            if self.known_written.lock().map(|mut w| w.remove(&id).is_some()).unwrap_or(false) {
-                self.store.touch_known_peer(&id, now);
-            }
-            self.handler.on_peer_lost(id);
-        }
         // Keep last_seen of present peers fresh (at most one write per peer per minute).
         let stale: Vec<String> = self
             .known_written
@@ -1225,6 +1314,24 @@ impl Inner {
         }
     }
 
+    fn peers_lost(&self, lost: Vec<String>) {
+        if lost.is_empty() {
+            return;
+        }
+        let call_peer = self.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id.clone()));
+        let now = now_epoch();
+        for id in lost {
+            if call_peer.as_deref() == Some(id.as_str()) {
+                self.finish_call(None, CallState::Ended, EndCause::Lost);
+            }
+            self.crypto.drop_session(&id);
+            if self.known_written.lock().map(|mut w| w.remove(&id).is_some()).unwrap_or(false) {
+                self.store.touch_known_peer(&id, now);
+            }
+            self.handler.on_peer_lost(id);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Calls
     // ---------------------------------------------------------------------
@@ -1240,6 +1347,9 @@ impl Inner {
             let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             match r.direct_addr(peer_id) {
                 Some(a) => a,
+                None if matches!(r.direct_link(peer_id), Some(LinkTarget::Ble(_))) => {
+                    return Err(TerraLinkError::VoiceNeedsWifi)
+                }
                 None if r.contains(peer_id) => return Err(TerraLinkError::PeerNotDirect),
                 None => return Err(TerraLinkError::PeerNotFound),
             }
@@ -1615,13 +1725,62 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
                     continue;
                 }
                 if let Ok(mut r) = inner.routes.lock() {
-                    r.touch_direct(&peer, Instant::now());
+                    r.touch_direct(&peer, true, Instant::now());
                 }
                 inner.handle_envelope(env, Some(peer.clone()));
             }
             Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, &h.meta, &h.status, addr.ip(), h.port),
         }
     }
+}
+
+/// Reads one Bluetooth link: bytes arrive from the platform, frames go through the same path as
+/// TCP. The link must say hello within HELLO_TIMEOUT; a bad frame closes it.
+async fn ble_reader(inner: Arc<Inner>, link: u32, mut rx: mpsc::Receiver<Vec<u8>>) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut peer: Option<String> = None;
+    let hello_by = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    'link: loop {
+        let chunk = if peer.is_none() {
+            match timeout_at(hello_by, rx.recv()).await {
+                Ok(c) => c,
+                Err(_) => break,
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(chunk) = chunk else { break };
+        if inner.links.ble_outgoing(link).is_none() {
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+        loop {
+            match transport::take_frame(&mut buf) {
+                Ok(None) => break,
+                Err(()) => break 'link,
+                Ok(Some(Wire::Hello(h))) => {
+                    // A link serves the peer that first said hello on it.
+                    if peer.as_deref().is_some_and(|p| p != h.peer_id) {
+                        continue;
+                    }
+                    peer = Some(h.peer_id.clone());
+                    inner.on_ble_hello(link, h);
+                }
+                Ok(Some(Wire::Env(env))) => {
+                    let Some(p) = peer.clone() else { break 'link };
+                    if !inner.guard.allow_link(&p, inner.now_ms()) {
+                        continue;
+                    }
+                    if let Ok(mut r) = inner.routes.lock() {
+                        r.touch_direct(&p, false, Instant::now());
+                    }
+                    inner.handle_envelope(env, Some(p));
+                }
+            }
+        }
+    }
+    inner.links.close_ble(link);
+    inner.on_ble_closed(link);
 }
 
 async fn maintenance_loop(inner: Arc<Inner>) {

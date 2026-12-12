@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -96,6 +97,22 @@ private fun chatSubtitle(p: uniffi.terralink_core.PeerInfo): String {
     return listOfNotNull("E2EE", device.ifBlank { null }, dist).joinToString(" · ")
 }
 
+/** Shown in a chat whose peer is reached over a Bluetooth link. */
+@Composable
+private fun BluetoothBanner() {
+    Row(
+        Modifier.fillMaxWidth().background(tl.indigo.copy(alpha = 0.12f)).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Bluetooth, null, tint = tl.indigo, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "Bluetooth link: encrypted messages work. ${PeerTelemetry.VOICE_NEEDS_WIFI}.",
+            color = tl.text, fontSize = 13.sp,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(channel: Channel, onBack: () -> Unit) {
@@ -118,7 +135,8 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
 
     val peerId = (channel as? Channel.Peer)?.peerId
     val peer = peerId?.let { peers[it] }
-    val direct = peer != null && peer.hopCount.toInt() <= 1
+    val direct = peer != null && PeerTelemetry.canCall(peer)
+    val bluetooth = peer != null && PeerTelemetry.isBluetooth(peer)
     var showInfo by rememberSaveable(channel.key) { mutableStateOf(false) }
     if (showInfo && peerId != null) PeerInfoSheet(peerId) { showInfo = false }
 
@@ -158,7 +176,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                     )
                                     if (peer != null) {
                                         Spacer(Modifier.width(6.dp))
-                                        HopBadge(peer.hopCount.toInt())
+                                        HopBadge(peer.hopCount.toInt(), bluetooth)
                                         Spacer(Modifier.width(6.dp))
                                         BatteryIndicator(peer)
                                         Spacer(Modifier.width(4.dp))
@@ -194,6 +212,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                     },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
+                if (bluetooth) BluetoothBanner()
                 if (peerId != null) ChatTrustBanner(peerId)
             }
         },

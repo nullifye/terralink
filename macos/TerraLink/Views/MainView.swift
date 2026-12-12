@@ -75,7 +75,8 @@ struct ConnectivityBadge: View {
     var body: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(connectivity.address == nil ? Color.orange : Color.green)
+                .fill(connectivity.address != nil ? Color.green
+                      : connectivity.mode == Connectivity.bluetoothOnly ? PeerTelemetry.bluetoothColor : Color.orange)
                 .frame(width: 8, height: 8)
             Text(connectivity.mode).font(.callout.weight(.semibold))
             if let ip = connectivity.address {
@@ -215,12 +216,14 @@ struct RadarSidebar: View {
 
 struct HopBadge: View {
     let hops: UInt8
+    /// Direct over a Bluetooth link.
+    var bluetooth = false
     /// Solid style for rows drawn on a selection highlight, where the tinted style disappears.
     var solid = false
 
     var body: some View {
-        let color = hops <= 1 ? Color.green : Color.orange
-        Text(hops <= 1 ? "Direct" : "\(hops) Hops")
+        let color = hops > 1 ? Color.orange : bluetooth ? PeerTelemetry.bluetoothColor : Color.green
+        Text(hops > 1 ? "\(hops) Hops" : bluetooth ? "Bluetooth" : "Direct")
             .modifier(BadgeText())
             .background(solid ? color : color.opacity(0.2))
             .foregroundColor(solid ? .white : color)
@@ -253,7 +256,8 @@ struct PeerRow: View {
 
     /// "realme · Android 16 · ~3 m" (falls back to the address for peers on older versions).
     private var subtitle: String {
-        let place = peer.hopCount <= 1 ? (PeerTelemetry.shortDistance(peer) ?? peer.ipAddress) : "via mesh relay"
+        let place = PeerTelemetry.isBluetooth(peer) ? (PeerTelemetry.shortDistance(peer) ?? "Bluetooth link")
+            : peer.hopCount <= 1 ? (PeerTelemetry.shortDistance(peer) ?? peer.ipAddress) : "via mesh relay"
         return [PeerTelemetry.deviceLabel(peer), place].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -261,7 +265,7 @@ struct PeerRow: View {
         HStack(spacing: 8) {
             Image(systemName: peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
                 // .primary follows the selection highlight (white on blue, dark on grey).
-                .foregroundColor(selected ? .primary : (peer.hopCount <= 1 ? .green : .orange))
+                .foregroundColor(selected ? .primary : MeshLayout.color(peer))
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -272,7 +276,7 @@ struct PeerRow: View {
                             .foregroundColor(selected ? .primary : .green)
                             .help("Trusted peer")
                     }
-                    HopBadge(hops: peer.hopCount, solid: selected)
+                    HopBadge(hops: peer.hopCount, bluetooth: PeerTelemetry.isBluetooth(peer), solid: selected)
                     BatteryIndicator(peer: peer, onHighlight: selected)
                     SoundIndicator(peer: peer, onHighlight: selected)
                 }
@@ -302,8 +306,9 @@ struct PeerRow: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .disabled(peer.hopCount > 1 || model.call != nil)
-            .help(peer.hopCount > 1 ? "Voice calls need a direct link" : "Call")
+            .disabled(!PeerTelemetry.canCall(peer) || model.call != nil)
+            .help(PeerTelemetry.isBluetooth(peer) ? PeerTelemetry.voiceNeedsWifi
+                  : peer.hopCount > 1 ? "Voice calls need a direct link" : "Call")
         }
         .padding(.vertical, 3)
     }

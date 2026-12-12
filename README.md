@@ -17,7 +17,7 @@ macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
 | Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”), routed handshakes, encrypted delivery receipts, store-and-forward outbox with retry/back-off |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
-| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; raw UDP for voice |
+| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; raw UDP for voice |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast; BLE beacon for out-of-band IP/port exchange; manual “connect by address” |
 | Voice | Opus 16 kHz / 20 ms / ~16–20 kbps with in-band FEC; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
 | Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered / Failed) |
@@ -110,7 +110,27 @@ publishes the release, and the apps find it on their next check.
   Another Android phone can also use *Find hosts* to join over Wi-Fi Direct.
 - **Discovery blocked** (client isolation, filtered multicast): use **+ / Connect by address** with the peer’s IP
   and port 45001.
-- Voice calls need a direct (1-hop) link. Text messages travel up to 5 hops.
+- **No Wi-Fi at all, Bluetooth on:** messages still work over Bluetooth links (see below).
+- Voice calls need a direct (1-hop) IP link. Text messages travel up to 5 hops.
+
+## Bluetooth-only mode
+
+When no router, hotspot or Wi-Fi Direct group connects two devices but both have Bluetooth on, TerraLink links them
+over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers carry an indigo **Bluetooth** badge.
+
+- **What works:** end-to-end encrypted 1:1 chat with delivery ticks, the Emergency Channel, and multi-hop relay. A
+  Bluetooth hop and a Wi-Fi hop mix freely on one route, so a phone with only Bluetooth can reach the whole Wi-Fi mesh
+  through a neighbour.
+- **What doesn't:** voice calls and walkie-talkie. Their buttons are disabled with *Voice calls need Wi-Fi, a
+  hotspot or Wi-Fi Direct*.
+- **Fallback only:** a Bluetooth link opens only when IP doesn't reach the peer, and closes as soon as Wi-Fi does.
+  Up to 6 links at a time.
+- **No pairing:** links are BLE L2CAP channels (connection-oriented, unencrypted at the Bluetooth layer; the Noise
+  session encrypts everything). Each device advertises its channel number (PSM) in the BLE beacon, which grew from 11
+  to 13 bytes. Builds before 0.4.6 ignore the extra bytes, so they still exchange addresses but can't form links.
+- **Platforms:** Android 10 or later and macOS 12 or later. Android 8 and 9 stay Wi-Fi only.
+- The platform only moves bytes. Framing, identification, spam limits, encryption, routing and the outbox are the same
+  Rust code as over TCP.
 
 ## Mesh map
 
@@ -214,6 +234,7 @@ SwiftUI), not the Rust core. The PRD's fallback (XML Views on Android) is the ne
 
 - **mDNS/DNS-SD deferred.** The custom multicast beacon, subnet broadcast and BLE exchange cover discovery.
 - **TCP instead of QUIC** for the reliable channel (the PRD allows either; TCP is lighter).
-- **BLE exchanges IP/port only.** There is no GATT text transport.
+- **Bluetooth uses BLE L2CAP, not Classic RFCOMM.** Classic needs MAC addresses that neither Android 6+ nor macOS
+  expose, and usually pairing. L2CAP channels connect straight from a BLE scan.
 - **Voice is direct-link only** (no multi-hop voice) and 1:1 (no group calls).
 - Android uses a Wi-Fi Direct **group** (legacy-client compatible) instead of `LocalOnlyHotspot`, so Macs can join.

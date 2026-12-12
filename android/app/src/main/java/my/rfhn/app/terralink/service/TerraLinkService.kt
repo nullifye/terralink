@@ -13,6 +13,7 @@ import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import my.rfhn.app.terralink.ble.BleBeacon
+import my.rfhn.app.terralink.ble.BleLinks
 import my.rfhn.app.terralink.core.BatteryMonitor
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.SoundMonitor
@@ -38,6 +39,7 @@ class TerraLinkService : Service() {
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var ble: BleBeacon? = null
+    private var links: BleLinks? = null
     private var battery: BatteryMonitor? = null
     private var sound: SoundMonitor? = null
     private var jobs = mutableListOf<Job>()
@@ -57,11 +59,20 @@ class TerraLinkService : Service() {
             stopSelf()
             return
         }
+        // Bluetooth-only messaging (Android 10+): L2CAP links when no IP path reaches a peer.
+        links = if (BleLinks.supported) BleLinks(this) { psm -> ble?.setPsm(psm) } else null
+        links?.let { uniffi.terralink_core.setLinkDelegate(it) }
         ble = BleBeacon(
             this,
             onAddress = { ip, port -> NodeRepository.addPeer(ip, port.toUShort()) },
             onRssi = { prefix, rssi -> NodeRepository.updateRssi(prefix, rssi) },
+            onLinkCandidate = { prefix, device, psm, bothIp -> links?.onSighting(prefix, device, psm, bothIp) },
+            onBluetoothState = { on ->
+                if (on) links?.start() else links?.stop()
+                NodeRepository.refreshConnectivity()
+            },
         )
+        links?.start()
         battery = BatteryMonitor(this, NodeRepository::setBattery).also { it.start() }
         sound = SoundMonitor(this, NodeRepository::setSound).also { it.start() }
 
@@ -77,7 +88,10 @@ class TerraLinkService : Service() {
                 }
                 promote(withMic, text)
                 val id = NodeRepository.identity.value
-                if (id != null) ble?.update(conn.address, id.listenPort.toInt(), id.peerId)
+                if (id != null) {
+                    links?.ownPrefix = id.peerId.take(8)
+                    ble?.update(conn.address, id.listenPort.toInt(), id.peerId)
+                }
             }
         }
     }
@@ -96,6 +110,7 @@ class TerraLinkService : Service() {
     override fun onDestroy() {
         jobs.forEach { it.cancel() }
         ble?.stop()
+        links?.shutdown()
         battery?.stop()
         sound?.stop()
         NodeRepository.stopNode()

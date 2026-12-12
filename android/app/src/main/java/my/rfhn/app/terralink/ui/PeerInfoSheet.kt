@@ -91,7 +91,7 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                 }
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (peer != null) HopBadge(peer.hopCount.toInt()) else Capsule("Out of range", tl.secondary, tl.secondary.copy(alpha = 0.16f))
+                    if (peer != null) HopBadge(peer.hopCount.toInt(), PeerTelemetry.isBluetooth(peer)) else Capsule("Out of range", tl.secondary, tl.secondary.copy(alpha = 0.16f))
                     if (peer != null) BatteryIndicator(peer)
                     if (peer != null) SoundIndicator(peer)
                 }
@@ -131,7 +131,8 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                 GroupCard {
                     InfoRow(
                         "Route",
-                        if (PeerTelemetry.isDirect(peer)) "Direct P2P" + (if (peer.ipAddress.isNotBlank()) " · ${peer.ipAddress}:${peer.port}" else "")
+                        if (PeerTelemetry.isBluetooth(peer)) "Bluetooth link · voice needs Wi-Fi"
+                        else if (PeerTelemetry.isDirect(peer)) "Direct P2P" + (if (peer.ipAddress.isNotBlank()) " · ${peer.ipAddress}:${peer.port}" else "")
                         else "Via mesh · ${peer.hopCount} hops",
                     )
                     RowDivider(16.dp)

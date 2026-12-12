@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, Node, NodeConfig, NodeEventHandler, PeerInfo,
-    SoundMode, FRAME_SAMPLES,
+    CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, LinkDelegate, LinkKind, Node, NodeConfig,
+    NodeEventHandler, PeerInfo, SoundMode, TerraLinkError, FRAME_SAMPLES,
 };
 
 #[derive(Default)]
@@ -425,5 +425,239 @@ fn trusted_only_requests_calls_and_rate_limit() {
     d.start_call(b.peer_id(), CallMode::FullDuplex).unwrap();
     wait_until("B rings for trusted D", Duration::from_secs(10), || {
         rb.calls.lock().unwrap().iter().any(|(p, s)| p == d.peer_id() && *s == CallState::RingingIncoming)
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Bluetooth links over an in-memory radio
+// ---------------------------------------------------------------------------
+
+enum RadioEvent {
+    Data(usize, u32, Vec<u8>),
+    Closed(usize, u32),
+}
+
+/// Pipes link bytes between nodes on a pump thread, as a platform's L2CAP driver would.
+struct Radio {
+    nodes: Mutex<Vec<Arc<Node>>>,
+    /// (node, link) → the other end.
+    ends: Mutex<std::collections::HashMap<(usize, u32), (usize, u32)>>,
+    tx: Mutex<std::sync::mpsc::Sender<RadioEvent>>,
+    /// Held while a link's two ends open, so no bytes arrive at an end not yet open.
+    pump: Mutex<()>,
+}
+
+impl Radio {
+    fn new() -> Arc<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<RadioEvent>();
+        let radio = Arc::new(Self {
+            nodes: Mutex::new(Vec::new()),
+            ends: Mutex::default(),
+            tx: Mutex::new(tx),
+            pump: Mutex::new(()),
+        });
+        let weak = Arc::downgrade(&radio);
+        thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                let Some(radio) = weak.upgrade() else { return };
+                let _pump = radio.pump.lock().unwrap();
+                let nodes = radio.nodes.lock().unwrap().clone();
+                match ev {
+                    RadioEvent::Data(n, link, data) => nodes[n].link_data(link, data),
+                    RadioEvent::Closed(n, link) => nodes[n].link_closed(link),
+                }
+            }
+        });
+        radio
+    }
+
+    fn add(self: &Arc<Self>, node: Node) -> Arc<Node> {
+        let node = Arc::new(node);
+        let mut nodes = self.nodes.lock().unwrap();
+        node.set_link_delegate(Arc::new(FakeBle { me: nodes.len(), radio: self.clone() }));
+        nodes.push(node.clone());
+        node
+    }
+
+    /// Node `from` opens link `link` to node `to` (both ends use the same id).
+    fn connect(&self, from: usize, to: usize, link: u32) {
+        {
+            let mut ends = self.ends.lock().unwrap();
+            ends.insert((from, link), (to, link));
+            ends.insert((to, link), (from, link));
+        }
+        let nodes = self.nodes.lock().unwrap().clone();
+        let _pump = self.pump.lock().unwrap();
+        nodes[from].link_opened(link, true);
+        nodes[to].link_opened(link, false);
+    }
+
+    fn open_links(&self) -> usize {
+        self.ends.lock().unwrap().len() / 2
+    }
+}
+
+struct FakeBle {
+    me: usize,
+    radio: Arc<Radio>,
+}
+
+impl LinkDelegate for FakeBle {
+    fn send_frame(&self, link_id: u32, data: Vec<u8>) -> bool {
+        let to = self.radio.ends.lock().unwrap().get(&(self.me, link_id)).copied();
+        match to {
+            Some((n, l)) => self.radio.tx.lock().unwrap().send(RadioEvent::Data(n, l, data)).is_ok(),
+            None => false,
+        }
+    }
+    fn close_link(&self, link_id: u32) {
+        let mut ends = self.radio.ends.lock().unwrap();
+        if let Some((n, l)) = ends.remove(&(self.me, link_id)) {
+            ends.remove(&(n, l));
+            let _ = self.radio.tx.lock().unwrap().send(RadioEvent::Closed(n, l));
+        }
+    }
+}
+
+fn peer_kind(node: &Node, id: &str) -> Option<(u8, LinkKind)> {
+    node.list_peers().into_iter().find(|p| p.peer_id == id).map(|p| (p.hop_count, p.link_kind))
+}
+
+#[test]
+fn bluetooth_link_carries_chat_relay_and_hands_over_to_ip() {
+    let radio = Radio::new();
+    let (a, ra) = start("BtAlpha");
+    let (b, rb) = start("BtBravo");
+    let (c, rc) = start("BtCharlie");
+    let (a, b) = (radio.add(a), radio.add(b));
+    // A — B over Bluetooth only; B — C over TCP.
+    assert!(a.link_wanted(&b.peer_id()[..8]));
+    radio.connect(0, 1, 1);
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+
+    wait_until("A sees B over Bluetooth", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Bluetooth))
+    });
+    let info = a.list_peers().into_iter().find(|p| p.peer_id == b.peer_id()).unwrap();
+    assert_eq!((info.ip_address.as_str(), info.port), ("", 0));
+    assert!(!a.link_wanted(&b.peer_id()[..8]), "already linked");
+    wait_until("A sees C through B", Duration::from_secs(10), || {
+        peer_kind(&a, c.peer_id()) == Some((2, LinkKind::Relayed))
+    });
+
+    // E2EE DM across the Bluetooth hop and a TCP hop, with its receipt.
+    let id = a.send_direct_message(c.peer_id(), "over bluetooth then wifi").unwrap();
+    wait_until("C receives DM", Duration::from_secs(10), || {
+        rc.messages.lock().unwrap().iter().any(|m| m.message_id == id && m.hops == 2)
+    });
+    wait_until("A gets Delivered", Duration::from_secs(10), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &id && *s == DeliveryStatus::Delivered)
+    });
+    let bid = c.send_broadcast_message("EMERGENCY over bluetooth").unwrap();
+    wait_until("A receives broadcast", Duration::from_secs(10), || {
+        ra.messages.lock().unwrap().iter().any(|m| m.message_id == bid)
+    });
+    assert!(rb.messages.lock().unwrap().iter().any(|m| m.message_id == bid));
+
+    // Voice stays on IP.
+    assert_eq!(a.start_call(b.peer_id(), CallMode::FullDuplex), Err(TerraLinkError::VoiceNeedsWifi));
+
+    // IP reaches B: the Bluetooth link closes and B stays reachable over IP.
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("Bluetooth link closed", Duration::from_secs(10), || radio.open_links() == 0);
+    wait_until("A reaches B over IP", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Ip))
+    });
+    assert!(!a.link_wanted(&b.peer_id()[..8]), "IP works");
+}
+
+#[test]
+fn bluetooth_duplicate_links_settle_on_one_and_drops_lose_the_peer() {
+    let radio = Radio::new();
+    let (a, _) = start("DupAlpha");
+    let (b, _) = start("DupBravo");
+    let (a, b) = (radio.add(a), radio.add(b));
+    // Both sides connect at once.
+    radio.connect(0, 1, 10);
+    radio.connect(1, 0, 20);
+    wait_until("both see each other", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Bluetooth))
+            && peer_kind(&b, a.peer_id()) == Some((1, LinkKind::Bluetooth))
+    });
+    wait_until("one link left", Duration::from_secs(10), || radio.open_links() == 1);
+    // The one opened by the lower PeerID survives.
+    let kept = if a.peer_id() < b.peer_id() { 10 } else { 20 };
+    assert!(radio.ends.lock().unwrap().contains_key(&(0, kept)));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(peer_kind(&a, b.peer_id()), Some((1, LinkKind::Bluetooth)));
+
+    // Out of range: the radio drops the link on both ends.
+    let ends: Vec<(usize, u32)> = radio.ends.lock().unwrap().drain().map(|(k, _)| k).collect();
+    let nodes = radio.nodes.lock().unwrap().clone();
+    for (n, link) in ends {
+        nodes[n].link_closed(link);
+    }
+    wait_until("peers lost", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()).is_none() && peer_kind(&b, a.peer_id()).is_none()
+    });
+    assert!(a.link_wanted(&b.peer_id()[..8]));
+}
+
+#[test]
+fn messages_hop_across_a_bluetooth_only_chain() {
+    let radio = Radio::new();
+    let (a, ra) = start("ChainAlpha");
+    let (b, rb) = start("ChainBravo");
+    let (c, rc) = start("ChainCharlie");
+    let (a, b, c) = (radio.add(a), radio.add(b), radio.add(c));
+    // A — B — C, every hop over Bluetooth; A and C are out of each other's range.
+    radio.connect(0, 1, 1);
+    radio.connect(1, 2, 2);
+
+    wait_until("A sees C two Bluetooth hops away", Duration::from_secs(15), || {
+        peer_kind(&a, c.peer_id()) == Some((2, LinkKind::Relayed))
+    });
+    assert_eq!(peer_kind(&a, b.peer_id()), Some((1, LinkKind::Bluetooth)));
+    assert_eq!(peer_kind(&c, b.peer_id()), Some((1, LinkKind::Bluetooth)));
+    let route = a.list_peers().into_iter().find(|p| p.peer_id == c.peer_id()).unwrap();
+    assert_eq!(route.route_parent, b.peer_id());
+
+    // E2EE DM across both hops, with its delivery receipt coming back the same way.
+    let id = a.send_direct_message(c.peer_id(), "two hops, no wifi").unwrap();
+    wait_until("C receives DM", Duration::from_secs(15), || {
+        rc.messages.lock().unwrap().iter().any(|m| m.message_id == id && m.hops == 2 && !m.is_outgoing)
+    });
+    wait_until("A gets Delivered", Duration::from_secs(15), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &id && *s == DeliveryStatus::Delivered)
+    });
+    // B relayed it but cannot read it.
+    assert!(rb.messages.lock().unwrap().iter().all(|m| m.message_id != id));
+
+    // A broadcast from the far end reaches everyone once.
+    let bid = c.send_broadcast_message("EMERGENCY down the chain").unwrap();
+    wait_until("A receives broadcast", Duration::from_secs(15), || {
+        ra.messages.lock().unwrap().iter().any(|m| m.message_id == bid)
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(ra.messages.lock().unwrap().iter().filter(|m| m.message_id == bid).count(), 1);
+    assert_eq!(rb.messages.lock().unwrap().iter().filter(|m| m.message_id == bid).count(), 1);
+
+    // Voice can't use a relayed route, nor a Bluetooth hop.
+    assert!(a.start_call(c.peer_id(), CallMode::FullDuplex).is_err());
+
+    // The middle device leaves: C is lost to A along with B.
+    let ends: Vec<(usize, u32)> =
+        radio.ends.lock().unwrap().keys().copied().filter(|(n, _)| *n == 1).collect();
+    let nodes = radio.nodes.lock().unwrap().clone();
+    for (n, link) in ends {
+        let peer_end = radio.ends.lock().unwrap().remove(&(n, link));
+        if let Some((pn, pl)) = peer_end {
+            radio.ends.lock().unwrap().remove(&(pn, pl));
+            nodes[pn].link_closed(pl);
+        }
+        nodes[n].link_closed(link);
+    }
+    wait_until("A loses B and C", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()).is_none() && peer_kind(&a, c.peer_id()).is_none()
     });
 }

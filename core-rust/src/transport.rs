@@ -1,11 +1,13 @@
-//! Length-prefixed MessagePack framing over pooled, persistent TCP links.
+//! Length-prefixed MessagePack framing over pooled, persistent links: TCP, which the core runs
+//! itself, and Bluetooth (BLE L2CAP) channels, which the platform runs and feeds bytes through
+//! a `LinkDelegate`.
 
-use crate::mesh::Wire;
+use crate::{mesh::Wire, LinkDelegate};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -19,8 +21,39 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const LINK_IDLE: Duration = Duration::from_secs(60);
 const LINK_QUEUE: usize = 256;
+/// Most Bluetooth links open at once (phones manage about 7 BLE connections in total).
+pub const MAX_BLE_LINKS: usize = 6;
+/// Inbound chunks queued per Bluetooth link before the link is dropped as overloaded.
+const BLE_INBOUND_QUEUE: usize = 256;
 
 pub type Frame = Arc<Vec<u8>>;
+
+/// Where a frame for a direct neighbour goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinkTarget {
+    /// The neighbour's TCP listen address.
+    Tcp(SocketAddr),
+    /// A platform Bluetooth link, by the id the platform gave it.
+    Ble(u32),
+}
+
+/// Pulls one complete frame off the front of `buf`. `Ok(None)`: more bytes needed;
+/// `Err`: a bad length or undecodable frame, so the stream can't be trusted any more.
+pub fn take_frame(buf: &mut Vec<u8>) -> Result<Option<Wire>, ()> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err(());
+    }
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    let wire = rmp_serde::from_slice(&buf[4..4 + len]).map_err(|_| ())?;
+    buf.drain(..4 + len);
+    Ok(Some(wire))
+}
 
 pub fn encode_wire(w: &Wire) -> Option<Frame> {
     let body = rmp_serde::to_vec(w).ok()?;
@@ -48,11 +81,24 @@ pub async fn read_wire<R: AsyncRead + Unpin>(r: &mut R) -> Option<Wire> {
 /// One outbound writer task per remote listen address. Sending never blocks the
 /// caller: frames are queued and written by the link task; if the queue is full the
 /// frame is dropped (reliable traffic is retried end-to-end by the outbox).
+///
+/// Bluetooth links are full duplex and owned by the platform: frames go out through the
+/// delegate (which only enqueues), and inbound bytes are queued to one reader task per link.
 pub struct LinkManager {
     rt: Handle,
     /// Hello frame sent first on every new link; swapped when the display name changes.
     hello: arc_swap::ArcSwap<Vec<u8>>,
     links: Mutex<HashMap<SocketAddr, mpsc::Sender<Frame>>>,
+    delegate: Mutex<Option<Arc<dyn LinkDelegate>>>,
+    ble: Mutex<HashMap<u32, BleLink>>,
+}
+
+struct BleLink {
+    /// Inbound bytes for the link's reader task.
+    tx: mpsc::Sender<Vec<u8>>,
+    /// True when this device opened the link.
+    outgoing: bool,
+    opened: Instant,
 }
 
 impl LinkManager {
@@ -61,10 +107,19 @@ impl LinkManager {
             rt,
             hello: arc_swap::ArcSwap::new(hello),
             links: Mutex::new(HashMap::new()),
+            delegate: Mutex::new(None),
+            ble: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn send(&self, addr: SocketAddr, frame: Frame) {
+    pub fn send(&self, target: LinkTarget, frame: Frame) {
+        match target {
+            LinkTarget::Tcp(addr) => self.send_tcp(addr, frame),
+            LinkTarget::Ble(id) => self.send_ble(id, &frame),
+        }
+    }
+
+    fn send_tcp(&self, addr: SocketAddr, frame: Frame) {
         let Ok(mut links) = self.links.lock() else { return };
         let mut frame = frame;
         if let Some(tx) = links.get(&addr) {
@@ -82,8 +137,104 @@ impl LinkManager {
         self.rt.spawn(run_link(addr, rx, self.hello.load_full()));
     }
 
-    pub fn send_hello(&self, addr: SocketAddr) {
-        self.send(addr, self.hello.load_full());
+    pub fn send_hello(&self, target: LinkTarget) {
+        self.send(target, self.hello.load_full());
+    }
+
+    fn delegate(&self) -> Option<Arc<dyn LinkDelegate>> {
+        self.delegate.lock().ok().and_then(|d| d.clone())
+    }
+
+    pub fn set_delegate(&self, delegate: Arc<dyn LinkDelegate>) {
+        if let Ok(mut d) = self.delegate.lock() {
+            *d = Some(delegate);
+        }
+    }
+
+    fn send_ble(&self, id: u32, frame: &[u8]) {
+        let open = self.ble.lock().map(|b| b.contains_key(&id)).unwrap_or(false);
+        if let (true, Some(d)) = (open, self.delegate()) {
+            // A full platform queue drops the frame, as a full TCP queue does.
+            let _ = d.send_frame(id, frame.to_vec());
+        }
+    }
+
+    /// Registers a new Bluetooth link and sends our hello on it. Returns the inbound byte queue
+    /// for the link's reader task, or None when the link id is taken or there are too many links.
+    pub fn ble_opened(&self, id: u32, outgoing: bool) -> Option<mpsc::Receiver<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel(BLE_INBOUND_QUEUE);
+        {
+            let mut ble = self.ble.lock().ok()?;
+            if ble.contains_key(&id) || ble.len() >= MAX_BLE_LINKS {
+                return None;
+            }
+            ble.insert(id, BleLink { tx, outgoing, opened: Instant::now() });
+        }
+        self.send_hello(LinkTarget::Ble(id));
+        Some(rx)
+    }
+
+    /// Bytes from the platform. An overloaded or unknown link is closed.
+    pub fn ble_data(&self, id: u32, data: Vec<u8>) {
+        let ok = match self.ble.lock() {
+            Ok(ble) => match ble.get(&id) {
+                Some(link) => link.tx.try_send(data).is_ok(),
+                None => return,
+            },
+            Err(_) => return,
+        };
+        if !ok {
+            self.close_ble(id);
+        }
+    }
+
+    /// The platform closed the link: ends its reader task.
+    pub fn ble_closed(&self, id: u32) {
+        if let Ok(mut ble) = self.ble.lock() {
+            ble.remove(&id);
+        }
+    }
+
+    /// The core is done with a link: forgets it and asks the platform to close it.
+    pub fn close_ble(&self, id: u32) {
+        let known = self.ble.lock().map(|mut b| b.remove(&id).is_some()).unwrap_or(false);
+        if let (true, Some(d)) = (known, self.delegate()) {
+            d.close_link(id);
+        }
+    }
+
+    /// Asks the platform to close a link the core never took on.
+    pub fn refuse_ble(&self, id: u32) {
+        if let Some(d) = self.delegate() {
+            d.close_link(id);
+        }
+    }
+
+    pub fn ble_count(&self) -> usize {
+        self.ble.lock().map(|b| b.len()).unwrap_or(0)
+    }
+
+    /// Whether this device opened the link (None: not open).
+    pub fn ble_outgoing(&self, id: u32) -> Option<bool> {
+        self.ble.lock().ok()?.get(&id).map(|l| l.outgoing)
+    }
+
+    /// Closes Bluetooth links older than `grace` that no neighbour uses: unidentified,
+    /// duplicate or superseded by IP.
+    pub fn gc_ble(&self, in_use: &HashSet<u32>, grace: Duration) {
+        let idle: Vec<u32> = self
+            .ble
+            .lock()
+            .map(|b| {
+                b.iter()
+                    .filter(|(id, l)| !in_use.contains(id) && l.opened.elapsed() >= grace)
+                    .map(|(id, _)| *id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in idle {
+            self.close_ble(id);
+        }
     }
 
     pub fn set_hello(&self, hello: Frame) {
@@ -100,6 +251,10 @@ impl LinkManager {
         if let Ok(mut links) = self.links.lock() {
             links.clear();
         }
+        let ids: Vec<u32> = self.ble.lock().map(|b| b.keys().copied().collect()).unwrap_or_default();
+        for id in ids {
+            self.close_ble(id);
+        }
     }
 }
 
@@ -115,5 +270,47 @@ async fn run_link(addr: SocketAddr, mut rx: mpsc::Receiver<Frame>, hello: Frame)
         if stream.write_all(&frame).await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Hello;
+
+    fn hello_frame(name: &str) -> Vec<u8> {
+        let h = Hello { peer_id: "a".repeat(32), name: name.into(), port: 1, meta: Default::default(), status: Default::default() };
+        encode_wire(&Wire::Hello(h)).unwrap().to_vec()
+    }
+
+    #[test]
+    fn frames_reassemble_from_any_chunking() {
+        let stream: Vec<u8> = [hello_frame("one"), hello_frame("two")].concat();
+        // One byte at a time.
+        let mut buf = Vec::new();
+        let mut names = Vec::new();
+        for b in &stream {
+            buf.push(*b);
+            while let Some(Wire::Hello(h)) = take_frame(&mut buf).unwrap() {
+                names.push(h.name);
+            }
+        }
+        assert_eq!(names, ["one", "two"]);
+        assert!(buf.is_empty());
+        // Both frames in one chunk.
+        let mut buf = stream.clone();
+        assert!(matches!(take_frame(&mut buf), Ok(Some(Wire::Hello(_)))));
+        assert!(matches!(take_frame(&mut buf), Ok(Some(Wire::Hello(_)))));
+        assert!(matches!(take_frame(&mut buf), Ok(None)));
+    }
+
+    #[test]
+    fn bad_frames_poison_the_stream() {
+        let mut too_big = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes().to_vec();
+        assert!(take_frame(&mut too_big).is_err());
+        let mut empty = 0u32.to_be_bytes().to_vec();
+        assert!(take_frame(&mut empty).is_err());
+        let mut junk = [3u32.to_be_bytes().to_vec(), vec![0xc1, 0xc1, 0xc1]].concat();
+        assert!(take_frame(&mut junk).is_err());
     }
 }

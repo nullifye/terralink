@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.Connectivity
 import my.rfhn.app.terralink.core.ConnectivityInfo
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.DeliveryStatus
@@ -130,9 +131,20 @@ fun Capsule(text: String, fg: Color, bg: Color) {
 }
 
 @Composable
-fun HopBadge(hops: Int) {
-    val c = if (hops <= 1) tl.green else tl.orange
-    Capsule(if (hops <= 1) "Direct" else "$hops Hops", c, c.copy(alpha = 0.18f))
+fun HopBadge(hops: Int, bluetooth: Boolean = false) {
+    val c = when {
+        hops > 1 -> tl.orange
+        bluetooth -> tl.indigo
+        else -> tl.green
+    }
+    Capsule(
+        when {
+            hops > 1 -> "$hops Hops"
+            bluetooth -> "Bluetooth"
+            else -> "Direct"
+        },
+        c, c.copy(alpha = 0.18f),
+    )
 }
 
 @Composable
@@ -143,7 +155,12 @@ fun UnreadBadge(count: Int, color: Color = tl.accent) {
 @Composable
 fun ConnectivityBadge(conn: ConnectivityInfo) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(if (conn.address == null) tl.orange else tl.green))
+        val dot = when {
+            conn.address != null -> tl.green
+            conn.mode == Connectivity.BLUETOOTH_ONLY -> tl.indigo
+            else -> tl.orange
+        }
+        Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
         Text(conn.mode, color = tl.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         conn.address?.let { Text(it, color = tl.secondary, fontSize = 13.sp, fontFamily = FontFamily.Monospace) }
     }

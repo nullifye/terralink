@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.terralink_core.LinkKind
 import uniffi.terralink_core.PeerInfo
 import uniffi.terralink_core.SoundMode
 import java.text.DateFormat
@@ -34,6 +35,14 @@ import kotlin.math.roundToInt
 /** Formatting for peer telemetry (shared rules with the macOS app). */
 object PeerTelemetry {
     fun isDirect(p: PeerInfo) = p.hopCount.toInt() <= 1
+
+    /** A direct neighbour reached over a Bluetooth link: messages work, voice doesn't. */
+    fun isBluetooth(p: PeerInfo) = isDirect(p) && p.linkKind == LinkKind.BLUETOOTH
+
+    /** Voice needs a direct IP link (Wi-Fi, a hotspot or Wi-Fi Direct). */
+    fun canCall(p: PeerInfo) = isDirect(p) && !isBluetooth(p)
+
+    const val VOICE_NEEDS_WIFI = "Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
 
     /** Whole metres below 10 m, then rounded to 5 m. Null when there is no reading. */
     fun shortDistance(p: PeerInfo): String? {
@@ -49,7 +58,7 @@ object PeerTelemetry {
     fun distanceLabel(p: PeerInfo): String {
         if (!isDirect(p)) return "${p.hopCount} hops · out of direct range"
         return when (val d = shortDistance(p)) {
-            null -> "Direct · no signal reading"
+            null -> if (isBluetooth(p)) "Bluetooth · no signal reading" else "Direct · no signal reading"
             "very close" -> "Very close (under 1 m)"
             else -> d
         }

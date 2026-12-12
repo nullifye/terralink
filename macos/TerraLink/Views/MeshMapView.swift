@@ -80,10 +80,13 @@ enum MeshLayout {
 
     static func subtitle(_ p: PeerInfo) -> String {
         guard PeerTelemetry.isDirect(p) else { return "\(p.hopCount) hops" }
-        return ["Direct", PeerTelemetry.shortDistance(p)].compactMap { $0 }.joined(separator: " · ")
+        let kind = PeerTelemetry.isBluetooth(p) ? "Bluetooth" : "Direct"
+        return [kind, PeerTelemetry.shortDistance(p)].compactMap { $0 }.joined(separator: " · ")
     }
 
-    static func color(_ p: PeerInfo) -> Color { PeerTelemetry.isDirect(p) ? .green : .orange }
+    static func color(_ p: PeerInfo) -> Color {
+        PeerTelemetry.isBluetooth(p) ? PeerTelemetry.bluetoothColor : PeerTelemetry.isDirect(p) ? .green : .orange
+    }
 }
 
 /// Where everything sits for one view size.
@@ -206,6 +209,9 @@ struct MeshMapView: View {
     private var legend: some View {
         HStack(spacing: 16) {
             legendDot(.green, "Direct")
+            if model.sortedPeers.contains(where: PeerTelemetry.isBluetooth) {
+                legendDot(PeerTelemetry.bluetoothColor, "Bluetooth")
+            }
             legendDot(.orange, "Via relay")
             HStack(spacing: 6) {
                 Path { p in
@@ -270,14 +276,22 @@ private struct MeshBackdrop: View {
             }
 
             // Routes: a dotted line from each peer to the node before it.
+            // Bluetooth links to this device in indigo.
             var routes = Path()
+            var bluetooth = Path()
             for n in nodes {
                 guard let to = g.points[n.peer.peerId] else { continue }
-                routes.move(to: n.parentId.flatMap { g.points[$0] } ?? c)
-                routes.addLine(to: to)
+                if PeerTelemetry.isBluetooth(n.peer) {
+                    bluetooth.move(to: c)
+                    bluetooth.addLine(to: to)
+                } else {
+                    routes.move(to: n.parentId.flatMap { g.points[$0] } ?? c)
+                    routes.addLine(to: to)
+                }
             }
-            ctx.stroke(routes, with: .color(Color.accentColor.opacity(0.55)),
-                       style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [4, 5]))
+            let dashed = StrokeStyle(lineWidth: 2, lineCap: .round, dash: [4, 5])
+            ctx.stroke(routes, with: .color(Color.accentColor.opacity(0.55)), style: dashed)
+            ctx.stroke(bluetooth, with: .color(PeerTelemetry.bluetoothColor.opacity(0.8)), style: dashed)
 
             // A ping ring that spreads out as the sweep passes each peer.
             if let s = sweep {

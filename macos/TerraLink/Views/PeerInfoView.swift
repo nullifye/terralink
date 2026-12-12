@@ -62,7 +62,7 @@ struct PeerInfoView: View {
             }
             HStack(spacing: 8) {
                 if let p = peer {
-                    HopBadge(hops: p.hopCount)
+                    HopBadge(hops: p.hopCount, bluetooth: PeerTelemetry.isBluetooth(p))
                     BatteryIndicator(peer: p)
                     SoundIndicator(peer: p)
                 } else {
@@ -99,7 +99,8 @@ struct PeerInfoView: View {
                     : (PeerTelemetry.isDirect(p) ? "No Bluetooth reading" : "Relayed"))
         }
         InfoSection("Network") {
-            InfoRow("Route", PeerTelemetry.isDirect(p)
+            InfoRow("Route", PeerTelemetry.isBluetooth(p) ? "Bluetooth link · voice needs Wi-Fi"
+                    : PeerTelemetry.isDirect(p)
                     ? "Direct P2P" + (p.ipAddress.isEmpty ? "" : " · \(p.ipAddress):\(p.port)")
                     : "Via mesh · \(p.hopCount) hops")
             InfoRow("Their network", p.networkMode.isEmpty ? "Unknown" : p.networkMode)

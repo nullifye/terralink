@@ -36,6 +36,8 @@ pub enum TerraLinkError {
     PeerNotFound,
     #[error("Peer is not directly reachable (voice needs a direct link)")]
     PeerNotDirect,
+    #[error("Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct")]
+    VoiceNeedsWifi,
     #[error("A call is already in progress")]
     CallInProgress,
     #[error("No active call")]
@@ -73,6 +75,7 @@ pub struct PeerInfo {
     pub hop_count: u8,
     /// The peer just before this one on its route (empty = direct neighbour).
     pub route_parent: String,
+    pub link_kind: LinkKind,
     pub last_seen_epoch: u64,
     pub first_seen_epoch: u64,
     pub device_brand: String,
@@ -89,6 +92,17 @@ pub struct PeerInfo {
     pub reachable_peers: u16,
     pub sound_mode: SoundMode,
     pub volume_percent: u8,
+}
+
+/// How this device reaches a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// Direct, over Wi-Fi, a hotspot, Wi-Fi Direct or a LAN.
+    Ip,
+    /// Direct, over a Bluetooth link (messages only; voice needs IP).
+    Bluetooth,
+    /// Through other peers.
+    Relayed,
 }
 
 /// How a device will alert its user to an incoming message or call.
@@ -248,11 +262,21 @@ pub trait NodeEventHandler: Send + Sync {
     fn on_remote_ptt(&self, peer_id: String, talking: bool);
 }
 
+/// Moves bytes over the platform's Bluetooth links. Called on the core's network thread or the
+/// thread that called into the core: both methods must only enqueue work and return at once.
+pub trait LinkDelegate: Send + Sync {
+    /// Queues bytes for the link. Returns false (and the bytes are dropped) when its queue is full.
+    fn send_frame(&self, link_id: u32, data: Vec<u8>) -> bool;
+    /// Closes the link. The platform need not call `link_closed` for it afterwards.
+    fn close_link(&self, link_id: u32);
+}
+
 // ---------------------------------------------------------------------------
 // Process-wide node used by the FFI surface
 // ---------------------------------------------------------------------------
 
 static NODE: Mutex<Option<Arc<Node>>> = Mutex::new(None);
+static LINK_DELEGATE: Mutex<Option<Arc<dyn LinkDelegate>>> = Mutex::new(None);
 static AUDIO: ArcSwapOption<AudioPipeline> = ArcSwapOption::const_empty();
 
 fn node() -> Result<Arc<Node>, TerraLinkError> {
@@ -268,6 +292,9 @@ pub fn start_node(config: NodeConfig, handler: Box<dyn NodeEventHandler>) -> Res
         return Err(TerraLinkError::AlreadyRunning);
     }
     let node = Node::start(config, Arc::from(handler))?;
+    if let Some(d) = LINK_DELEGATE.lock().ok().and_then(|d| d.clone()) {
+        node.set_link_delegate(d);
+    }
     AUDIO.store(Some(node.audio()));
     *guard = Some(Arc::new(node));
     Ok(())
@@ -298,6 +325,46 @@ pub fn set_display_name(name: String) -> Result<(), TerraLinkError> {
 
 pub fn register_external_peer(ip_address: String, port: u16) -> Result<(), TerraLinkError> {
     node()?.register_external_peer(&ip_address, port)
+}
+
+/// Registers the platform's Bluetooth link driver (kept across node restarts).
+pub fn set_link_delegate(delegate: Box<dyn LinkDelegate>) {
+    let d: Arc<dyn LinkDelegate> = Arc::from(delegate);
+    if let Ok(mut g) = LINK_DELEGATE.lock() {
+        *g = Some(d.clone());
+    }
+    if let Ok(n) = node() {
+        n.set_link_delegate(d);
+    }
+}
+
+/// A Bluetooth link opened. Link ids must not be reused while the app runs.
+pub fn link_opened(link_id: u32, outgoing: bool) {
+    match node() {
+        Ok(n) => n.link_opened(link_id, outgoing),
+        Err(_) => {
+            if let Some(d) = LINK_DELEGATE.lock().ok().and_then(|d| d.clone()) {
+                d.close_link(link_id);
+            }
+        }
+    }
+}
+
+pub fn link_data(link_id: u32, data: Vec<u8>) {
+    if let Ok(n) = node() {
+        n.link_data(link_id, data);
+    }
+}
+
+pub fn link_closed(link_id: u32) {
+    if let Ok(n) = node() {
+        n.link_closed(link_id);
+    }
+}
+
+/// Whether to open a Bluetooth link to the device advertising `id_prefix` (8+ hex chars).
+pub fn link_wanted(id_prefix: String) -> bool {
+    node().map(|n| n.link_wanted(&id_prefix)).unwrap_or(false)
 }
 
 pub fn list_peers() -> Vec<PeerInfo> {

@@ -2,6 +2,8 @@ package my.rfhn.app.terralink.ble
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
@@ -10,7 +12,10 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
@@ -20,7 +25,9 @@ import androidx.core.content.ContextCompat
 
 /**
  * BLE beacon for out-of-band IP/port exchange (shared format with macOS):
- * payload = [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4].
+ * payload = [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2].
+ * The PSM (0 = none) lets peers open a Bluetooth link; with no IP the address is 0.0.0.0:0.
+ * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
  * Android advertises it as Service Data on UUID 0x4460; macOS advertises the
  * Local Name "T" + base64url(payload). Both forms are parsed here.
  */
@@ -29,6 +36,10 @@ class BleBeacon(
     private val onAddress: (String, Int) -> Unit,
     /** (PeerID prefix as 8 hex chars, RSSI dBm), at most once per second per peer. */
     private val onRssi: (String, Int) -> Unit = { _, _ -> },
+    /** A peer that accepts Bluetooth links: (PeerID prefix, device, PSM, both sides have an IP). */
+    private val onLinkCandidate: (String, BluetoothDevice, Int, Boolean) -> Unit = { _, _, _, _ -> },
+    /** Bluetooth was switched on (true) or off (false). */
+    private val onBluetoothState: (Boolean) -> Unit = {},
 ) {
     companion object {
         private const val TAG = "TerraLinkBle"
@@ -38,21 +49,28 @@ class BleBeacon(
         fun idPrefix(peerId: String): ByteArray =
             ByteArray(4) { i -> peerId.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0 }
 
-        fun encode(ip: String, port: Int, peerId: String): ByteArray? {
-            val parts = ip.split(".").mapNotNull { it.toIntOrNull() }
-            if (parts.size != 4 || peerId.length < 8) return null
+        /** Null when there is nothing to advertise (no IP and no Bluetooth link channel). */
+        fun encode(ip: String?, port: Int, peerId: String, psm: Int): ByteArray? {
+            val parts = ip?.split(".")?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 4 }
+            if (peerId.length < 8 || (parts == null && psm == 0)) return null
+            val p = if (parts == null) 0 else port
             return byteArrayOf(VERSION) +
-                parts.map { it.toByte() }.toByteArray() +
-                byteArrayOf((port shr 8).toByte(), port.toByte()) +
-                idPrefix(peerId)
+                (parts ?: listOf(0, 0, 0, 0)).map { it.toByte() }.toByteArray() +
+                byteArrayOf((p shr 8).toByte(), p.toByte()) +
+                idPrefix(peerId) +
+                byteArrayOf((psm shr 8).toByte(), psm.toByte())
         }
 
-        fun decode(b: ByteArray): Triple<String, Int, ByteArray>? {
+        class Advert(val ip: String?, val port: Int, val prefix: ByteArray, val psm: Int)
+
+        fun decode(b: ByteArray): Advert? {
             if (b.size < 11 || b[0] != VERSION) return null
             val ip = (1..4).joinToString(".") { (b[it].toInt() and 0xff).toString() }
             val port = ((b[5].toInt() and 0xff) shl 8) or (b[6].toInt() and 0xff)
-            if (port == 0 || b[1].toInt() == 0) return null
-            return Triple(ip, port, b.copyOfRange(7, 11))
+            val hasIp = port != 0 && b[1].toInt() != 0
+            val psm = if (b.size >= 13) ((b[11].toInt() and 0xff) shl 8) or (b[12].toInt() and 0xff) else 0
+            if (!hasIp && psm == 0) return null
+            return Advert(if (hasIp) ip else null, if (hasIp) port else 0, b.copyOfRange(7, 11), psm)
         }
 
         fun fromLocalName(name: String?): ByteArray? {
@@ -67,6 +85,44 @@ class BleBeacon(
     private var ownPrefix = ByteArray(4)
     private var advertising: ByteArray? = null
     private var scanning = false
+    /** Listening L2CAP channel, advertised so peers can open Bluetooth links. */
+    @Volatile private var psm = 0
+    private var last: Triple<String?, Int, String>? = null
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: Intent) {
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
+                BluetoothAdapter.STATE_ON -> {
+                    onBluetoothState(true)
+                    refresh()
+                }
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                    // The stack drops scans and adverts with the radio; start both again when it is back.
+                    scanning = false
+                    advertising = null
+                    onBluetoothState(false)
+                }
+            }
+        }
+    }
+
+    init {
+        ContextCompat.registerReceiver(
+            context, stateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    /** Sets the advertised Bluetooth link channel (0 = none) and re-advertises. */
+    fun setPsm(value: Int) {
+        if (psm == value) return
+        psm = value
+        refresh()
+    }
+
+    private fun refresh() {
+        last?.let { (ip, port, id) -> update(ip, port, id) }
+    }
     private val lastReported = HashMap<String, Long>()
     private val lastRssi = HashMap<String, Long>()
 
@@ -88,23 +144,27 @@ class BleBeacon(
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val record = result.scanRecord ?: return
             val payload = record.getServiceData(SERVICE) ?: fromLocalName(record.deviceName) ?: return
-            val (ip, port, prefix) = decode(payload) ?: return
-            if (prefix.contentEquals(ownPrefix)) return
+            val ad = decode(payload) ?: return
+            if (ad.prefix.contentEquals(ownPrefix)) return
             val now = System.currentTimeMillis()
-            val hex = prefix.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val hex = ad.prefix.joinToString("") { "%02x".format(it.toInt() and 0xff) }
             if (now - (lastRssi[hex] ?: 0L) >= 1_000 && result.rssi in -127..20) {
                 lastRssi[hex] = now
                 onRssi(hex, result.rssi)
             }
-            val key = "$ip:$port"
+            if (ad.psm != 0) onLinkCandidate(hex, result.device, ad.psm, ad.ip != null && last?.first != null)
+            val ip = ad.ip ?: return
+            val key = "$ip:${ad.port}"
             if (now - (lastReported[key] ?: 0L) < 30_000) return
             lastReported[key] = now
-            onAddress(ip, port)
+            onAddress(ip, ad.port)
         }
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     fun update(ip: String?, port: Int, peerId: String) {
+        last = Triple(ip, port, peerId)
         ownPrefix = idPrefix(peerId)
         val adapter = adapter ?: return
         if (!adapter.isEnabled) return
@@ -117,7 +177,7 @@ class BleBeacon(
                 )
                 scanning = true
             }
-            val payload = ip?.let { encode(it, port, peerId) }
+            val payload = encode(ip, port, peerId, psm)
             if (canAdvertise() && !payload.contentEquals(advertising)) {
                 val adv = adapter.bluetoothLeAdvertiser ?: return
                 adv.stopAdvertising(advertiseCallback)
@@ -127,7 +187,8 @@ class BleBeacon(
                         AdvertiseSettings.Builder()
                             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
                             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-                            .setConnectable(false)
+                            // Peers connect to the advertised L2CAP channel.
+                            .setConnectable(psm != 0)
                             .build(),
                         AdvertiseData.Builder()
                             .setIncludeDeviceName(false)
@@ -146,7 +207,9 @@ class BleBeacon(
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     fun stop() {
+        runCatching { context.unregisterReceiver(stateReceiver) }
         try {
             if (scanning) adapter?.bluetoothLeScanner?.stopScan(scanCallback)
             adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)

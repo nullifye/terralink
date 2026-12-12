@@ -29,7 +29,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>TerraLink uses the microphone for off-grid voice calls and push-to-talk.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>TerraLink uses Bluetooth to find nearby devices and exchange network addresses when Wi-Fi discovery is unavailable.</string>
+	<string>TerraLink uses Bluetooth to find nearby devices, exchange network addresses, and carry encrypted messages when there is no Wi-Fi.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>TerraLink talks directly to nearby devices on your local network, hotspot or Wi-Fi Direct group — no internet needed.</string>
 	<key>NSPrincipalClass</key>

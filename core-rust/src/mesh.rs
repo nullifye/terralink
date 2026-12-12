@@ -3,7 +3,8 @@
 use crate::{
     discovery::now_epoch,
     telemetry::{distance_bucket, rssi_to_meters, smooth_rssi, smooth_rtt, RSSI_UNKNOWN},
-    PeerInfo, SoundMode,
+    transport::LinkTarget,
+    LinkKind, PeerInfo, SoundMode,
 };
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,27 @@ const RSSI_EMIT_INTERVAL: Duration = Duration::from_secs(2);
 /// array, so they are sent the old layout.
 const ROUTE_PARENT_SINCE: (u32, u32, u32) = (0, 4, 5);
 
-/// One frame on a TCP link.
+/// How a neighbour's hello reached us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectLink {
+    /// Over IP; the address is the neighbour's listen address.
+    Ip(SocketAddr),
+    /// Over a platform Bluetooth link.
+    Ble(u32),
+}
+
+/// Result of recording a direct neighbour.
+#[derive(Debug, Default)]
+pub struct DirectUpdate {
+    /// Updated info when something the UI shows changed.
+    pub info: Option<PeerInfo>,
+    /// The peer was not a direct neighbour before.
+    pub is_new: bool,
+    /// A Bluetooth link to close: IP reaches the peer, so Bluetooth is no longer needed.
+    pub close_ble: Option<u32>,
+}
+
+/// One frame on a link.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Wire {
     /// First frame on every outbound connection: identifies the sender & its listen port.
@@ -276,6 +297,10 @@ struct PeerEntry {
     name: String,
     /// Listen address for direct neighbours.
     addr: Option<SocketAddr>,
+    /// When IP traffic last arrived from this neighbour.
+    ip_seen: Option<Instant>,
+    /// Open Bluetooth link to this neighbour (used while IP does not reach it).
+    ble: Option<u32>,
     /// Next-hop neighbour for routed peers (`None` = direct).
     via: Option<String>,
     /// Node just before this peer on the route, when the next hop told us (routed peers only).
@@ -301,6 +326,8 @@ impl PeerEntry {
         Self {
             name,
             addr,
+            ip_seen: None,
+            ble: None,
             via,
             parent: None,
             hops,
@@ -329,6 +356,8 @@ impl PeerEntry {
 pub struct RoutingTable {
     local_id: String,
     peers: HashMap<String, PeerEntry>,
+    /// IP traffic older than this no longer counts as a working IP path.
+    ip_window: Duration,
 }
 
 impl RoutingTable {
@@ -336,7 +365,57 @@ impl RoutingTable {
         Self {
             local_id: local_id.to_string(),
             peers: HashMap::new(),
+            ip_window: Duration::from_secs(10),
         }
+    }
+
+    pub fn set_ip_window(&mut self, window: Duration) {
+        self.ip_window = window;
+    }
+
+    fn ip_fresh(&self, e: &PeerEntry, now: Instant) -> bool {
+        e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= self.ip_window)
+    }
+
+    /// How to reach a direct neighbour: IP while it works, else its Bluetooth link.
+    fn link_of(&self, e: &PeerEntry, now: Instant) -> Option<LinkTarget> {
+        if e.via.is_some() {
+            return None;
+        }
+        match (e.addr, e.ble) {
+            (Some(a), None) => Some(LinkTarget::Tcp(a)),
+            (Some(a), Some(_)) if self.ip_fresh(e, now) => Some(LinkTarget::Tcp(a)),
+            (_, Some(b)) => Some(LinkTarget::Ble(b)),
+            (None, None) => None,
+        }
+    }
+
+    pub fn direct_link(&self, id: &str) -> Option<LinkTarget> {
+        self.peers.get(id).and_then(|e| self.link_of(e, Instant::now()))
+    }
+
+    /// Bluetooth links some neighbour uses.
+    pub fn ble_in_use(&self) -> std::collections::HashSet<u32> {
+        self.peers.values().filter_map(|e| e.ble).collect()
+    }
+
+    /// The Bluetooth link open to `id`, if any.
+    pub fn ble_link(&self, id: &str) -> Option<u32> {
+        self.peers.get(id).and_then(|e| e.ble)
+    }
+
+    /// True when the platform should open a Bluetooth link to the device whose advert carries
+    /// `prefix`: no direct neighbour with that id prefix has working IP or a Bluetooth link.
+    pub fn ble_wanted(&self, prefix: &str) -> bool {
+        let p = prefix.trim().to_ascii_lowercase();
+        if p.len() < 8 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let now = Instant::now();
+        !self
+            .peers
+            .iter()
+            .any(|(id, e)| id.starts_with(&p) && e.via.is_none() && (e.ble.is_some() || self.ip_fresh(e, now)))
     }
 
     pub fn info(&self, id: &str) -> Option<PeerInfo> {
@@ -345,9 +424,15 @@ impl RoutingTable {
 
     fn info_at(&self, id: &str, now: Instant) -> Option<PeerInfo> {
         let e = self.peers.get(id)?;
-        let (ip, port) = match (&e.via, e.addr) {
-            (None, Some(a)) => (a.ip().to_string(), a.port()),
+        let link = self.link_of(e, now);
+        let (ip, port) = match link {
+            Some(LinkTarget::Tcp(a)) => (a.ip().to_string(), a.port()),
             _ => (String::new(), 0),
+        };
+        let link_kind = match link {
+            Some(LinkTarget::Ble(_)) => LinkKind::Bluetooth,
+            _ if e.via.is_some() => LinkKind::Relayed,
+            _ => LinkKind::Ip,
         };
         let rssi = e.effective_rssi(now);
         Some(PeerInfo {
@@ -357,6 +442,7 @@ impl RoutingTable {
             port,
             hop_count: e.hops,
             route_parent: self.route_parent(e),
+            link_kind,
             last_seen_epoch: e.last_seen_epoch,
             first_seen_epoch: e.first_seen_epoch,
             device_brand: e.meta.brand.clone(),
@@ -472,11 +558,16 @@ impl RoutingTable {
         self.peers.contains_key(id)
     }
 
+    /// The neighbour's IP address while IP is how we reach it (voice needs it).
     pub fn direct_addr(&self, id: &str) -> Option<SocketAddr> {
-        self.peers.get(id).filter(|e| e.via.is_none()).and_then(|e| e.addr)
+        match self.direct_link(id) {
+            Some(LinkTarget::Tcp(a)) => Some(a),
+            _ => None,
+        }
     }
 
-    /// Records a directly reachable neighbour. Returns (changed info, newly direct).
+    /// `upsert_link` over IP, returning (changed info, newly direct).
+    #[cfg(test)]
     pub fn upsert_direct(
         &mut self,
         id: &str,
@@ -486,13 +577,31 @@ impl RoutingTable {
         addr: SocketAddr,
         now: Instant,
     ) -> (Option<PeerInfo>, bool) {
+        let u = self.upsert_link(id, name, meta, status, DirectLink::Ip(addr), now);
+        (u.info, u.is_new)
+    }
+
+    /// Records a directly reachable neighbour and how its hello arrived. IP replaces Bluetooth:
+    /// a Bluetooth link is only kept while IP does not reach the peer.
+    pub fn upsert_link(
+        &mut self,
+        id: &str,
+        name: &str,
+        meta: &DeviceMeta,
+        status: &PeerStatus,
+        link: DirectLink,
+        now: Instant,
+    ) -> DirectUpdate {
         if id == self.local_id {
-            return (None, false);
+            return DirectUpdate::default();
         }
         let name = clean_name(name);
         let meta = meta.sanitized();
         let status = status.sanitized();
         let epoch = now_epoch();
+        let ip_window = self.ip_window;
+        let fresh = |e: &PeerEntry| e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= ip_window);
+        let mut close_ble = None;
         let (changed, is_new) = match self.peers.get_mut(id) {
             Some(e) if e.via.is_none() => {
                 let mut changed = false;
@@ -508,12 +617,34 @@ impl RoutingTable {
                 if e.effective_rssi(now) != e.rssi_emitted {
                     changed = true;
                 }
-                let new_loop = addr.ip().is_loopback();
-                let old_loop = e.addr.map(|a| a.ip().is_loopback()).unwrap_or(true);
-                // Prefer routable addresses over loopback for same-host peers.
-                if e.addr != Some(addr) && (!new_loop || old_loop) {
-                    e.addr = Some(addr);
-                    changed = true;
+                match link {
+                    DirectLink::Ip(addr) => {
+                        let new_loop = addr.ip().is_loopback();
+                        let old_loop = e.addr.map(|a| a.ip().is_loopback()).unwrap_or(true);
+                        // Prefer routable addresses over loopback for same-host peers.
+                        if e.addr != Some(addr) && (!new_loop || old_loop) {
+                            e.addr = Some(addr);
+                            changed = true;
+                        }
+                        e.ip_seen = Some(now);
+                        if let Some(b) = e.ble.take() {
+                            close_ble = Some(b);
+                            changed = true;
+                        }
+                    }
+                    // IP works: Bluetooth isn't needed.
+                    DirectLink::Ble(b) if fresh(e) => {
+                        if e.ble != Some(b) {
+                            close_ble = Some(b);
+                        }
+                    }
+                    DirectLink::Ble(b) => {
+                        if e.ble != Some(b) {
+                            // A replaced link is closed by the caller, which chose between them.
+                            e.ble = Some(b);
+                            changed = true;
+                        }
+                    }
                 }
                 if e.name != name {
                     e.name = name;
@@ -525,7 +656,17 @@ impl RoutingTable {
             }
             Some(e) => {
                 // Previously relayed peer is now a direct neighbour: keep its history fields.
-                e.addr = Some(addr);
+                match link {
+                    DirectLink::Ip(addr) => {
+                        e.addr = Some(addr);
+                        e.ip_seen = Some(now);
+                    }
+                    DirectLink::Ble(b) => {
+                        e.addr = None;
+                        e.ip_seen = None;
+                        e.ble = Some(b);
+                    }
+                }
                 e.via = None;
                 e.parent = None;
                 e.hops = 1;
@@ -537,23 +678,59 @@ impl RoutingTable {
                 (true, true)
             }
             None => {
-                let mut e = PeerEntry::new(name, Some(addr), None, 1, now, epoch);
+                let mut e = match link {
+                    DirectLink::Ip(addr) => {
+                        let mut e = PeerEntry::new(name, Some(addr), None, 1, now, epoch);
+                        e.ip_seen = Some(now);
+                        e
+                    }
+                    DirectLink::Ble(b) => {
+                        let mut e = PeerEntry::new(name, None, None, 1, now, epoch);
+                        e.ble = Some(b);
+                        e
+                    }
+                };
                 e.meta = meta;
                 e.status = status;
                 self.peers.insert(id.to_string(), e);
                 (true, true)
             }
         };
-        (if changed { self.emit(id, now) } else { None }, is_new)
+        DirectUpdate {
+            info: if changed { self.emit(id, now) } else { None },
+            is_new,
+            close_ble,
+        }
     }
 
-    pub fn touch_direct(&mut self, id: &str, now: Instant) {
+    /// Traffic arrived from a direct neighbour (`ip`: over IP rather than Bluetooth).
+    pub fn touch_direct(&mut self, id: &str, ip: bool, now: Instant) {
         if let Some(e) = self.peers.get_mut(id) {
             if e.via.is_none() {
                 e.last_seen = now;
                 e.last_seen_epoch = now_epoch();
+                if ip && e.addr.is_some() {
+                    e.ip_seen = Some(now);
+                }
             }
         }
+    }
+
+    /// A Bluetooth link closed. Returns the peer it served, whether that peer is still reachable
+    /// (its info, now over IP) and every peer lost with it.
+    pub fn drop_ble(&mut self, link: u32, now: Instant) -> Option<(String, Option<PeerInfo>, Vec<String>)> {
+        let id = self.peers.iter().find(|(_, e)| e.ble == Some(link)).map(|(id, _)| id.clone())?;
+        let e = self.peers.get_mut(&id)?;
+        e.ble = None;
+        let mut lost = Vec::new();
+        if e.addr.is_none() {
+            self.peers.remove(&id);
+            lost.push(id.clone());
+            self.remove_orphans(&mut lost, now);
+            return Some((id, None, lost));
+        }
+        let info = self.emit(&id, now);
+        Some((id, info, lost))
     }
 
     /// Applies a neighbour's distance-vector announcement. Returns changed peers.
@@ -564,10 +741,10 @@ impl RoutingTable {
         via_status: Option<&PeerStatus>,
         now: Instant,
     ) -> Vec<PeerInfo> {
-        if self.direct_addr(via).is_none() {
+        if self.peers.get(via).and_then(|e| self.link_of(e, now)).is_none() {
             return Vec::new();
         }
-        self.touch_direct(via, now);
+        self.touch_direct(via, false, now);
         let epoch = now_epoch();
         let mut changed_ids = Vec::new();
         if let (Some(st), Some(e)) = (via_status, self.peers.get_mut(via)) {
@@ -644,6 +821,12 @@ impl RoutingTable {
         for id in &lost {
             self.peers.remove(id);
         }
+        self.remove_orphans(&mut lost, now);
+        lost
+    }
+
+    /// Removes routed peers whose next hop is no longer a reachable neighbour.
+    fn remove_orphans(&mut self, lost: &mut Vec<String>, now: Instant) {
         loop {
             let orphaned: Vec<String> = self
                 .peers
@@ -651,8 +834,7 @@ impl RoutingTable {
                 .filter(|(_, e)| {
                     e.via
                         .as_ref()
-                        .map(|v| self.direct_addr(v).is_none())
-                        .unwrap_or(false)
+                        .is_some_and(|v| self.peers.get(v).and_then(|n| self.link_of(n, now)).is_none())
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -664,27 +846,26 @@ impl RoutingTable {
                 lost.push(id);
             }
         }
-        lost
     }
 
-    /// (next-hop peer id, its address) towards `dst`.
-    pub fn next_hop(&self, dst: &str) -> Option<(String, SocketAddr)> {
+    /// (next-hop peer id, how to reach it) towards `dst`.
+    pub fn next_hop(&self, dst: &str) -> Option<(String, LinkTarget)> {
         let e = self.peers.get(dst)?;
         match &e.via {
-            None => e.addr.map(|a| (dst.to_string(), a)),
-            Some(v) => self.direct_addr(v).map(|a| (v.clone(), a)),
+            None => self.link_of(e, Instant::now()).map(|l| (dst.to_string(), l)),
+            Some(v) => self.direct_link(v).map(|l| (v.clone(), l)),
         }
     }
 
-    pub fn neighbors(&self) -> Vec<(String, SocketAddr)> {
+    pub fn neighbors(&self) -> Vec<(String, LinkTarget)> {
+        let now = Instant::now();
         self.peers
             .iter()
-            .filter(|(_, e)| e.via.is_none())
-            .filter_map(|(id, e)| e.addr.map(|a| (id.clone(), a)))
+            .filter_map(|(id, e)| self.link_of(e, now).map(|l| (id.clone(), l)))
             .collect()
     }
 
-    pub fn neighbors_except(&self, exclude: Option<&str>) -> Vec<SocketAddr> {
+    pub fn neighbors_except(&self, exclude: Option<&str>) -> Vec<LinkTarget> {
         self.neighbors()
             .into_iter()
             .filter(|(id, _)| Some(id.as_str()) != exclude)
@@ -738,6 +919,87 @@ mod tests {
 
     fn direct(t: &mut RoutingTable, id: &str, a: SocketAddr, now: Instant) -> Option<PeerInfo> {
         t.upsert_direct(id, "N", &DeviceMeta::default(), &PeerStatus::default(), a, now).0
+    }
+
+    fn ble(t: &mut RoutingTable, id: &str, link: u32, now: Instant) -> DirectUpdate {
+        t.upsert_link(id, "N", &DeviceMeta::default(), &PeerStatus::default(), DirectLink::Ble(link), now)
+    }
+
+    #[test]
+    fn bluetooth_neighbour_routes_and_relays() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        assert!(t.ble_wanted(&b[..8]));
+        let u = ble(&mut t, &b, 7, now);
+        assert!(u.is_new && u.close_ble.is_none());
+        let info = u.info.unwrap();
+        assert_eq!((info.link_kind, info.ip_address.as_str(), info.hop_count), (LinkKind::Bluetooth, "", 1));
+        assert!(!t.ble_wanted(&b[..8]), "a link is already open");
+        assert!(!t.ble_wanted("abc"), "prefix too short");
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Ble(7)));
+        assert_eq!(t.direct_addr(&b), None, "voice needs IP");
+        // Routes learned over Bluetooth work like any other.
+        t.apply_announce(&b, &[ap(&c, "C", 1)], None, now);
+        assert_eq!(t.next_hop(&c), Some((b.clone(), LinkTarget::Ble(7))));
+        assert_eq!(t.info(&c).unwrap().link_kind, LinkKind::Relayed);
+        assert_eq!(t.neighbors_except(None), vec![LinkTarget::Ble(7)]);
+        assert_eq!(t.ble_in_use().into_iter().collect::<Vec<_>>(), vec![7]);
+        // Losing the link loses the peer and everything behind it.
+        let (id, info, mut lost) = t.drop_ble(7, now).unwrap();
+        lost.sort();
+        assert_eq!((id, info.is_none(), lost), (b.clone(), true, vec![b.clone(), c.clone()]));
+        assert!(t.drop_ble(7, now).is_none());
+    }
+
+    #[test]
+    fn ip_replaces_bluetooth() {
+        let (a, b) = (pid('a'), pid('b'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        ble(&mut t, &b, 3, now);
+        let u = t.upsert_link(&b, "N", &DeviceMeta::default(), &PeerStatus::default(), DirectLink::Ip(addr(2)), now);
+        assert_eq!(u.close_ble, Some(3));
+        assert!(!u.is_new);
+        assert_eq!(u.info.unwrap().link_kind, LinkKind::Ip);
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        // While IP works, a new Bluetooth link is refused.
+        assert!(!t.ble_wanted(&b[..8]));
+        assert_eq!(ble(&mut t, &b, 4, now).close_ble, Some(4));
+        assert_eq!(t.ble_link(&b), None);
+    }
+
+    #[test]
+    fn bluetooth_takes_over_when_ip_goes_quiet() {
+        let (a, b) = (pid('a'), pid('b'));
+        let start = Instant::now() - Duration::from_secs(60);
+        let mut t = RoutingTable::new(&a);
+        t.set_ip_window(Duration::from_secs(10));
+        direct(&mut t, &b, addr(2), start);
+        // No IP traffic for 60 s: the stale address no longer blocks a Bluetooth link.
+        assert!(t.ble_wanted(&b[..8]));
+        let u = ble(&mut t, &b, 9, Instant::now());
+        assert!(u.close_ble.is_none() && !u.is_new);
+        assert_eq!(u.info.unwrap().link_kind, LinkKind::Bluetooth);
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Ble(9)));
+        // The link drops but the peer still has an address: prune decides later.
+        let (_, info, lost) = t.drop_ble(9, Instant::now()).unwrap();
+        assert!(lost.is_empty());
+        assert_eq!(info.unwrap().link_kind, LinkKind::Ip);
+    }
+
+    #[test]
+    fn relayed_peer_becomes_a_bluetooth_neighbour() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        direct(&mut t, &b, addr(2), now);
+        t.apply_announce(&b, &[ap(&c, "C", 1)], None, now);
+        let u = ble(&mut t, &c, 1, now);
+        assert!(u.is_new);
+        let info = u.info.unwrap();
+        assert_eq!((info.hop_count, info.link_kind, info.route_parent.as_str()), (1, LinkKind::Bluetooth, ""));
+        assert_eq!(t.next_hop(&c), Some((c.clone(), LinkTarget::Ble(1))));
     }
 
     #[test]
@@ -970,7 +1232,7 @@ mod tests {
         assert_eq!(changed.len(), 2);
         assert_eq!(t.info(&c).unwrap().hop_count, 2);
         assert_eq!(t.info(&d).unwrap().hop_count, 3);
-        assert_eq!(t.next_hop(&c), Some((b.clone(), addr(2))));
+        assert_eq!(t.next_hop(&c), Some((b.clone(), LinkTarget::Tcp(addr(2)))));
         assert!(t.direct_addr(&c).is_none());
 
         // split horizon: routes learned via B are not announced back to B
@@ -980,7 +1242,7 @@ mod tests {
         // C becomes directly reachable → direct wins
         direct(&mut t, &c, addr(3), now);
         assert_eq!(t.info(&c).unwrap().hop_count, 1);
-        assert_eq!(t.next_hop(&c), Some((c.clone(), addr(3))));
+        assert_eq!(t.next_hop(&c), Some((c.clone(), LinkTarget::Tcp(addr(3)))));
     }
 
     #[test]

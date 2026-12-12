@@ -210,12 +210,19 @@ object NodeRepository {
 
     fun refreshConnectivity() {
         if (!::app.isInitialized) return
-        val conn = Connectivity.current(wifiDirect.state.value)
+        val conn = Connectivity.current(wifiDirect.state.value, bluetoothLinksReady())
         _connectivity.value = conn
         if (_running.value && conn.mode != advertisedMode) {
             advertisedMode = conn.mode
             uniffi.terralink_core.setNetworkMode(conn.mode)
         }
+    }
+
+    /** Bluetooth is on and this device can carry messages over Bluetooth links. */
+    private fun bluetoothLinksReady(): Boolean {
+        if (!my.rfhn.app.terralink.ble.BleLinks.supported) return false
+        val bt = app.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+        return runCatching { bt?.adapter?.isEnabled == true }.getOrDefault(false)
     }
 
     /** From [BatteryMonitor]; called only when the level or charging state changes. */
@@ -484,6 +491,7 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.CryptoFailure -> "secure session could not be established"
     is TerraLinkException.PeerNotFound -> "peer not reachable"
     is TerraLinkException.PeerNotDirect -> "voice calls need a direct (1-hop) link"
+    is TerraLinkException.VoiceNeedsWifi -> "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
     is TerraLinkException.CallInProgress -> "another call is in progress"
     is TerraLinkException.NoActiveCall -> "no active call"
     is TerraLinkException.InvalidInput -> "invalid input"

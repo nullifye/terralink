@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -254,7 +255,19 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                 .padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(if (direct) Icons.Filled.Sensors else MeshIcon, if (direct) tl.green else tl.orange)
+            val bluetooth = PeerTelemetry.isBluetooth(p)
+            IconTile(
+                when {
+                    bluetooth -> Icons.Filled.Bluetooth
+                    direct -> Icons.Filled.Sensors
+                    else -> MeshIcon
+                },
+                when {
+                    bluetooth -> tl.indigo
+                    direct -> tl.green
+                    else -> tl.orange
+                },
+            )
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -267,7 +280,7 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                         Icon(Icons.Filled.Shield, "Trusted", tint = tl.green, modifier = Modifier.size(14.dp))
                     }
                     Spacer(Modifier.width(6.dp))
-                    HopBadge(p.hopCount.toInt())
+                    HopBadge(p.hopCount.toInt(), bluetooth)
                     if (k?.hasRequest == true && !k.isTrusted) {
                         Spacer(Modifier.width(4.dp))
                         Capsule("Request", tl.accent, tl.accent.copy(alpha = 0.16f))
@@ -277,7 +290,11 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                     Spacer(Modifier.width(4.dp))
                     SoundIndicator(p)
                 }
-                val where = if (direct) PeerTelemetry.shortDistance(p) ?: p.ipAddress else "via mesh relay"
+                val where = when {
+                    bluetooth -> PeerTelemetry.shortDistance(p) ?: "Bluetooth link"
+                    direct -> PeerTelemetry.shortDistance(p) ?: p.ipAddress
+                    else -> "via mesh relay"
+                }
                 Text(
                     listOf(PeerTelemetry.deviceLabel(p), where).filter { it.isNotBlank() }.joinToString(" · "),
                     color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -286,9 +303,14 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
             UnreadBadge(unread)
             IconButton(onClick = onMessage) { Icon(Icons.Filled.ChatBubble, "Message", tint = tl.accent) }
             Box {
-                val enabled = direct && !inCall
+                val enabled = PeerTelemetry.canCall(p) && !inCall
+                val label = when {
+                    bluetooth -> PeerTelemetry.VOICE_NEEDS_WIFI
+                    direct -> "Call"
+                    else -> "Voice calls need a direct link"
+                }
                 IconButton(onClick = { menu = true }, enabled = enabled) {
-                    Icon(Icons.Filled.Call, if (direct) "Call" else "Voice calls need a direct link", tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f))
+                    Icon(Icons.Filled.Call, label, tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f))
                 }
                 IosMenu(
                     expanded = menu,
