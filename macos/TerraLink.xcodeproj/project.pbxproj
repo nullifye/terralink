@@ -13,6 +13,7 @@
 		18658C48B18A41AB5A4B9F9A /* BleBeacon.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */; };
 		1CB1477EC796E249FF0F7E35 /* DeviceTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */; };
 		2214156C035C99A6BD00670E /* LongRangeSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A91661F942FF87AEFAA9C77 /* LongRangeSettings.swift */; };
+		3F5C20E11920D842E41006A7 /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEA0F295449A2D66712DE666 /* DiagnosticsView.swift */; };
 		4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */; };
 		42CF90092A76A9C33536A975 /* Updater.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E8BB4A32D02487A770B01E /* Updater.swift */; };
 		49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */; };
@@ -60,6 +61,7 @@
 		B5C60A167D7E33DA4BA373DC /* BleBeacon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BleBeacon.swift; sourceTree = "<group>"; };
 		B77C24A9E07419B17F427520 /* MacAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAudioEngine.swift; sourceTree = "<group>"; };
 		BB4B11BFBE5D80ADC8AEDF80 /* PeerInfoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerInfoView.swift; sourceTree = "<group>"; };
+		BEA0F295449A2D66712DE666 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		D2DFE05B115FBDE8857BB5B6 /* CallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallView.swift; sourceTree = "<group>"; };
 		DE4F75610BE153C206DCA206 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
 		E325387BC1A043695C613549 /* Notifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifier.swift; sourceTree = "<group>"; };
@@ -137,6 +139,7 @@
 			children = (
 				D2DFE05B115FBDE8857BB5B6 /* CallView.swift */,
 				6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */,
+				BEA0F295449A2D66712DE666 /* DiagnosticsView.swift */,
 				B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */,
 				6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */,
 				3A91661F942FF87AEFAA9C77 /* LongRangeSettings.swift */,
@@ -299,6 +302,7 @@
 				C449861DAD5772CF412B2358 /* CallView.swift in Sources */,
 				B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */,
 				1CB1477EC796E249FF0F7E35 /* DeviceTelemetry.swift in Sources */,
+				3F5C20E11920D842E41006A7 /* DiagnosticsView.swift in Sources */,
 				132D5E5DAC2B2609F781DAFE /* IncomingCallPanel.swift in Sources */,
 				A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */,
 				2214156C035C99A6BD00670E /* LongRangeSettings.swift in Sources */,

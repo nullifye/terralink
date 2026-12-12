@@ -67,6 +67,26 @@ enum PeerTelemetry {
 
     static func hasRssi(_ p: PeerInfo) -> Bool { isDirect(p) && p.rssiDbm > -127 }
 
+    /// "Fair · Bluetooth −80 dBm": how well the peer is reached (its signal bars) and why.
+    static func routeQuality(_ p: PeerInfo) -> String {
+        let word = ["No route", "Weak", "Fair", "Strong"][Int(min(p.signalBars, 3))]
+        let why: String
+        if p.signalBars == 0 {
+            return word
+        } else if isLora(p) {
+            why = "LoRa link"
+        } else if p.slowRoute {
+            why = "\(p.hopCount) hops, crosses LoRa"
+        } else if !isDirect(p) {
+            why = "\(p.hopCount) hops"
+        } else if isBluetooth(p) {
+            why = hasRssi(p) ? "Bluetooth \(p.rssiDbm) dBm" : "Bluetooth"
+        } else {
+            why = "Wi-Fi"
+        }
+        return "\(word) · \(why)"
+    }
+
     static func signalQuality(_ rssi: Int16) -> String {
         if rssi >= -60 { return "Excellent" }
         if rssi >= -70 { return "Good" }

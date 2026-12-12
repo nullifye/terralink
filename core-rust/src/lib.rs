@@ -99,6 +99,8 @@ pub struct PeerInfo {
     pub reachable_peers: u16,
     pub sound_mode: SoundMode,
     pub volume_percent: u8,
+    /// 0–3: how well this peer is reached (0 = no route).
+    pub signal_bars: u8,
 }
 
 /// How this device reaches a peer.
@@ -144,6 +146,46 @@ impl SoundMode {
             _ => SoundMode::Unknown,
         }
     }
+}
+
+/// One peer on the diagnostics screen: present, or recently lost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerDiagnostics {
+    pub peer_id: String,
+    pub display_name: String,
+    /// False: recently lost (see `note`).
+    pub present: bool,
+    /// How it is reached, in words ("Wi-Fi 192.168.0.7:45001", "via Bravo (2 hops)" …).
+    pub route: String,
+    /// Since anything was heard from it (for a lost peer: since it was lost).
+    pub heard_secs_ago: u32,
+    pub ip_heard_secs_ago: Option<u32>,
+    pub lora_heard_secs_ago: Option<u32>,
+    pub signal_bars: u8,
+    pub rtt_ms: Option<f32>,
+    pub rssi_dbm: i16,
+    pub queued_messages: u32,
+    /// TCP connections to it that dropped and came back.
+    pub link_restarts: u32,
+    /// TCP connections to it that failed or timed out.
+    pub connect_failures: u32,
+    /// TCP connections it refused.
+    pub refused: u32,
+    pub bluetooth_drops: u32,
+    /// Why a lost peer went.
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeDiagnostics {
+    pub network_mode: String,
+    pub beacon_interval_secs: u32,
+    /// Beacons go out faster for a while after a change.
+    pub fast_beacons: bool,
+    pub bluetooth_links: u16,
+    pub peers: Vec<PeerDiagnostics>,
+    /// All of the above as plain text, for copying into a report.
+    pub report: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -527,6 +569,10 @@ pub fn set_network_mode(mode: String) {
 
 pub fn get_peer_details(peer_id: String) -> Option<PeerDetails> {
     node().ok().and_then(|n| n.peer_details(&peer_id))
+}
+
+pub fn get_diagnostics() -> Option<NodeDiagnostics> {
+    node().ok().map(|n| n.diagnostics())
 }
 
 pub fn set_peer_verified(peer_id: String, verified: bool) -> Result<(), TerraLinkError> {

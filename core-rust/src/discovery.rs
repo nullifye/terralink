@@ -130,6 +130,18 @@ pub fn network_interfaces() -> Vec<NetInterface> {
         .collect()
 }
 
+/// This device's IPv4 networks as (address, netmask), loopback left out.
+pub(crate) fn local_ipv4_nets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some((v4.ip, v4.netmask)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn bind_socket() -> std::io::Result<UdpSocket> {
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_reuse_address(true)?;

@@ -456,6 +456,8 @@ struct Radio {
     tx: Mutex<std::sync::mpsc::Sender<RadioEvent>>,
     /// Held while a link's two ends open, so no bytes arrive at an end not yet open.
     pump: Mutex<()>,
+    /// Frames vanish without an error, like a path that just died.
+    muted: std::sync::atomic::AtomicBool,
 }
 
 impl Radio {
@@ -466,6 +468,7 @@ impl Radio {
             ends: Mutex::default(),
             tx: Mutex::new(tx),
             pump: Mutex::new(()),
+            muted: std::sync::atomic::AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&radio);
         thread::spawn(move || {
@@ -515,6 +518,9 @@ struct FakeBle {
 
 impl LinkDelegate for FakeBle {
     fn send_frame(&self, link_id: u32, data: Vec<u8>) -> bool {
+        if self.radio.muted.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let to = self.radio.ends.lock().unwrap().get(&(self.me, link_id)).copied();
         match to {
             Some((n, l)) => self.radio.tx.lock().unwrap().send(RadioEvent::Data(n, l, data)).is_ok(),
@@ -960,4 +966,66 @@ fn queued_messages_go_together_to_newer_peers() {
     assert_eq!(arrived, sent);
     c.stop();
     d.stop();
+}
+
+#[test]
+fn messages_lost_on_a_dying_path_go_again_on_the_new_one() {
+    let radio = Radio::new();
+    let (a, ra) = start("Alpha");
+    let (b, rb) = start("Bravo");
+    let (a, b) = (radio.add(a), radio.add(b));
+    radio.connect(0, 1, 1);
+    wait_until("A sees B over Bluetooth", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Bluetooth))
+    });
+    // Warm up the session so the message itself is what gets lost.
+    let first = a.send_direct_message(b.peer_id(), "hello").unwrap();
+    wait_until("first message Delivered", Duration::from_secs(10), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &first && *s == DeliveryStatus::Delivered)
+    });
+
+    // The Bluetooth path dies silently: the message goes out and vanishes.
+    radio.muted.store(true, std::sync::atomic::Ordering::Relaxed);
+    let id = a.send_direct_message(b.peer_id(), "lost on the way").unwrap();
+    wait_until("A thinks it was sent", Duration::from_secs(5), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &id && *s == DeliveryStatus::Sent)
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert!(!rb.messages.lock().unwrap().iter().any(|m| m.message_id == id));
+
+    // Wi-Fi reaches B: the message goes again at once, not at its retry 10 s later.
+    radio.muted.store(false, std::sync::atomic::Ordering::Relaxed);
+    let switched = Instant::now();
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("B gets it over Wi-Fi", Duration::from_secs(5), || {
+        rb.messages.lock().unwrap().iter().any(|m| m.message_id == id)
+    });
+    assert!(switched.elapsed() < Duration::from_secs(5));
+    wait_until("A gets Delivered", Duration::from_secs(5), || {
+        ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &id && *s == DeliveryStatus::Delivered)
+    });
+}
+
+#[test]
+fn diagnostics_show_routes_and_why_peers_left() {
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().into_owned();
+    let (a, _ra) = start_in("Alpha", &tmp("Alpha"), 0, "0.5.2");
+    let (b, _rb) = start_in("Bravo", &tmp("Bravo"), 0, "0.5.2");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("A sees B", Duration::from_secs(10), || a.list_peers().iter().any(|p| p.peer_id == b.peer_id()));
+    let d = a.diagnostics();
+    let pb = d.peers.iter().find(|p| p.peer_id == b.peer_id()).unwrap();
+    assert!(pb.present);
+    assert_eq!(pb.route, format!("Wi-Fi 127.0.0.1:{}", b.port()));
+    assert_eq!(pb.signal_bars, 3);
+    assert!(d.report.contains("Bravo") && d.report.contains("3/3 bars"), "{}", d.report);
+
+    let bid = b.peer_id().to_string();
+    b.stop();
+    wait_until("A drops B", Duration::from_secs(5), || !a.list_peers().iter().any(|p| p.peer_id == bid));
+    let d = a.diagnostics();
+    let pb = d.peers.iter().find(|p| p.peer_id == bid).unwrap();
+    assert!(!pb.present);
+    assert_eq!((pb.display_name.as_str(), pb.note.as_str()), ("Bravo", "said goodbye (its app stopped)"));
+    assert!(d.report.contains("Recently lost"), "{}", d.report);
 }

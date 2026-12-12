@@ -287,6 +287,8 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                     }
                     Spacer(Modifier.width(6.dp))
                     HopCount(p)
+                    Spacer(Modifier.width(6.dp))
+                    SignalBars(p.signalBars.toInt())
                     if (k?.hasRequest == true && !k.isTrusted) {
                         Spacer(Modifier.width(4.dp))
                         Capsule("Request", tl.accent, tl.accent.copy(alpha = 0.16f))

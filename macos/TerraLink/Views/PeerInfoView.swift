@@ -105,6 +105,7 @@ struct PeerInfoView: View {
                     : PeerTelemetry.isDirect(p)
                     ? "Direct P2P" + (p.ipAddress.isEmpty ? "" : " · \(p.ipAddress):\(p.port)")
                     : "Via mesh · \(p.hopCount) hops")
+            InfoRow("Route quality", PeerTelemetry.routeQuality(p))
             InfoRow("Their network", p.networkMode.isEmpty ? "Unknown" : p.networkMode)
             InfoRow("Latency", details?.rttMs.map { "~\(Int($0.rounded())) ms" } ?? "— (send a message)")
             InfoRow("Relay reach", p.reachablePeers == 0 ? "—" : "\(p.directNeighbors) direct · reaches \(p.reachablePeers)")

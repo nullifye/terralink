@@ -110,11 +110,22 @@ pub struct LinkManager {
     delegate: Mutex<Option<Arc<dyn LinkDelegate>>>,
     ble: Mutex<HashMap<u32, BleLink>>,
     pub radios: lora::Radios,
-    /// Told when a neighbour's TCP port refuses a connection: nothing listens there any more.
-    refused: Arc<std::sync::OnceLock<RefusedSink>>,
+    /// Told how connections to neighbours fare (see `LinkEvent`).
+    events: Arc<std::sync::OnceLock<LinkEventSink>>,
 }
 
-pub type RefusedSink = Arc<dyn Fn(SocketAddr) + Send + Sync>;
+/// What happened to an outbound TCP connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// The port refused: nothing listens there any more.
+    Refused,
+    /// The connection failed or timed out: the address may be out of reach.
+    Unreachable,
+    /// A dropped connection came back on the first try.
+    Restarted,
+}
+
+pub type LinkEventSink = Arc<dyn Fn(SocketAddr, LinkEvent) + Send + Sync>;
 
 struct BleLink {
     /// Inbound bytes for the link's reader task.
@@ -133,13 +144,13 @@ impl LinkManager {
             delegate: Mutex::new(None),
             ble: Mutex::new(HashMap::new()),
             radios: lora::Radios::default(),
-            refused: Arc::new(std::sync::OnceLock::new()),
+            events: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
-    /// Where refused connections are reported. Set once, at start.
-    pub fn set_on_refused(&self, sink: RefusedSink) {
-        let _ = self.refused.set(sink);
+    /// Where connection events are reported. Set once, at start.
+    pub fn set_on_event(&self, sink: LinkEventSink) {
+        let _ = self.events.set(sink);
     }
 
     /// Sends a frame. LoRa gives it `prio` on the air; other links send in order.
@@ -171,7 +182,7 @@ impl LinkManager {
         let (tx, rx) = mpsc::channel(LINK_QUEUE);
         let _ = tx.try_send(frame);
         links.insert(addr, tx);
-        self.rt.spawn(run_link(addr, rx, self.hello.load_full(), self.refused.clone()));
+        self.rt.spawn(run_link(addr, rx, self.hello.load_full(), self.events.clone()));
     }
 
     /// Sends the full hello. LoRa gets its own slimmer hello from the node instead.
@@ -302,14 +313,14 @@ impl LinkManager {
 ///
 /// The far end never writes on it, so reading only notices it closing. Its reader keeps a link
 /// open longer than LINK_IDLE, so a close means its app stopped or crashed (or a frame failed):
-/// one reconnect then tells "restarted" from "gone", and a refused connection is reported.
+/// one reconnect then tells "restarted" from "gone". Each outcome is reported.
 async fn run_link(
     addr: SocketAddr,
     mut rx: mpsc::Receiver<Frame>,
     hello: Frame,
-    refused: Arc<std::sync::OnceLock<RefusedSink>>,
+    events: Arc<std::sync::OnceLock<LinkEventSink>>,
 ) {
-    let Some((mut read, mut write)) = connect(addr, &hello, &refused).await else { return };
+    let Some((mut read, mut write)) = connect(addr, &hello, &events).await else { return };
     let mut reconnected: Option<Instant> = None;
     let mut buf = [0u8; 256];
     loop {
@@ -332,7 +343,8 @@ async fn run_link(
             return;
         }
         reconnected = Some(Instant::now());
-        let Some((r, w)) = connect(addr, &hello, &refused).await else { return };
+        let Some((r, w)) = connect(addr, &hello, &events).await else { return };
+        report(&events, addr, LinkEvent::Restarted);
         (read, write) = (r, w);
         if let Some(frame) = failed {
             if write.write_all(&frame).await.is_err() {
@@ -342,24 +354,29 @@ async fn run_link(
     }
 }
 
-/// Connects and sends our hello. A refused connection is reported; a timeout isn't (the
-/// neighbour may only be out of reach for a moment).
+fn report(events: &std::sync::OnceLock<LinkEventSink>, addr: SocketAddr, event: LinkEvent) {
+    if let Some(sink) = events.get() {
+        sink(addr, event);
+    }
+}
+
+/// Connects and sends our hello. A failure is reported as refused or unreachable.
 async fn connect(
     addr: SocketAddr,
     hello: &Frame,
-    refused: &std::sync::OnceLock<RefusedSink>,
+    events: &std::sync::OnceLock<LinkEventSink>,
 ) -> Option<(tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf)> {
     let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                if let Some(report) = refused.get() {
-                    report(addr);
-                }
-            }
+            let refused = e.kind() == std::io::ErrorKind::ConnectionRefused;
+            report(events, addr, if refused { LinkEvent::Refused } else { LinkEvent::Unreachable });
             return None;
         }
-        Err(_) => return None,
+        Err(_) => {
+            report(events, addr, LinkEvent::Unreachable);
+            return None;
+        }
     };
     let _ = stream.set_nodelay(true);
     let (read, mut write) = stream.into_split();

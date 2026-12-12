@@ -138,6 +138,8 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                         else "Via mesh · ${peer.hopCount} hops",
                     )
                     RowDivider(16.dp)
+                    InfoRow("Route quality", PeerTelemetry.routeQuality(peer))
+                    RowDivider(16.dp)
                     InfoRow("Their network", peer.networkMode.ifBlank { "Unknown" })
                     RowDivider(16.dp)
                     InfoRow("Latency", details?.rttMs?.let { "~${it.roundToInt()} ms" } ?: "— (send a message)")

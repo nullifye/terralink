@@ -84,6 +84,21 @@ object PeerTelemetry {
 
     fun hasRssi(p: PeerInfo) = isDirect(p) && p.rssiDbm > -127
 
+    /** "Fair · Bluetooth −80 dBm": how well the peer is reached (its signal bars) and why. */
+    fun routeQuality(p: PeerInfo): String {
+        val bars = p.signalBars.toInt().coerceIn(0, 3)
+        val word = listOf("No route", "Weak", "Fair", "Strong")[bars]
+        if (bars == 0) return word
+        val why = when {
+            isLora(p) -> "LoRa link"
+            p.slowRoute -> "${p.hopCount} hops, crosses LoRa"
+            !isDirect(p) -> "${p.hopCount} hops"
+            isBluetooth(p) -> if (hasRssi(p)) "Bluetooth ${p.rssiDbm} dBm" else "Bluetooth"
+            else -> "Wi-Fi"
+        }
+        return "$word · $why"
+    }
+
     fun signalQuality(rssi: Int): String = when {
         rssi >= -60 -> "Excellent"
         rssi >= -70 -> "Good"

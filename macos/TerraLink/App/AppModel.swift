@@ -65,6 +65,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var identity: LocalIdentity?
     @Published private(set) var peers: [String: PeerInfo] = [:]
+    /// The diagnostics sheet is open.
+    @Published var showDiagnostics = false
     @Published var selection: Channel? = .emergency {
         didSet { selectionChanged() }
     }

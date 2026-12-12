@@ -33,6 +33,11 @@ struct TerraLinkApp: App {
                     updater.showSheet = true
                 }
             }
+            CommandGroup(after: .help) {
+                Button("Diagnostics…") { model.showDiagnostics = true }
+                    .keyboardShortcut("d", modifiers: [.command, .option])
+                    .disabled(!model.isRunning)
+            }
         }
 
         Settings {
@@ -58,6 +63,9 @@ struct RootView: View {
         // In a background so it doesn't clash with the call sheet below (one .sheet per view on macOS 12).
         .background(EmptyView().sheet(isPresented: $updater.showSheet) {
             UpdateSheet().environmentObject(updater)
+        })
+        .background(EmptyView().sheet(isPresented: $model.showDiagnostics) {
+            DiagnosticsView().environmentObject(model)
         })
         .sheet(isPresented: Binding(
             get: { model.call != nil },

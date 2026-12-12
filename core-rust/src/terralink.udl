@@ -54,6 +54,8 @@ namespace terralink_core {
     // Human-readable connectivity label shown to peers (e.g. "Wi-Fi Direct · host").
     void set_network_mode(string mode);
     PeerDetails? get_peer_details(string peer_id);
+    // Every peer's route, recent losses and link trouble (null while stopped).
+    NodeDiagnostics? get_diagnostics();
 
     // ---- Known devices & anti-spam -----------------------------------------
     // Every peer seen before, trusted first, then most recently seen.
@@ -141,6 +143,7 @@ dictionary PeerInfo {
     u16 reachable_peers;   // self-reported
     SoundMode sound_mode;
     u8 volume_percent;     // 255 = unknown
+    u8 signal_bars;        // 0–3: how well this peer is reached; 0 = no route
 };
 
 enum LinkKind {
@@ -156,6 +159,34 @@ enum SoundMode {
     "Vibrate",
     "Silent",
     "DoNotDisturb",
+};
+
+dictionary PeerDiagnostics {
+    string peer_id;
+    string display_name;
+    boolean present;          // false = recently lost (see note)
+    string route;             // how it is reached, in words
+    u32 heard_secs_ago;       // lost peers: since they were lost
+    u32? ip_heard_secs_ago;
+    u32? lora_heard_secs_ago;
+    u8 signal_bars;
+    f32? rtt_ms;
+    i16 rssi_dbm;             // -127 = unknown
+    u32 queued_messages;
+    u32 link_restarts;        // TCP connections that dropped and came back
+    u32 connect_failures;     // TCP connections that failed or timed out
+    u32 refused;              // TCP connections it refused
+    u32 bluetooth_drops;
+    string note;              // why a lost peer went
+};
+
+dictionary NodeDiagnostics {
+    string network_mode;
+    u32 beacon_interval_secs;
+    boolean fast_beacons;     // faster for a while after a change
+    u16 bluetooth_links;
+    sequence<PeerDiagnostics> peers;
+    string report;            // all of it as plain text, for copying
 };
 
 // Computed on demand for the peer info screen.

@@ -21,13 +21,13 @@ use crate::{
     },
     storage::{MessageStore, OutboxItem},
     telemetry::safety_number,
-    transport::{self, LinkManager, LinkTarget, MAX_BLE_LINKS},
+    transport::{self, LinkEvent, LinkManager, LinkTarget, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
-    LinkDelegate, NodeConfig, NodeEventHandler, PeerDetails, PeerInfo, PinnedSite, RadioDelegate, RadioStatus,
+    LinkDelegate, LinkKind, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics, PeerInfo, PinnedSite, RadioDelegate, RadioStatus,
     SavedPeerRecord, SoundMode, TerraLinkError,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     net::{IpAddr, SocketAddr},
     sync::{
@@ -87,6 +87,50 @@ const KNOWN_REFRESH: Duration = Duration::from_secs(60);
 /// After its TCP port refused us, a neighbour's beacons are ignored this long, so a device whose
 /// app stopped listening doesn't flicker back into the list with every beacon.
 const REFUSED_HOLD: Duration = Duration::from_secs(30);
+/// Neighbour addresses whose connection outcomes are counted for diagnostics.
+const MAX_LINK_STATS: usize = 256;
+/// Lost peers remembered for diagnostics.
+const MAX_DEPARTED: usize = 32;
+
+/// How our TCP connections to one neighbour address fared.
+#[derive(Default, Clone, Copy)]
+struct LinkStats {
+    restarts: u32,
+    failures: u32,
+    refused: u32,
+    last: Option<Instant>,
+}
+
+/// Why a peer was lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gone {
+    Quiet,
+    Goodbye,
+    Refused,
+    BluetoothClosed,
+    RadioDetached,
+    LoraReplaced,
+}
+
+impl Gone {
+    fn describe(self) -> &'static str {
+        match self {
+            Gone::Quiet => "stopped being heard",
+            Gone::Goodbye => "said goodbye (its app stopped)",
+            Gone::Refused => "refused connections (its app stopped)",
+            Gone::BluetoothClosed => "its Bluetooth link closed",
+            Gone::RadioDetached => "the LoRa radio was disconnected",
+            Gone::LoraReplaced => "its LoRa node number went to another device",
+        }
+    }
+}
+
+struct Departed {
+    id: String,
+    name: String,
+    why: Gone,
+    at: Instant,
+}
 /// How long `stop` waits for goodbyes to go out.
 const BYE_FLUSH: Duration = Duration::from_millis(250);
 const SETTING_TRUSTED_ONLY: &str = "trusted_only";
@@ -171,6 +215,14 @@ pub struct Inner {
     known_status: Mutex<HashMap<String, (u8, bool, u8, u8)>>,
     /// Neighbour addresses whose TCP port refused a connection, and when.
     refused_at: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Outcomes of our TCP connections, per neighbour address.
+    link_stats: Mutex<HashMap<SocketAddr, LinkStats>>,
+    /// Bluetooth links that closed, per peer.
+    ble_drops: Mutex<HashMap<String, u32>>,
+    /// Recently lost peers and why, oldest first.
+    departed: Mutex<VecDeque<Departed>>,
+    /// How each peer was last shown as reached, to notice when a new path takes over.
+    shown_routes: Mutex<HashMap<String, (LinkKind, u8)>>,
     radio_tx: mpsc::UnboundedSender<(u32, RadioInput)>,
     lora: Mutex<LoraState>,
     pinned: Mutex<Vec<Pin>>,
@@ -324,15 +376,19 @@ impl Node {
             known_written: Mutex::new(HashMap::new()),
             known_status: Mutex::new(HashMap::new()),
             refused_at: Mutex::new(HashMap::new()),
+            link_stats: Mutex::new(HashMap::new()),
+            ble_drops: Mutex::new(HashMap::new()),
+            departed: Mutex::new(VecDeque::new()),
+            shown_routes: Mutex::new(HashMap::new()),
             radio_tx,
             lora: Mutex::new(LoraState::default()),
             pinned: Mutex::new(pinned),
         });
 
         let weak = Arc::downgrade(&inner);
-        inner.links.set_on_refused(Arc::new(move |addr| {
+        inner.links.set_on_event(Arc::new(move |addr, event| {
             if let Some(i) = weak.upgrade() {
-                i.on_refused(addr);
+                i.on_link_event(addr, event);
             }
         }));
 
@@ -471,6 +527,18 @@ impl Node {
         }
         // The platforms call this whenever the network mode or address changes.
         self.inner.start_burst();
+        // Neighbours on a network this device left go over Bluetooth or LoRa now, instead of
+        // waiting for their IP to go quiet.
+        let nets = crate::discovery::local_ipv4_nets();
+        let moved = self.inner.routes.lock().map(|mut r| r.ip_unroutable(&nets, Instant::now())).unwrap_or_default();
+        for info in moved {
+            self.inner.emit_peer(info);
+        }
+    }
+
+    /// The diagnostics screen: every peer's route, recent losses, and link trouble.
+    pub fn diagnostics(&self) -> NodeDiagnostics {
+        self.inner.diagnostics()
     }
 
     /// Everything the peer info screen needs beyond `PeerInfo`. Works for offline peers too.
@@ -861,9 +929,126 @@ impl Inner {
     /// Single exit for peer updates: records the sighting and hides blocked peers from the UI.
     fn emit_peer(&self, info: PeerInfo) {
         self.record_known(&info);
+        self.note_route(&info);
         if !self.guard.is_blocked(&info.peer_id) {
             self.handler.on_peer_upserted(info);
         }
+    }
+
+    /// A peer is now reached another way (Wi-Fi gave way to Bluetooth, a relay took over, it
+    /// came back after being lost …): messages that went out on the old path and weren't
+    /// confirmed go again now, instead of at their next retry.
+    fn note_route(&self, info: &PeerInfo) {
+        let shown = (info.link_kind, info.hop_count);
+        let before = self.shown_routes.lock().ok().and_then(|mut m| m.insert(info.peer_id.clone(), shown));
+        if before != Some(shown) && self.store.retry_now(&info.peer_id) {
+            self.outbox_kick.notify_one();
+        }
+    }
+
+    fn on_link_event(&self, addr: SocketAddr, event: LinkEvent) {
+        if let Ok(mut s) = self.link_stats.lock() {
+            if s.len() >= MAX_LINK_STATS && !s.contains_key(&addr) {
+                s.retain(|_, st| st.last.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)));
+                if s.len() >= MAX_LINK_STATS {
+                    s.clear();
+                }
+            }
+            let st = s.entry(addr).or_default();
+            match event {
+                LinkEvent::Refused => st.refused += 1,
+                LinkEvent::Unreachable => st.failures += 1,
+                LinkEvent::Restarted => st.restarts += 1,
+            }
+            st.last = Some(Instant::now());
+        }
+        match event {
+            LinkEvent::Refused => self.on_refused(addr),
+            LinkEvent::Unreachable => self.on_unreachable(addr),
+            LinkEvent::Restarted => {}
+        }
+    }
+
+    /// A connection to a neighbour failed or timed out: its IP no longer counts as working, so
+    /// Bluetooth (a link may open now) or LoRa takes over until IP traffic arrives again.
+    fn on_unreachable(&self, addr: SocketAddr) {
+        let info = self.routes.lock().ok().and_then(|mut r| r.ip_failed(addr, Instant::now()));
+        if let Some(info) = info {
+            self.emit_peer(info);
+        }
+    }
+
+    fn diagnostics(&self) -> NodeDiagnostics {
+        let now = Instant::now();
+        let routes = self.routes.lock().map(|r| r.diagnostics(now)).unwrap_or_default();
+        let queued = self.store.queued_counts();
+        let stats = self.link_stats.lock().map(|s| s.clone()).unwrap_or_default();
+        let drops = self.ble_drops.lock().map(|d| d.clone()).unwrap_or_default();
+        let secs = |d: Duration| d.as_secs().min(u64::from(u32::MAX)) as u32;
+        let mut peers: Vec<PeerDiagnostics> = routes
+            .into_iter()
+            .map(|d| {
+                let st = d.addr.and_then(|a| stats.get(&a).copied()).unwrap_or_default();
+                PeerDiagnostics {
+                    queued_messages: queued.get(&d.id).copied().unwrap_or(0),
+                    bluetooth_drops: drops.get(&d.id).copied().unwrap_or(0),
+                    peer_id: d.id,
+                    display_name: d.name,
+                    present: true,
+                    route: d.route,
+                    heard_secs_ago: secs(d.heard),
+                    ip_heard_secs_ago: d.ip_heard.map(secs),
+                    lora_heard_secs_ago: d.lora_heard.map(secs),
+                    signal_bars: d.bars,
+                    rtt_ms: d.rtt_ms,
+                    rssi_dbm: d.rssi,
+                    link_restarts: st.restarts,
+                    connect_failures: st.failures,
+                    refused: st.refused,
+                    note: String::new(),
+                }
+            })
+            .collect();
+        peers.sort_by(|a, b| b.signal_bars.cmp(&a.signal_bars).then_with(|| a.display_name.cmp(&b.display_name)));
+        let present: HashSet<String> = peers.iter().map(|p| p.peer_id.clone()).collect();
+        if let Ok(d) = self.departed.lock() {
+            for g in d.iter().rev().filter(|g| !present.contains(&g.id)) {
+                let ago = now.saturating_duration_since(g.at);
+                peers.push(PeerDiagnostics {
+                    peer_id: g.id.clone(),
+                    display_name: g.name.clone(),
+                    present: false,
+                    route: "gone".into(),
+                    heard_secs_ago: secs(ago),
+                    ip_heard_secs_ago: None,
+                    lora_heard_secs_ago: None,
+                    signal_bars: 0,
+                    rtt_ms: None,
+                    rssi_dbm: crate::telemetry::RSSI_UNKNOWN,
+                    queued_messages: queued.get(&g.id).copied().unwrap_or(0),
+                    link_restarts: 0,
+                    connect_failures: 0,
+                    refused: 0,
+                    bluetooth_drops: drops.get(&g.id).copied().unwrap_or(0),
+                    note: g.why.describe().into(),
+                });
+            }
+        }
+        let network_mode = self.network_mode.read().map(|m| m.clone()).unwrap_or_default();
+        let beacon_interval_secs = *self.interval_tx.borrow();
+        let fast_beacons = self.next_beacon_gap() < self.beacon_interval();
+        let bluetooth_links = self.links.ble_count().min(u16::MAX as usize) as u16;
+        let report = diagnostics_report(
+            &self.name(),
+            &self.id,
+            &self.meta.app,
+            &network_mode,
+            beacon_interval_secs,
+            fast_beacons,
+            bluetooth_links,
+            &peers,
+        );
+        NodeDiagnostics { network_mode, beacon_interval_secs, fast_beacons, bluetooth_links, peers, report }
     }
 
     /// Writes to `known_peers` only when a peer appears, changes name/address, or once a minute,
@@ -1001,7 +1186,7 @@ impl Inner {
         if let Some(link) = update.close_ble {
             self.links.close_ble(link);
         }
-        self.peers_lost(update.lost);
+        self.peers_lost(update.lost, Gone::LoraReplaced);
         if let Some(info) = update.info {
             self.emit_peer(info);
         }
@@ -1055,7 +1240,7 @@ impl Inner {
         for info in changed {
             self.emit_peer(info);
         }
-        self.peers_lost(lost);
+        self.peers_lost(lost, Gone::Goodbye);
     }
 
     /// Nothing listens at a neighbour's TCP address any more: it goes now unless Bluetooth or
@@ -1077,7 +1262,7 @@ impl Inner {
         for info in changed {
             self.emit_peer(info);
         }
-        self.peers_lost(lost);
+        self.peers_lost(lost, Gone::Refused);
     }
 
     /// True while beacons from `addr` are ignored after a refused connection.
@@ -1094,7 +1279,12 @@ impl Inner {
             Ok(mut r) => r.drop_ble(link, Instant::now()),
             Err(_) => return,
         };
-        if let Some((_, info, lost)) = dropped {
+        if let Some((peer, info, lost)) = dropped {
+            if let Ok(mut d) = self.ble_drops.lock() {
+                if d.len() < MAX_LINK_STATS || d.contains_key(&peer) {
+                    *d.entry(peer).or_insert(0) += 1;
+                }
+            }
             if let Some(info) = info {
                 self.emit_peer(info);
             }
@@ -1102,7 +1292,7 @@ impl Inner {
             for info in changed {
                 self.emit_peer(info);
             }
-            self.peers_lost(lost);
+            self.peers_lost(lost, Gone::BluetoothClosed);
         }
     }
 
@@ -1133,7 +1323,7 @@ impl Inner {
                 for info in changed {
                     self.emit_peer(info);
                 }
-                self.peers_lost(lost);
+                self.peers_lost(lost, Gone::RadioDetached);
             }
             RadioInput::Data(bytes) => {
                 for ev in self.links.radios.input(radio, &bytes, now) {
@@ -1605,8 +1795,14 @@ impl Inner {
         if rtt > RTT_SAMPLE_MAX {
             return;
         }
-        if let Ok(mut r) = self.routes.lock() {
+        // A slow round trip can cost a signal bar: show it.
+        let info = self.routes.lock().ok().and_then(|mut r| {
+            let before = r.bars(peer);
             r.record_rtt(peer, rtt.as_secs_f32() * 1000.0);
+            r.info(peer).filter(|i| i.signal_bars != before)
+        });
+        if let Some(info) = info {
+            self.emit_peer(info);
         }
     }
 
@@ -1916,7 +2112,7 @@ impl Inner {
         for info in changed {
             self.emit_peer(info);
         }
-        self.peers_lost(lost);
+        self.peers_lost(lost, Gone::Quiet);
         self.dial_pinned();
         // Links of pruned, duplicate or IP-reachable peers, and links that never said hello.
         self.links.gc_ble(&ble_in_use, HELLO_TIMEOUT);
@@ -1969,7 +2165,7 @@ impl Inner {
         }
     }
 
-    fn peers_lost(&self, lost: Vec<String>) {
+    fn peers_lost(&self, lost: Vec<String>, why: Gone) {
         if lost.is_empty() {
             return;
         }
@@ -1980,8 +2176,20 @@ impl Inner {
                 self.finish_call(None, CallState::Ended, EndCause::Lost);
             }
             self.crypto.drop_session(&id);
-            if self.known_written.lock().map(|mut w| w.remove(&id).is_some()).unwrap_or(false) {
+            let written = self.known_written.lock().ok().and_then(|mut w| w.remove(&id));
+            if written.is_some() {
                 self.store.touch_known_peer(&id, now);
+            }
+            if let Ok(mut m) = self.shown_routes.lock() {
+                m.remove(&id);
+            }
+            if let Ok(mut d) = self.departed.lock() {
+                d.retain(|g| g.id != id);
+                if d.len() >= MAX_DEPARTED {
+                    d.pop_front();
+                }
+                let name = written.map(|w| w.1).unwrap_or_else(|| id.chars().take(8).collect());
+                d.push_back(Departed { id: id.clone(), name, why, at: Instant::now() });
             }
             self.handler.on_peer_lost(id);
         }
@@ -2175,8 +2383,9 @@ impl Inner {
                     0,
                 ),
             };
-            self.handler.on_call_state_changed(s.peer_id.clone(), state, s.mode);
+            // The history entry first: whoever hears the call end can already read it.
             self.record_call(&s.peer_id, s.outgoing, s.mode, outcome, secs);
+            self.handler.on_call_state_changed(s.peer_id.clone(), state, s.mode);
         }
     }
 
@@ -2599,6 +2808,73 @@ async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
             inner.audio.push_packet(seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
         }
     }
+}
+
+/// The diagnostics as plain text, for copying into a report.
+#[allow(clippy::too_many_arguments)]
+fn diagnostics_report(
+    name: &str,
+    id: &str,
+    app: &str,
+    mode: &str,
+    beacon_secs: u32,
+    fast: bool,
+    ble_links: u16,
+    peers: &[PeerDiagnostics],
+) -> String {
+    use std::fmt::Write;
+    let short = |id: &str| id.chars().take(8).collect::<String>();
+    let ago = |s: u32| match s {
+        0..=59 => format!("{s} s ago"),
+        60..=3599 => format!("{} min ago", s / 60),
+        _ => format!("{} h ago", s / 3600),
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "TerraLink diagnostics: {name} ({}), app {app}", short(id));
+    let _ = writeln!(
+        out,
+        "Network: {} · beacons every {beacon_secs} s{} · Bluetooth links: {ble_links}",
+        if mode.is_empty() { "unknown" } else { mode },
+        if fast { " (fast for now)" } else { "" },
+    );
+    for p in peers.iter().filter(|p| p.present) {
+        let _ = writeln!(out, "\n{} ({}) · {}/3 bars · {}", p.display_name, short(&p.peer_id), p.signal_bars, p.route);
+        let mut heard = format!("  heard {}", ago(p.heard_secs_ago));
+        if let Some(s) = p.ip_heard_secs_ago {
+            let _ = write!(heard, " · IP {}", ago(s));
+        }
+        if let Some(s) = p.lora_heard_secs_ago {
+            let _ = write!(heard, " · LoRa {}", ago(s));
+        }
+        if let Some(ms) = p.rtt_ms {
+            let _ = write!(heard, " · round trip {ms:.0} ms");
+        }
+        if p.rssi_dbm > crate::telemetry::RSSI_UNKNOWN {
+            let _ = write!(heard, " · {} dBm", p.rssi_dbm);
+        }
+        let _ = writeln!(out, "{heard}");
+        let _ = writeln!(
+            out,
+            "  queued {} · link restarts {} · failed connects {} · refused {} · Bluetooth drops {}",
+            p.queued_messages, p.link_restarts, p.connect_failures, p.refused, p.bluetooth_drops
+        );
+    }
+    let gone: Vec<&PeerDiagnostics> = peers.iter().filter(|p| !p.present).collect();
+    if !gone.is_empty() {
+        let _ = writeln!(out, "\nRecently lost:");
+        for p in gone {
+            let _ = writeln!(
+                out,
+                "  {} ({}) · {}: {} · queued {}",
+                p.display_name,
+                short(&p.peer_id),
+                ago(p.heard_secs_ago),
+                p.note,
+                p.queued_messages
+            );
+        }
+    }
+    out
 }
 
 /// Splits one peer's queued messages into batches of at most `MAX_BATCH` messages and

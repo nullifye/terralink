@@ -295,6 +295,27 @@ struct HopBadge: View {
     }
 }
 
+/// 0–3 bars for how well a peer is reached (worked out by the core from its route).
+struct SignalBars: View {
+    let bars: UInt8
+    /// Drawn on a selection highlight: filled bars follow the highlight's text colour.
+    var onHighlight = false
+
+    var body: some View {
+        let color: Color = bars >= 3 ? .green : bars == 2 ? .orange : bars == 1 ? .red : .secondary
+        HStack(alignment: .bottom, spacing: 1.5) {
+            ForEach(1...3, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(i <= Int(bars) ? (onHighlight ? Color.primary : color) : Color.secondary.opacity(0.3))
+                    .frame(width: 3, height: CGFloat(3 + i * 3))
+            }
+        }
+        .frame(height: 12, alignment: .bottom)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Signal \(bars) of 3")
+    }
+}
+
 /// A relayed peer's hop count, for list rows whose icon already shows the route.
 struct HopCountBadge: View {
     let peer: PeerInfo
@@ -389,6 +410,8 @@ struct PeerRow: View {
                     if peer.hopCount > 1 && !PeerTelemetry.isLora(peer) {
                         HopCountBadge(peer: peer, solid: selected)
                     }
+                    SignalBars(bars: peer.signalBars, onHighlight: selected)
+                        .help(PeerTelemetry.routeQuality(peer))
                     BatteryIndicator(peer: peer, onHighlight: selected)
                     SoundIndicator(peer: peer, onHighlight: selected)
                 }

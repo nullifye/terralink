@@ -16,7 +16,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Eco
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -67,7 +69,7 @@ import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onQuit: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onQuit: () -> Unit) {
     val mode by NodeRepository.beaconMode.collectAsStateWithLifecycle()
     val identity by NodeRepository.identity.collectAsStateWithLifecycle()
     val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
@@ -149,6 +151,16 @@ fun SettingsScreen(onBack: () -> Unit, onQuit: () -> Unit) {
             SectionFooter("Tap your name to change it. Nearby devices see the new name within a few seconds.")
 
             UpdatesSection()
+
+            SectionHeader("Troubleshooting")
+            GroupCard {
+                ListRow(
+                    Icons.Filled.Insights, tl.accent, "Diagnostics",
+                    subtitle = "Routes, lost peers and link trouble",
+                    onClick = onDiagnostics,
+                ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }
+            }
+            SectionFooter("Share the report when a device can't see another.")
 
             SectionHeader("Radio")
             GroupCard {

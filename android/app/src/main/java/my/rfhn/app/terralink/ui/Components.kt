@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -185,6 +186,30 @@ fun HopCount(p: uniffi.terralink_core.PeerInfo) {
     val c = if (p.slowRoute) tl.amber else tl.orange
     Box(Modifier.semantics(mergeDescendants = true) { contentDescription = if (p.slowRoute) "$hops hops via LoRa" else "$hops hops" }) {
         Capsule("$hops", c, c.copy(alpha = 0.18f))
+    }
+}
+
+/** 0–3 bars for how well a peer is reached (worked out by the core from its route). */
+@Composable
+fun SignalBars(bars: Int, modifier: Modifier = Modifier) {
+    val color = when {
+        bars >= 3 -> tl.green
+        bars == 2 -> tl.orange
+        bars == 1 -> tl.red
+        else -> tl.secondary
+    }
+    Row(
+        modifier.semantics(mergeDescendants = true) { contentDescription = "Signal $bars of 3" },
+        horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        for (i in 1..3) {
+            Box(
+                Modifier.width(3.dp).height((3 + i * 3).dp)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(if (i <= bars) color else tl.secondary.copy(alpha = 0.3f)),
+            )
+        }
     }
 }
 

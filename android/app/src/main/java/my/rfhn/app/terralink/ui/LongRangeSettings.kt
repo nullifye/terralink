@@ -261,5 +261,9 @@ fun BluetoothLongRangeSection() {
             )
         }
     }
-    SectionFooter("Bluetooth Long Range (LE Coded PHY) reaches several times farther than normal Bluetooth, in the open. Macs and older phones use normal range.")
+    SectionFooter(
+        "Bluetooth Long Range (LE Coded PHY) reaches several times farther than normal Bluetooth, in the open. " +
+            "Links to phones that have it switch to Long Range by themselves when the signal weakens, and back to " +
+            "faster normal Bluetooth when it is strong again. Macs and older phones use normal range.",
+    )
 }

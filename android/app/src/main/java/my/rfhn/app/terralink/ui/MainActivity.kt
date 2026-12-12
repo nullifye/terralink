@@ -31,6 +31,7 @@ sealed interface Screen {
     data object Radar : Screen
     data class Chat(val channel: Channel) : Screen
     data object Settings : Screen
+    data object Diagnostics : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -137,10 +138,18 @@ class MainActivity : ComponentActivity() {
             }
             Screen.Settings -> {
                 BackHandler { screen = Screen.Radar }
-                SettingsScreen(onBack = { screen = Screen.Radar }, onQuit = {
-                    stopService(Intent(this, TerraLinkService::class.java))
-                    finishAndRemoveTask()
-                })
+                SettingsScreen(
+                    onBack = { screen = Screen.Radar },
+                    onDiagnostics = { screen = Screen.Diagnostics },
+                    onQuit = {
+                        stopService(Intent(this, TerraLinkService::class.java))
+                        finishAndRemoveTask()
+                    },
+                )
+            }
+            Screen.Diagnostics -> {
+                BackHandler { screen = Screen.Settings }
+                DiagnosticsScreen(onBack = { screen = Screen.Settings })
             }
         }
     }

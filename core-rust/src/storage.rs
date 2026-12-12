@@ -3,7 +3,11 @@
 
 use crate::{CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError};
 use rusqlite::{params, Connection};
-use std::{collections::HashSet, path::Path, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Mutex,
+};
 
 pub struct MessageStore {
     conn: Mutex<Connection>,
@@ -317,6 +321,33 @@ impl MessageStore {
         )
         .map(|n| n > 0)
         .unwrap_or(false)
+    }
+
+    /// Makes `recipient`'s queued messages due now (a new path to it opened). True when any were.
+    pub fn retry_now(&self, recipient: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE messages SET last_attempt = 0
+             WHERE is_outgoing = 1 AND status IN (0, 1) AND recipient_id = ?1 AND last_attempt > 0",
+            params![recipient],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// Messages waiting for delivery, per recipient.
+    pub fn queued_counts(&self) -> HashMap<String, u32> {
+        let Ok(conn) = self.conn.lock() else { return HashMap::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT recipient_id, COUNT(*) FROM messages
+             WHERE is_outgoing = 1 AND status IN (0, 1) AND recipient_id IS NOT NULL
+             GROUP BY recipient_id",
+        ) else {
+            return HashMap::new();
+        };
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     pub fn mark_attempt(&self, message_id: &str, now: u64) {
@@ -729,6 +760,26 @@ mod tests {
         assert_eq!((o[0].attempts, o[0].last_attempt, o[0].timestamp, o[0].queued_at), (0, 0, 1, 100_000));
         assert_eq!(s.get_message("m1").unwrap().status, DeliveryStatus::Pending);
         assert!(!s.requeue_failed("m1", 100_001)); // already queued
+    }
+
+    #[test]
+    fn a_new_path_makes_queued_messages_due_and_counts_them() {
+        let s = MessageStore::in_memory();
+        s.insert_message(&msg("m1", Some("bob"), true, DeliveryStatus::Sent)).unwrap();
+        s.insert_message(&msg("m2", Some("bob"), true, DeliveryStatus::Pending)).unwrap();
+        s.insert_message(&msg("m3", Some("eve"), true, DeliveryStatus::Pending)).unwrap();
+        s.insert_message(&msg("m4", Some("bob"), true, DeliveryStatus::Delivered)).unwrap();
+        // Nothing sent yet: nothing to bring forward.
+        assert!(!s.retry_now("bob"));
+        s.mark_attempt("m1", 50);
+        s.mark_attempt("m3", 50);
+        assert!(s.retry_now("bob"));
+        let o = s.outbox(10);
+        let last = |id: &str| o.iter().find(|i| i.message_id == id).unwrap().last_attempt;
+        assert_eq!((last("m1"), last("m3")), (0, 50));
+        assert_eq!(o.iter().find(|i| i.message_id == "m1").unwrap().attempts, 1);
+        let counts = s.queued_counts();
+        assert_eq!((counts.get("bob"), counts.get("eve"), counts.len()), (Some(&2), Some(&1), 2));
     }
 
     #[test]

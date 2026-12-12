@@ -10,7 +10,7 @@ use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
@@ -474,6 +474,68 @@ impl PeerEntry {
     }
 }
 
+/// Cost of reaching a neighbour over `link`: Wi-Fi beats Bluetooth beats LoRa.
+fn link_cost(link: &LinkTarget) -> u8 {
+    match link {
+        LinkTarget::Tcp(_) => 0,
+        LinkTarget::Ble(_) => 1,
+        LinkTarget::Lora { .. } | LinkTarget::LoraCast(_) => 2,
+    }
+}
+
+/// 0–3 bars for how well a peer is reached: the weakest of its first hop (Wi-Fi is strong,
+/// Bluetooth goes by signal strength, LoRa is weak), its hop count, a LoRa crossing and the
+/// round-trip time. 0 = no route.
+pub fn signal_bars(first_hop: Option<(LinkTarget, i16)>, hops: u8, slow: bool, rtt_ms: Option<f32>) -> u8 {
+    let link = match first_hop {
+        None => return 0,
+        Some((LinkTarget::Tcp(_), _)) => 3,
+        Some((LinkTarget::Ble(_), rssi)) if rssi == RSSI_UNKNOWN => 2,
+        Some((LinkTarget::Ble(_), rssi)) if rssi >= -70 => 3,
+        Some((LinkTarget::Ble(_), rssi)) if rssi >= -85 => 2,
+        Some((LinkTarget::Ble(_), _)) => 1,
+        Some((LinkTarget::Lora { .. } | LinkTarget::LoraCast(_), _)) => 1,
+    };
+    let route = match hops {
+        0 | 1 => 3,
+        2 | 3 => 2,
+        _ => 1,
+    };
+    let lora = if slow { 1 } else { 3 };
+    let rtt = match rtt_ms {
+        Some(ms) if ms > 1500.0 => 1,
+        Some(ms) if ms > 400.0 => 2,
+        _ => 3,
+    };
+    link.min(route).min(lora).min(rtt)
+}
+
+/// What the diagnostics screen shows about one peer's route.
+pub struct RouteDiag {
+    pub id: String,
+    pub name: String,
+    /// How it is reached, in words.
+    pub route: String,
+    pub heard: Duration,
+    pub ip_heard: Option<Duration>,
+    pub lora_heard: Option<Duration>,
+    pub addr: Option<SocketAddr>,
+    pub bars: u8,
+    pub rtt_ms: Option<f32>,
+    pub rssi: i16,
+}
+
+/// True when `ip` is on one of the local IPv4 networks (`(address, netmask)`), or on this host.
+fn on_local_net(ip: IpAddr, nets: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    match ip {
+        IpAddr::V4(v4) if v4.is_loopback() => true,
+        IpAddr::V4(v4) => nets
+            .iter()
+            .any(|(a, m)| u32::from(v4) & u32::from(*m) == u32::from(*a) & u32::from(*m)),
+        IpAddr::V6(_) => true,
+    }
+}
+
 /// The beacon interval a peer advertised; zero when unknown.
 fn peer_beacon(e: &PeerEntry) -> Duration {
     Duration::from_secs(u64::from(e.status.beacon_secs.min(300)))
@@ -633,6 +695,7 @@ impl RoutingTable {
         };
         let slow_route = self.slow_entry(e, now);
         let rssi = e.effective_rssi(now);
+        let signal_bars = signal_bars(self.first_hop(e, now), e.hops, slow_route, e.rtt_ms);
         Some(PeerInfo {
             peer_id: id.to_string(),
             display_name: e.name.clone(),
@@ -658,7 +721,57 @@ impl RoutingTable {
             reachable_peers: e.status.reach,
             sound_mode: SoundMode::from_wire(e.status.sound),
             volume_percent: e.status.volume,
+            signal_bars,
         })
+    }
+
+    /// The link to the first hop towards `e`, with that neighbour's Bluetooth signal.
+    fn first_hop(&self, e: &PeerEntry, now: Instant) -> Option<(LinkTarget, i16)> {
+        let n = match &e.via {
+            None => e,
+            Some(v) => self.peers.get(v)?,
+        };
+        self.link_of(n, now).map(|l| (l, n.effective_rssi(now)))
+    }
+
+    /// The signal bars `id` shows now.
+    pub fn bars(&self, id: &str) -> u8 {
+        self.info(id).map_or(0, |i| i.signal_bars)
+    }
+
+    /// Everything the diagnostics screen shows, for every peer.
+    pub fn diagnostics(&self, now: Instant) -> Vec<RouteDiag> {
+        let name_of = |id: &str| self.peers.get(id).map_or_else(|| id.chars().take(8).collect(), |e| e.name.clone());
+        self.peers
+            .iter()
+            .map(|(id, e)| {
+                let route = match (&e.via, self.link_of(e, now)) {
+                    (Some(v), _) => {
+                        let lora = if self.slow_entry(e, now) { ", crosses LoRa" } else { "" };
+                        format!("via {} ({} hops{lora})", name_of(v), e.hops)
+                    }
+                    (None, Some(LinkTarget::Tcp(a))) if self.ip_fresh(e, now) => format!("Wi-Fi {a}"),
+                    (None, Some(LinkTarget::Tcp(a))) => format!("Wi-Fi {a} (quiet)"),
+                    (None, Some(LinkTarget::Ble(b))) => format!("Bluetooth link {b}"),
+                    (None, Some(LinkTarget::Lora { radio, node })) => format!("LoRa radio {radio}, node !{node:08x}"),
+                    (None, Some(LinkTarget::LoraCast(radio))) => format!("LoRa radio {radio}"),
+                    (None, None) => "no route".to_string(),
+                };
+                let ago = |t: Instant| now.saturating_duration_since(t);
+                RouteDiag {
+                    id: id.clone(),
+                    name: e.name.clone(),
+                    route,
+                    heard: ago(e.last_seen),
+                    ip_heard: e.ip_seen.map(ago),
+                    lora_heard: e.lora_seen.map(ago),
+                    addr: if e.via.is_none() { e.addr } else { None },
+                    bars: signal_bars(self.first_hop(e, now), e.hops, self.slow_entry(e, now), e.rtt_ms),
+                    rtt_ms: e.rtt_ms,
+                    rssi: e.effective_rssi(now),
+                }
+            })
+            .collect()
     }
 
     /// `info()` for a change that is about to be reported, remembering what the UI was shown.
@@ -1055,6 +1168,47 @@ impl RoutingTable {
         Some((None, lost))
     }
 
+    /// A connection to a neighbour's address failed or timed out: stop counting its IP as
+    /// working, so Bluetooth or LoRa can take over (and a Bluetooth link may open). Its next IP
+    /// traffic counts again. Returns its info when that changed how it is reached.
+    pub fn ip_failed(&mut self, addr: SocketAddr, now: Instant) -> Option<PeerInfo> {
+        let id = self
+            .peers
+            .iter()
+            .find(|(_, e)| e.via.is_none() && e.addr == Some(addr) && e.ip_seen.is_some())
+            .map(|(id, _)| id.clone())?;
+        let before = self.peers.get(&id).and_then(|e| self.link_of(e, now));
+        self.peers.get_mut(&id)?.ip_seen = None;
+        let after = self.peers.get(&id).and_then(|e| self.link_of(e, now));
+        (before != after).then(|| self.emit(&id, now)).flatten()
+    }
+
+    /// This device's networks changed to `nets` (`(address, netmask)`): neighbours whose
+    /// address is on none of them can't be reached over IP any more. Returns the info of those
+    /// now reached another way.
+    pub fn ip_unroutable(&mut self, nets: &[(Ipv4Addr, Ipv4Addr)], now: Instant) -> Vec<PeerInfo> {
+        let ids: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, e)| {
+                e.via.is_none() && e.ip_seen.is_some() && e.addr.is_some_and(|a| !on_local_net(a.ip(), nets))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut changed = Vec::new();
+        for id in ids {
+            let before = self.peers.get(&id).and_then(|e| self.link_of(e, now));
+            if let Some(e) = self.peers.get_mut(&id) {
+                e.ip_seen = None;
+            }
+            let after = self.peers.get(&id).and_then(|e| self.link_of(e, now));
+            if before != after {
+                changed.extend(self.emit(&id, now));
+            }
+        }
+        changed
+    }
+
     /// A LoRa radio went away. Returns peers whose route changed and every peer lost with it.
     pub fn drop_lora(&mut self, radio: u32, now: Instant) -> (Vec<PeerInfo>, Vec<String>) {
         let ids: Vec<String> = self
@@ -1095,6 +1249,8 @@ impl RoutingTable {
         }
         self.touch_direct(via, false, now);
         let via_lora = self.peers.get(via).is_some_and(|n| self.on_lora(n, now));
+        let cost_of = |t: &Self, v: &str| t.peers.get(v).and_then(|n| t.link_of(n, now)).map_or(u8::MAX, |l| link_cost(&l));
+        let new_cost = cost_of(self, via);
         let epoch = now_epoch();
         let mut changed_ids = Vec::new();
         if let (Some(st), Some(e)) = (via_status, self.peers.get_mut(via)) {
@@ -1127,6 +1283,7 @@ impl RoutingTable {
             let new_slow = p.slow || via_lora;
             // (direct, slow) of what we have now.
             let existing = self.peers.get(&p.id).map(|e| (e.via.is_none(), self.slow_entry(e, now)));
+            let old_cost = self.peers.get(&p.id).and_then(|e| e.via.as_deref()).map_or(u8::MAX, |v| cost_of(self, v));
             match (existing, self.peers.get_mut(&p.id)) {
                 // A LoRa neighbour that a faster route now reaches: use the route, and keep
                 // LoRa for when it goes.
@@ -1146,8 +1303,9 @@ impl RoutingTable {
                 }
                 (Some((true, _)), _) => {}
                 (Some((false, old_slow)), Some(e)) => {
-                    // Fast routes beat slow ones, then fewer hops win.
-                    if e.via.as_deref() == Some(via) || (new_slow, hops) < (old_slow, e.hops) {
+                    // Fast routes beat slow ones, then fewer hops win, then a next hop on
+                    // Wi-Fi beats one on Bluetooth.
+                    if e.via.as_deref() == Some(via) || (new_slow, hops, new_cost) < (old_slow, e.hops, old_cost) {
                         let changed = e.hops != hops
                             || e.via.as_deref() != Some(via)
                             || e.parent != parent
@@ -1450,6 +1608,94 @@ mod tests {
         assert!(lost.is_empty());
         assert_eq!(info.unwrap().link_kind, LinkKind::Bluetooth);
         assert_eq!(t.direct_link(&c), Some(LinkTarget::Ble(7)));
+    }
+
+    #[test]
+    fn signal_bars_take_the_weakest_part_of_the_route() {
+        let tcp = Some((LinkTarget::Tcp(addr(1)), RSSI_UNKNOWN));
+        let ble = |rssi| Some((LinkTarget::Ble(1), rssi));
+        assert_eq!(signal_bars(None, 1, false, None), 0);
+        assert_eq!(signal_bars(tcp, 1, false, Some(20.0)), 3);
+        assert_eq!(signal_bars(ble(-60), 1, false, None), 3);
+        assert_eq!(signal_bars(ble(RSSI_UNKNOWN), 1, false, None), 2);
+        assert_eq!(signal_bars(ble(-80), 1, false, None), 2);
+        assert_eq!(signal_bars(ble(-95), 1, false, None), 1);
+        assert_eq!(signal_bars(Some((LinkTarget::Lora { radio: 1, node: 2 }, RSSI_UNKNOWN)), 1, true, None), 1);
+        // Hops, a LoRa crossing and a slow round trip each cap the bars.
+        assert_eq!(signal_bars(tcp, 2, false, None), 2);
+        assert_eq!(signal_bars(tcp, 4, false, None), 1);
+        assert_eq!(signal_bars(tcp, 2, true, None), 1);
+        assert_eq!(signal_bars(tcp, 1, false, Some(600.0)), 2);
+        assert_eq!(signal_bars(tcp, 1, false, Some(2000.0)), 1);
+    }
+
+    #[test]
+    fn a_route_through_a_wifi_neighbour_beats_one_through_bluetooth() {
+        let (a, b, c, d) = (pid('a'), pid('b'), pid('c'), pid('d'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        // B is on Bluetooth (its IP went quiet), C on Wi-Fi. Both reach D in one hop.
+        direct(&mut t, &b, addr(2), now - Duration::from_secs(60));
+        ble(&mut t, &b, 7, now);
+        direct(&mut t, &c, addr(3), now);
+        t.apply_announce(&b, &[ap(&d, "Delta", 1)], None, now);
+        assert_eq!(t.next_hop(&d).unwrap().0, b);
+        t.apply_announce(&c, &[ap(&d, "Delta", 1)], None, now);
+        assert_eq!(t.next_hop(&d).unwrap().0, c, "same hops, but C is on Wi-Fi");
+        // B's announce doesn't take it back.
+        t.apply_announce(&b, &[ap(&d, "Delta", 1)], None, now);
+        assert_eq!(t.next_hop(&d).unwrap().0, c);
+        assert_eq!(t.info(&d).unwrap().signal_bars, 2);
+    }
+
+    #[test]
+    fn failed_connections_and_left_networks_let_other_links_take_over() {
+        let (a, b, c, d) = (pid('a'), pid('b'), pid('c'), pid('d'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        direct(&mut t, &b, addr(2), now);
+        // C is also heard on LoRa.
+        direct(&mut t, &c, addr(3), now);
+        lora(&mut t, &c, 1, 0x33, now);
+        assert_eq!(t.direct_link(&c), Some(LinkTarget::Tcp(addr(3))));
+        // A failed connect to C: LoRa carries its traffic now.
+        assert_eq!(t.ip_failed(addr(3), now).unwrap().link_kind, LinkKind::Lora);
+        assert!(t.ip_failed(addr(3), now).is_none(), "only once");
+        // B has nothing else, so it stays on IP, but a Bluetooth link may open to it now.
+        assert!(!t.ble_wanted(&b[..8]));
+        assert!(t.ip_failed(addr(2), now).is_none());
+        assert!(t.ble_wanted(&b[..8]));
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        // IP traffic counts again.
+        t.touch_direct(&b, true, now);
+        assert!(!t.ble_wanted(&b[..8]));
+
+        // This device left 10.0.0.0/8 for 192.168.1.0/24: D (10.0.0.1) can't be reached there,
+        // a same-host peer can.
+        let mut t = RoutingTable::new(&a);
+        direct(&mut t, &d, addr(4), now);
+        lora(&mut t, &d, 1, 0x44, now);
+        direct(&mut t, &b, SocketAddr::from(([127, 0, 0, 1], 5)), now);
+        let on_lan = [(Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(255, 0, 0, 0))];
+        assert!(t.ip_unroutable(&on_lan, now).is_empty());
+        let moved = t.ip_unroutable(&[(Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(255, 255, 255, 0))], now);
+        assert_eq!(moved.iter().map(|i| (i.peer_id.clone(), i.link_kind)).collect::<Vec<_>>(), vec![(d.clone(), LinkKind::Lora)]);
+        assert!(!t.ble_wanted(&b[..8]));
+    }
+
+    #[test]
+    fn diagnostics_describe_each_route() {
+        let (a, b, c) = (pid('a'), pid('b'), pid('c'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        direct(&mut t, &b, addr(2), now);
+        t.apply_announce(&b, &[ap(&c, "Charlie", 1)], None, now);
+        let mut d = t.diagnostics(now);
+        d.sort_by(|x, y| x.id.cmp(&y.id));
+        assert_eq!(d[0].route, "Wi-Fi 10.0.0.1:2");
+        assert_eq!((d[0].addr, d[0].bars, d[0].ip_heard), (Some(addr(2)), 3, Some(Duration::ZERO)));
+        assert_eq!(d[1].route, format!("via {} (2 hops)", t.info(&b).unwrap().display_name));
+        assert_eq!((d[1].addr, d[1].bars), (None, 2));
     }
 
     #[test]
