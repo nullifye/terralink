@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TerraLink · Off-grid encrypted messenger</title>
-<meta name="description" content="Off-grid encrypted messenger for Android and macOS: chat, voice calls and emergency broadcasts over a local Wi-Fi/Bluetooth mesh, with no internet or servers.">
+<meta name="description" content="Off-grid encrypted messenger for Android and macOS: chat, voice calls and emergency broadcasts over a local Wi-Fi, Bluetooth and LoRa mesh, with no internet or servers.">
 <meta property="og:title" content="TerraLink: talk when the network is down">
 <meta property="og:description" content="Encrypted chat, voice calls, walkie-talkie and emergency broadcasts over a local Wi-Fi/Bluetooth mesh. No internet, no servers, no accounts.">
 <meta property="og:image" content="https://nullifye.github.io/terralink/assets/icon-512.png">
@@ -198,6 +198,9 @@
     <symbol id="i-android" viewBox="0 0 24 24"><path fill="currentColor" d="M17.6 9.5 19.4 6.3a.4.4 0 0 0-.7-.4l-1.8 3.2A10.9 10.9 0 0 0 12 8a10.9 10.9 0 0 0-4.9 1.1L5.3 5.9a.4.4 0 0 0-.7.4l1.8 3.2A10 10 0 0 0 1.5 17h21a10 10 0 0 0-4.9-7.5ZM7 14.3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm10 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></symbol>
     <symbol id="i-apple" viewBox="0 0 24 24"><path fill="currentColor" d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7a4.6 4.6 0 0 0-3.6-2c-1.5-.2-3 .9-3.7.9-.8 0-2-.9-3.2-.9a4.8 4.8 0 0 0-4 2.5c-1.7 3-.5 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.5s1.7-.8 3.2-.8 1.9.8 3.2.8 2.1-1.2 2.9-2.4a10 10 0 0 0 1.3-2.7 4.2 4.2 0 0 1-2.4-4ZM14 5.3A4.3 4.3 0 0 0 15 2a4.4 4.4 0 0 0-2.9 1.5 4.1 4.1 0 0 0-1 3.1A3.6 3.6 0 0 0 14 5.3Z"/></symbol>
     <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 1.5a10.5 10.5 0 0 0-3.3 20.5c.5.1.7-.2.7-.5v-1.9c-2.9.6-3.5-1.2-3.5-1.2-.5-1.2-1.2-1.6-1.2-1.6-1-.6.1-.6.1-.6 1 .1 1.6 1.1 1.6 1.1.9 1.6 2.5 1.1 3.1.9.1-.7.4-1.1.7-1.4-2.3-.3-4.8-1.2-4.8-5.2 0-1.1.4-2.1 1.1-2.8-.1-.3-.5-1.4.1-2.8 0 0 .9-.3 2.9 1.1a10 10 0 0 1 5.3 0c2-1.4 2.9-1.1 2.9-1.1.6 1.4.2 2.5.1 2.8.7.7 1.1 1.7 1.1 2.8 0 4-2.5 4.9-4.8 5.2.4.3.7 1 .7 2v3c0 .3.2.6.7.5A10.5 10.5 0 0 0 12 1.5Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></g></symbol>
+    <symbol id="i-antenna" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12v10M9 22h6"/><circle cx="12" cy="10" r="2"/><path d="M8.5 6.5a5 5 0 0 0 0 7M15.5 6.5a5 5 0 0 1 0 7M5.6 3.6a9 9 0 0 0 0 12.8M18.4 3.6a9 9 0 0 1 0 12.8"/></g></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h11M10 12h11M10 18h11"/><path d="m3 6 1.5 1.5L7 5M3 12l1.5 1.5L7 11M3 18l1.5 1.5L7 17"/></g></symbol>
   </defs>
 </svg>
 
@@ -240,7 +243,7 @@
             <div><b>Aisyah</b><div class="sub">End-to-end encrypted · Pixel 8 · ~4 m</div></div></div>
           <div class="meta">Aisyah · 10:31 · Direct</div>
           <div class="bubble">Water point is at the school hall. Map: <a href="#">maps.app/x7Kq</a></div>
-          <div class="meta me">You · 10:32 · ✓✓</div>
+          <div class="meta me">You · 10:32 · <span title="Read" style="color:var(--teal);font-weight:700;letter-spacing:-1px">///</span></div>
           <div class="bubble me">On my way with 2 more people. Calling you on PTT when we're close.</div>
         </div>
       </div>
@@ -279,11 +282,12 @@
       <div class="card"><div class="icon"><svg><use href="#i-chat"/></svg></div>
         <h3>Mesh messaging</h3>
         <p>Messages hop from device to device, up to 5 hops. If someone is out of range, the message waits and is
-          delivered when a route appears. Delivery ticks show when it arrives.</p></div>
+          delivered when a route appears. Marks show it sent <b>/</b>, delivered <b>//</b> and read <b>///</b>, and
+          read receipts can be turned off.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-phone"/></svg></div>
         <h3>Voice calls &amp; walkie-talkie</h3>
-        <p>Full-duplex calls or push-to-talk between nearby devices. Uses the Opus codec at about 16–20 kbps, with
-          error correction for lost packets.</p></div>
+        <p>Full-duplex calls or push-to-talk between nearby devices on Wi-Fi, with a ringback tone while the other
+          side rings. Uses the Opus codec at about 16–20 kbps, with error correction for lost packets.</p></div>
       <div class="card"><div class="icon red"><svg><use href="#i-alert"/></svg></div>
         <h3>Emergency broadcast</h3>
         <p>A pinned channel that reaches every device within 5 hops. Each broadcast is signed, so forged alerts are
@@ -294,12 +298,13 @@
           30-digit safety number in person to verify who you're talking to.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-radar"/></svg></div>
         <h3>Peer radar</h3>
-        <p>See who's nearby and how to reach them: direct or N hops away, distance estimated from Bluetooth signal
-          strength, device, battery and whether their sound is on.</p></div>
+        <p>See who's nearby and how to reach them: Wi-Fi, Bluetooth, LoRa or N hops away, signal bars for the
+          route, distance estimated from Bluetooth signal, battery and whether their sound is on. Or see it all on
+          the mesh map.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-wifi"/></svg></div>
         <h3>Any local network</h3>
-        <p>Works on shared Wi-Fi, a phone hotspot or an Android Wi-Fi Direct group with no router at all. Bluetooth
-          helps devices find each other's address.</p></div>
+        <p>Works on shared Wi-Fi, a phone hotspot or an Android Wi-Fi Direct group with no router at all. With no
+          Wi-Fi, messages travel over Bluetooth between phones and Macs, and switch back the moment Wi-Fi returns.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-shield"/></svg></div>
         <h3>Spam protection</h3>
         <p>Block a peer for yourself while still relaying their traffic for others. Trusted Peers Only mode turns
@@ -307,7 +312,19 @@
       <div class="card"><div class="icon"><svg><use href="#i-link"/></svg></div>
         <h3>Smart messages</h3>
         <p>Links, email addresses and phone numbers open with a tap, and any message can be copied with a long-press
-          or a right-click.</p></div>
+          or a right-click. A message that couldn't be delivered can be retried.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-search"/></svg></div>
+        <h3>Search your chats</h3>
+        <p>Find any message in a conversation and jump straight to it. Older messages load as you go back, and
+          unread counts stay put after a restart.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-antenna"/></svg></div>
+        <h3>Reach kilometres</h3>
+        <p>Pair a Meshtastic LoRa radio for short texts over 2–10 km, link sites with long-range Wi-Fi bridges,
+          and let Android phones switch to Bluetooth Long Range when the signal gets weak.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-check"/></svg></div>
+        <h3>Setup check &amp; diagnostics</h3>
+        <p>One screen shows whether Wi-Fi, Bluetooth, permissions and battery settings are ready, with a fix button
+          for each. Diagnostics explain how each peer is reached and why one dropped out.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-update"/></svg></div>
         <h3>Updates when online</h3>
         <p>When you do have internet, both apps can check GitHub for a new version and download it, or you can turn
@@ -324,13 +341,15 @@
         node that also relays for others.</p>
       <ol class="steps">
         <li><h4>Discover</h4><p>Each device sends a small beacon every 5 seconds (Emergency mode) or 30 seconds (Eco
-          mode) on the local network, plus a Bluetooth beacon with its address.</p></li>
+          mode) on the local network, and every 2 seconds for half a minute after it starts or its network changes,
+          plus a Bluetooth beacon with its address.</p></li>
         <li><h4>Connect securely</h4><p>Devices open a direct link and run a Noise handshake. A device's ID is derived
           from its key, so nobody can pose as someone else.</p></li>
         <li><h4>Relay</h4><p>Nodes share who they can reach. A message to someone three hops away travels through
           the devices in between, which can't read it.</p></li>
-        <li><h4>Deliver, or wait</h4><p>Out of range? The message waits on your device and is retried until a route
-          appears. Then you get a delivery tick.</p></li>
+        <li><h4>Deliver, or wait</h4><p>Out of range? The message waits on your device and goes out the moment a
+          route appears, several at once if they've piled up. Then you see it delivered, and read once they open
+          it.</p></li>
       </ol>
     </div>
     <svg class="mesh" viewBox="0 0 520 380" role="img" aria-label="Diagram: a message hops from You through two relays to Ben, with a Bluetooth link to a nearby phone">
@@ -370,6 +389,8 @@
           <li><strong>Safety numbers</strong> let two people confirm they're talking to the right device.</li>
           <li><strong>Blocking is personal.</strong> A blocked peer can't reach you, and your device quietly keeps
             relaying for everyone else.</li>
+          <li><strong>Read receipts are your choice.</strong> Turn them off and nobody sees when you've read their
+            messages.</li>
           <li><strong>Internet is optional.</strong> The only online request is the update check, which you can turn off.</li>
         </ul>
       </div>
@@ -380,10 +401,10 @@
             sound mode). This is how the radar works.</li>
           <li><strong>Distance is an estimate</strong> from Bluetooth signal strength. Walls and pockets can make
             someone look farther away than they are.</li>
-          <li><strong>Voice needs a direct link.</strong> Calls work between devices in range of each other; text
-            can relay up to 5 hops.</li>
-          <li><strong>Range depends on the radio.</strong> Each hop is limited by Wi-Fi or Bluetooth coverage; every
-            extra device that joins can relay and extend the mesh.</li>
+          <li><strong>Voice needs a direct Wi-Fi link.</strong> Calls work between devices on the same Wi-Fi,
+            hotspot or Wi-Fi Direct group. Over Bluetooth, LoRa or relays it's text only, up to 5 hops.</li>
+          <li><strong>Range depends on the radio.</strong> Each hop is limited by Wi-Fi, Bluetooth or LoRa
+            coverage; every extra device that joins can relay and extend the mesh.</li>
         </ul>
       </div>
     </div>
@@ -400,7 +421,7 @@
         <ol>
           <li>Download the APK on your phone. Most phones need the <span class="mono">arm64-v8a</span> one.</li>
           <li>Open it and allow your browser to install apps when Android asks.</li>
-          <li>Pick a display name. You're on the mesh.</li>
+          <li>Pick a display name and allow the permissions. A setup check shows anything still missing.</li>
         </ol>
         <div class="cta">
           <a class="btn primary js-dl-android" href="https://github.com/nullifye/terralink/releases/latest">
@@ -415,7 +436,7 @@
           <li>Download the DMG and drag TerraLink into Applications.</li>
           <li>The first time, macOS may say it can't verify the app: open <strong>System Settings › Privacy &amp;
             Security</strong> and click <strong>Open Anyway</strong>.</li>
-          <li>Allow Bluetooth, microphone and notifications when asked.</li>
+          <li>Allow Bluetooth, microphone and notifications when asked. A setup check shows anything still missing.</li>
         </ol>
         <div class="cta">
           <a class="btn primary js-dl-mac" href="https://github.com/nullifye/terralink/releases/latest">

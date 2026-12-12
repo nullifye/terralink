@@ -1,7 +1,8 @@
 # Project TerraLink — Off-Grid P2P Emergency & Local Communication
 
 Zero-internet peer-to-peer text messaging, multi-hop mesh relay, and full-duplex / push-to-talk voice over local
-wireless networks (shared Wi-Fi/LAN, mobile hotspot, Android Wi-Fi Direct group). See [PRD.md](PRD.md).
+wireless networks (shared Wi-Fi/LAN, mobile hotspot, Android Wi-Fi Direct group), with Bluetooth LE links when there
+is no Wi-Fi and Meshtastic LoRa radios for kilometre range. See [PRD.md](PRD.md).
 
 ```
 core-rust/   Rust engine shared by both apps (UniFFI bindings + real-time C audio ABI)
@@ -15,12 +16,13 @@ macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
 |---|---|
 | Identity | Ed25519 identity key + X25519 Noise static key in `identity.key` (0600). PeerID = BLAKE2s(ed25519 pub)[..16] |
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
-| Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”), routed handshakes, encrypted delivery receipts, store-and-forward outbox with retry/back-off |
+| Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
 | Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; raw UDP for voice |
-| Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast; BLE beacon for out-of-band IP/port exchange; manual “connect by address” |
+| Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
 | Voice | Opus 16 kHz / 20 ms / ~16–20 kbps with in-band FEC; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
-| Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered / Failed) |
+| Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered → Read, or Failed), unread counts that survive a restart, paged history and search |
+| Shared UI rules | `labels.rs` works out what both apps show about a peer (route kind, whether it can be called, distance, signal, route, battery, sound and beacon labels) and hands it over in `PeerInfo.status`, so Android and the Mac always agree |
 
 ## Prerequisites
 
@@ -35,7 +37,7 @@ macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
 ### Rust core: tests and two-node CLI
 ```bash
 cd core-rust
-cargo test                                  # unit tests + 3-node in-process mesh/voice test
+cargo test                                  # unit tests + in-process mesh, voice, batching and failover tests
 cargo run --release --bin cli_test -- --name Alpha --port 45101
 cargo run --release --bin cli_test -- --name Bravo --port 45102 --tone 440   # 2nd terminal
 # commands: /peers /all MSG /dm PEER MSG /call PEER [ptt] /accept /hangup /ptt on|off /stats /connect IP:PORT
@@ -113,13 +115,49 @@ publishes the release, and the apps find it on their next check.
 - **No Wi-Fi at all, Bluetooth on:** messages still work over Bluetooth links (see below).
 - **Kilometres apart:** see [Reaching 5 km](#reaching-5-km).
 - Voice calls need a direct (1-hop) IP link. Text messages travel up to 5 hops.
+- **Network changes** (joining Wi-Fi, starting a hotspot, losing a network) are picked up within about a second,
+  and the device beacons fast for half a minute so others find it quickly.
+
+## Setup check and diagnostics
+
+- **Setup Check** lists what TerraLink needs, what is ready and what is missing, each with a button that opens the
+  right system setting or asks for the permission. It appears once after setup (and once after updating from a build without it),
+  then from Settings › Troubleshooting (Android) or *Help › Setup Check…* (Mac).
+  - Android: Wi-Fi, Bluetooth, Nearby devices (Location on Android 11 and older), location services (Android 11 and
+    older), microphone, notifications, and battery optimisation, which can pause TerraLink with the screen off.
+  - Mac: network, Bluetooth, microphone and notifications.
+- **Diagnostics** (Settings › Troubleshooting › Diagnostics on Android, *Help › Diagnostics…* or ⌥⌘D on the Mac)
+  show each peer's route in words, when it was last heard, its signal and round trip, queued messages, link
+  restarts and failed connects, plus recently lost peers and why they left. Copy or share the report when a device
+  can't see another.
+
+## Messages
+
+- **Status marks** on your messages, short to tall from left to right: a clock while queued, `/` sent, `//`
+  delivered (green), `///` read (blue), or a red mark when delivery failed.
+- **Read receipts** are sent when you open a chat. They go only to devices on 0.5.3 or later, and you can turn them
+  off in Settings (Privacy); then you don't send any.
+- **Retry:** long-press (Android) or right-click (Mac) a failed message and choose *Retry*. It gets a fresh 12
+  attempts over 24 hours.
+- **History and search:** a chat opens with its newest 200 messages; *Show earlier messages* loads more. The search
+  button (⌘F on the Mac) finds messages in the open chat; picking a result jumps to it and highlights it.
+- **Unread counts** are stored with the messages, so they survive a restart. They show inside the chat bubble in the
+  Nearby list. Missed calls count too; message requests and blocked peers never do.
+
+## Calls
+
+- Full-duplex voice calls and push-to-talk walkie-talkie need a direct Wi-Fi link (Wi-Fi, a hotspot or Wi-Fi
+  Direct). Over Bluetooth, LoRa or a relay the call buttons are disabled, and their hint says why.
+- The caller sees *Connecting…* until the other device rings, then *Ringing…* with a ringback tone (425 Hz, 1 s on,
+  4 s off) until the call is answered, declined or cancelled. Devices before 0.5.2 don't report ringing; the caller
+  then treats the invite reaching them as ringing.
 
 ## Bluetooth-only mode
 
 When no router, hotspot or Wi-Fi Direct group connects two devices but both have Bluetooth on, TerraLink links them
-over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers carry an indigo **Bluetooth** badge.
+over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show an indigo Bluetooth icon.
 
-- **What works:** end-to-end encrypted 1:1 chat with delivery ticks, the Emergency Channel, and multi-hop relay. A
+- **What works:** end-to-end encrypted 1:1 chat with delivery and read marks, the Emergency Channel, and multi-hop relay. A
   Bluetooth hop and a Wi-Fi hop mix freely on one route, so a phone with only Bluetooth can reach the whole Wi-Fi mesh
   through a neighbour.
 - **What doesn't:** voice calls and walkie-talkie. Their buttons are disabled with *Voice calls need Wi-Fi, a
@@ -167,7 +205,7 @@ radio and reconnects whenever it is in range.
 **What to expect:**
 - Every TerraLink device heard on the radio's LoRa mesh shows an amber **LoRa** badge; devices behind it show
   *N Hops · LoRa*. Chats over LoRa show *LoRa link: text only, and messages can take a minute.*
-- Text and the Emergency Channel work, with delivery ticks. Voice doesn't. Direct messages over LoRa are capped at
+- Text and the Emergency Channel work, with delivery marks. Voice doesn't. Direct messages over LoRa are capped at
   1,000 characters.
 - LoRa is slow (about 1 kbit/s on the default preset), and many regions cap airtime, for example at 10 % in Europe.
   TerraLink keeps LoRa traffic small: frames are deflated and split into 200-byte fragments; chat goes first, then
@@ -194,9 +232,13 @@ the link as on one network, voice included.
 ## Bluetooth Long Range
 
 Android phones whose Bluetooth supports LE Coded PHY also advertise and scan in Long Range mode, which reaches several
-times farther than normal Bluetooth, up to about 1 km in the open. Links to a peer seen over Long Range are opened
-over Long Range too. Both phones need it, so Macs and older phones stay on normal range. Settings → *Bluetooth* →
-*Long Range* switches it off, and reads *Not supported on this phone* where it isn't available.
+times farther than normal Bluetooth, up to about 1 km in the open. Both phones need it, so Macs and older phones stay
+on normal range. Settings → *Bluetooth* → *Long Range* switches it off, and reads *Not supported on this phone*
+where it isn't available.
+
+Links to a phone seen over Long Range switch automatically. Every 5 s the link's signal is read: two readings at or
+below -85 dBm move it to Long Range (Coded PHY, S8), and three at or above -70 dBm move it back to normal speed
+(1M PHY). macOS gives apps no control over this, so the Mac stays on normal Bluetooth.
 
 ## Mesh map
 
@@ -235,6 +277,8 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
   Otherwise the change rides on the next beacon. Builds before 0.3.0 ignore these fields. Update all devices together, because older builds may
   reject the longer frames.
 - **Computed locally, never sent:**
+  - **Signal bars (0–3)** and *Route quality*: the weakest of the first hop (Wi-Fi strong, Bluetooth by signal
+    strength, LoRa weak), the hop count, a LoRa crossing and the round-trip time.
   - **Distance:** from Bluetooth RSSI, using the log-distance model in `core-rust/src/telemetry.rs`
     (`TX_POWER_1M_DBM = -59`, `PATH_LOSS_EXPONENT = 2.7`, EMA α 0.3). Distance is shown only for direct peers;
     relayed peers show "N hops". Expect ±50 % or worse through walls and pockets. To calibrate, hold two devices
@@ -285,8 +329,8 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
 
 | Target (PRD) | Measured |
 |---|---|
-| APK < 8 MB | **4.03 MB** arm64-v8a, **3.53 MB** armeabi-v7a (release, R8) |
-| DMG < 8 MB | **2.1 MB** (universal arm64 + x86_64) |
+| APK < 8 MB | **4.70 MB** arm64-v8a, **4.06 MB** armeabi-v7a (0.5.4 release, R8) |
+| DMG < 8 MB | **3.2 MB** (0.5.4, universal arm64 + x86_64) |
 | Voice | LAN phone ↔ Mac: 0–0.2 % loss, ~7–20 kbps, 20–80 ms jitter buffer |
 | Android RAM idle < 25 MB | **~58 MB PSS** (release; Java heap 6 MB, native 23 MB, incl. ART + Compose/HWUI) |
 | Android RAM in call < 45 MB | **~61 MB PSS** |
