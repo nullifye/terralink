@@ -104,41 +104,30 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
             if (peer != null) {
                 SectionHeader("Device")
                 GroupCard {
-                    InfoRow("Device", PeerTelemetry.deviceName(peer))
+                    InfoRow("Device", peer.status.deviceName)
                     RowDivider(16.dp)
                     InfoRow("System", peer.osVersion.ifBlank { "Unknown" })
                     RowDivider(16.dp)
                     InfoRow("TerraLink", peer.appVersion.ifBlank { "Older version" })
                     RowDivider(16.dp)
-                    InfoRow("Battery", PeerTelemetry.batteryLabel(peer), batteryColor(peer.batteryPercent.toInt(), peer.batteryCharging))
+                    InfoRow("Battery", peer.status.batteryLabel, PeerTelemetry.batteryColor(peer.status.batteryLevel, normal = tl.text))
                     RowDivider(16.dp)
-                    InfoRow("Sound", PeerTelemetry.soundLabel(peer), if (PeerTelemetry.isQuiet(peer)) tl.orange else tl.text)
+                    InfoRow("Sound", peer.status.soundLabel, if (peer.status.isQuiet) tl.orange else tl.text)
                 }
 
                 SectionHeader("Proximity")
                 GroupCard {
-                    InfoRow("Distance", PeerTelemetry.distanceLabel(peer))
+                    InfoRow("Distance", peer.status.distanceLabel)
                     RowDivider(16.dp)
-                    InfoRow(
-                        "Signal",
-                        if (PeerTelemetry.hasRssi(peer)) "${peer.rssiDbm} dBm · ${PeerTelemetry.signalQuality(peer.rssiDbm.toInt())}"
-                        else if (PeerTelemetry.isDirect(peer)) "No Bluetooth reading" else "Relayed",
-                    )
+                    InfoRow("Signal", peer.status.signalLabel)
                 }
                 SectionFooter("Estimated from Bluetooth signal strength. Walls, bodies and pockets can make a peer look farther away than it is.")
 
                 SectionHeader("Network")
                 GroupCard {
-                    InfoRow(
-                        "Route",
-                        if (PeerTelemetry.isBluetooth(peer)) "Bluetooth link · voice needs Wi-Fi"
-                        else if (PeerTelemetry.isLora(peer)) "LoRa radio link · text only"
-                        else if (peer.slowRoute) "Via mesh and LoRa · ${peer.hopCount} hops · text only"
-                        else if (PeerTelemetry.isDirect(peer)) "Direct P2P" + (if (peer.ipAddress.isNotBlank()) " · ${peer.ipAddress}:${peer.port}" else "")
-                        else "Via mesh · ${peer.hopCount} hops",
-                    )
+                    InfoRow("Route", peer.status.routeLabel)
                     RowDivider(16.dp)
-                    InfoRow("Route quality", PeerTelemetry.routeQuality(peer))
+                    InfoRow("Route quality", peer.status.routeQuality)
                     RowDivider(16.dp)
                     InfoRow("Their network", peer.networkMode.ifBlank { "Unknown" })
                     RowDivider(16.dp)
@@ -150,7 +139,7 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                         else "${peer.directNeighbors} direct · reaches ${peer.reachablePeers}",
                     )
                     RowDivider(16.dp)
-                    InfoRow("Beacon", PeerTelemetry.beaconLabel(peer.beaconIntervalSecs))
+                    InfoRow("Beacon", peer.status.beaconLabel)
                     RowDivider(16.dp)
                     InfoRow("Last seen", PeerTelemetry.relativeTime(peer.lastSeenEpoch, now))
                     RowDivider(16.dp)
@@ -229,14 +218,6 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
     }
 }
 
-@Composable
-private fun batteryColor(pct: Int, charging: Boolean): Color = when {
-    pct > 100 -> tl.secondary
-    charging -> tl.green
-    pct <= 15 -> tl.red
-    pct <= 30 -> tl.orange
-    else -> tl.text
-}
 
 @Composable
 private fun InfoRow(label: String, value: String, valueColor: Color = tl.text) {

@@ -4,6 +4,7 @@ mod antispam;
 mod audio;
 mod crypto;
 mod discovery;
+mod labels;
 mod lora;
 mod mesh;
 #[doc(hidden)]
@@ -14,6 +15,7 @@ mod telemetry;
 mod transport;
 
 pub use audio::{AudioPipeline, FRAME_SAMPLES, SAMPLE_RATE};
+pub use labels::{BatteryLevel, PeerStatus, RouteKind};
 pub use node::Node;
 
 use arc_swap::ArcSwapOption;
@@ -101,6 +103,8 @@ pub struct PeerInfo {
     pub volume_percent: u8,
     /// 0–3: how well this peer is reached (0 = no route).
     pub signal_bars: u8,
+    /// What the apps show about this peer (labels, route kind, whether it can be called).
+    pub status: PeerStatus,
 }
 
 /// How this device reaches a peer.
@@ -628,6 +632,29 @@ pub fn set_read_receipts(enabled: bool) {
     if let Ok(n) = node() {
         n.set_read_receipts(enabled);
     }
+}
+
+// ---- Shared labels, for values the apps hold outside a PeerInfo (known devices) ----
+
+pub fn sound_label(mode: SoundMode, volume: u8) -> String {
+    labels::sound_label(mode, volume)
+}
+
+pub fn sound_is_quiet(mode: SoundMode, volume: u8) -> bool {
+    labels::sound_is_quiet(mode, volume)
+}
+
+pub fn battery_label(percent: u8, charging: bool) -> String {
+    labels::battery_label(percent, charging)
+}
+
+pub fn battery_level(percent: u8, charging: bool) -> BatteryLevel {
+    labels::battery_level(percent, charging)
+}
+
+/// "Just now", "5 min ago", …; None from a day on (show the date instead).
+pub fn relative_time(epoch: u64, now_epoch: u64) -> Option<String> {
+    labels::relative_time(epoch, now_epoch)
 }
 
 pub fn get_read_receipts() -> bool {

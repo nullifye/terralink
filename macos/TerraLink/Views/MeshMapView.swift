@@ -78,17 +78,9 @@ enum MeshLayout {
         return s.isEmpty ? "?" : s
     }
 
-    static func subtitle(_ p: PeerInfo) -> String {
-        guard PeerTelemetry.isDirect(p) else { return "\(p.hopCount) hops" + (p.slowRoute ? " · via LoRa" : "") }
-        let kind = PeerTelemetry.isBluetooth(p) ? "Bluetooth" : PeerTelemetry.isLora(p) ? "LoRa" : "Direct"
-        return [kind, PeerTelemetry.shortDistance(p)].compactMap { $0 }.joined(separator: " · ")
-    }
+    static func subtitle(_ p: PeerInfo) -> String { p.status.mapCaption }
 
-    static func color(_ p: PeerInfo) -> Color {
-        if PeerTelemetry.isBluetooth(p) { return PeerTelemetry.bluetoothColor }
-        if PeerTelemetry.isLora(p) || p.slowRoute { return PeerTelemetry.loraColor }
-        return PeerTelemetry.isDirect(p) ? .green : .orange
-    }
+    static func color(_ p: PeerInfo) -> Color { PeerTelemetry.routeColor(p.status.route) }
 }
 
 /// Where everything sits for one view size.
@@ -186,7 +178,7 @@ struct MeshMapView: View {
     }
 
     private func header(_ peers: [PeerInfo]) -> some View {
-        let direct = peers.filter(PeerTelemetry.isDirect).count
+        let direct = peers.filter(\.status.isDirect).count
         let summary = peers.isEmpty
             ? "No peers in range yet"
             : "\(peers.count) reachable \(peers.count == 1 ? "peer" : "peers") · \(direct) direct"
@@ -211,7 +203,7 @@ struct MeshMapView: View {
     private var legend: some View {
         HStack(spacing: 16) {
             legendDot(.green, "Direct")
-            if model.sortedPeers.contains(where: PeerTelemetry.isBluetooth) {
+            if model.sortedPeers.contains(where: { $0.status.route == .bluetooth }) {
                 legendDot(PeerTelemetry.bluetoothColor, "Bluetooth")
             }
             if model.sortedPeers.contains(where: { $0.slowRoute }) {
@@ -289,10 +281,10 @@ private struct MeshBackdrop: View {
             for n in nodes {
                 guard let to = g.points[n.peer.peerId] else { continue }
                 let from = n.parentId.flatMap { g.points[$0] } ?? c
-                if PeerTelemetry.isBluetooth(n.peer) {
+                if n.peer.status.route == .bluetooth {
                     bluetooth.move(to: c)
                     bluetooth.addLine(to: to)
-                } else if PeerTelemetry.isLora(n.peer) || (n.peer.slowRoute && n.parentId.flatMap { slow[$0] } == false) {
+                } else if n.peer.status.route == .lora || (n.peer.slowRoute && n.parentId.flatMap { slow[$0] } == false) {
                     lora.move(to: from)
                     lora.addLine(to: to)
                 } else {

@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.terralink_core.PeerInfo
+import uniffi.terralink_core.RouteKind
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -128,16 +129,7 @@ object MeshLayout {
             w.substring(0, Character.charCount(w.codePointAt(0))).uppercase()
         }.ifEmpty { "?" }
 
-    fun subtitle(p: PeerInfo): String =
-        if (PeerTelemetry.isDirect(p)) {
-            val kind = when {
-                PeerTelemetry.isBluetooth(p) -> "Bluetooth"
-                PeerTelemetry.isLora(p) -> "LoRa"
-                else -> "Direct"
-            }
-            listOfNotNull(kind, PeerTelemetry.shortDistance(p)).joinToString(" · ")
-        }
-        else "${p.hopCount} hops" + if (p.slowRoute) " · via LoRa" else ""
+    fun subtitle(p: PeerInfo): String = p.status.mapCaption
 }
 
 /** Sonar-style map of the mesh. Tapping a peer calls [onOpen] with its id. */
@@ -186,11 +178,11 @@ fun MeshMap(
             val a = Math.toRadians(n.angle.toDouble())
             n.peer.peerId to center + Offset((cos(a) * r).toFloat(), (sin(a) * r).toFloat())
         }
-        fun color(p: PeerInfo) = when {
-            PeerTelemetry.isBluetooth(p) -> c.indigo
-            PeerTelemetry.isLora(p) || p.slowRoute -> c.amber
-            PeerTelemetry.isDirect(p) -> c.green
-            else -> c.orange
+        fun color(p: PeerInfo) = when (p.status.route) {
+            RouteKind.BLUETOOTH -> c.indigo
+            RouteKind.LORA, RouteKind.MESH_LORA -> c.amber
+            RouteKind.WIFI -> c.green
+            RouteKind.MESH -> c.orange
         }
 
         Canvas(Modifier.fillMaxSize()) {
@@ -232,9 +224,9 @@ fun MeshMap(
             for (n in nodes) {
                 // Bluetooth links to this device in indigo; the hop where a route crosses LoRa in amber.
                 val parentSlow = n.parentId?.let { id -> nodes.firstOrNull { it.peer.peerId == id }?.peer?.slowRoute }
-                val loraHop = PeerTelemetry.isLora(n.peer) || (n.peer.slowRoute && parentSlow == false)
+                val loraHop = n.peer.status.route == RouteKind.LORA || (n.peer.slowRoute && parentSlow == false)
                 val line = when {
-                    PeerTelemetry.isBluetooth(n.peer) -> c.indigo.copy(alpha = 0.8f)
+                    n.peer.status.route == RouteKind.BLUETOOTH -> c.indigo.copy(alpha = 0.8f)
                     loraHop -> c.amber.copy(alpha = 0.85f)
                     else -> c.accent.copy(alpha = 0.55f)
                 }

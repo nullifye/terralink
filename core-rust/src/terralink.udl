@@ -101,6 +101,13 @@ namespace terralink_core {
     void set_read_receipts(boolean enabled);
     boolean get_read_receipts();
 
+    // ---- Shared labels (for known devices, which have no PeerInfo) ------------
+    string sound_label(SoundMode mode, u8 volume);
+    boolean sound_is_quiet(SoundMode mode, u8 volume);
+    string battery_label(u8 percent, boolean charging);
+    BatteryLevel battery_level(u8 percent, boolean charging);
+    string? relative_time(u64 epoch, u64 now_epoch);
+
     // ---- Voice calls & Push-To-Talk ----------------------------------------
     [Throws=TerraLinkError]
     void start_call(string peer_id, CallMode mode);
@@ -158,6 +165,45 @@ dictionary PeerInfo {
     SoundMode sound_mode;
     u8 volume_percent;     // 255 = unknown
     u8 signal_bars;        // 0–3: how well this peer is reached; 0 = no route
+    PeerStatus status;     // what the apps show about this peer (shared rules)
+};
+
+// How a peer is reached, for its icon and colour.
+enum RouteKind {
+    "Wifi",
+    "Bluetooth",
+    "Lora",
+    "Mesh",
+    "MeshLora",
+};
+
+enum BatteryLevel {
+    "Unknown",
+    "Charging",
+    "Critical",
+    "Low",
+    "Normal",
+};
+
+// Labels and rules both apps show for a peer, so they always agree.
+dictionary PeerStatus {
+    RouteKind route;
+    boolean is_direct;
+    boolean can_call;
+    string call_hint;       // "Call", or why calls aren't possible
+    string subtitle;        // peer row: "realme · Android 16 · ~3 m"
+    string map_caption;     // mesh map: "Bluetooth · ~3 m", "3 hops · via LoRa"
+    string chat_detail;     // chat title, after the encryption note; may be empty
+    string route_label;
+    string route_quality;
+    string distance_label;
+    string signal_label;
+    string device_name;
+    string battery_label;
+    BatteryLevel battery_level;
+    string sound_label;
+    boolean is_quiet;
+    string beacon_label;
 };
 
 enum LinkKind {

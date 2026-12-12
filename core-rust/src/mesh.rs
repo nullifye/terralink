@@ -705,7 +705,7 @@ impl RoutingTable {
         let slow_route = self.slow_entry(e, now);
         let rssi = e.effective_rssi(now);
         let signal_bars = signal_bars(self.first_hop(e, now), e.hops, slow_route, e.rtt_ms);
-        Some(PeerInfo {
+        let mut info = PeerInfo {
             peer_id: id.to_string(),
             display_name: e.name.clone(),
             ip_address: ip,
@@ -731,7 +731,10 @@ impl RoutingTable {
             sound_mode: SoundMode::from_wire(e.status.sound),
             volume_percent: e.status.volume,
             signal_bars,
-        })
+            status: Default::default(),
+        };
+        info.status = crate::labels::peer_status(&info);
+        Some(info)
     }
 
     /// The link to the first hop towards `e`, with that neighbour's Bluetooth signal.

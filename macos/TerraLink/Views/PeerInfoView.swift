@@ -84,32 +84,24 @@ struct PeerInfoView: View {
     @ViewBuilder
     private func liveSections(_ p: PeerInfo) -> some View {
         InfoSection("Device") {
-            InfoRow("Device", PeerTelemetry.deviceName(p))
+            InfoRow("Device", p.status.deviceName)
             InfoRow("System", p.osVersion.isEmpty ? "Unknown" : p.osVersion)
             InfoRow("TerraLink", p.appVersion.isEmpty ? "Older version" : p.appVersion)
-            InfoRow("Battery", PeerTelemetry.batteryLabel(p),
-                    color: p.batteryPercent <= 100 ? PeerTelemetry.batteryColor(p) : .secondary)
-            InfoRow("Sound", PeerTelemetry.soundLabel(p), color: PeerTelemetry.isQuiet(p) ? .orange : .secondary)
+            InfoRow("Battery", p.status.batteryLabel, color: PeerTelemetry.batteryColor(p.status.batteryLevel))
+            InfoRow("Sound", p.status.soundLabel, color: p.status.isQuiet ? .orange : .secondary)
         }
         InfoSection("Proximity",
                     footer: "Estimated from Bluetooth signal strength. Walls, bodies and pockets can make a peer look farther away than it is.") {
-            InfoRow("Distance", PeerTelemetry.distanceLabel(p))
-            InfoRow("Signal", PeerTelemetry.hasRssi(p)
-                    ? "\(p.rssiDbm) dBm · \(PeerTelemetry.signalQuality(p.rssiDbm))"
-                    : (PeerTelemetry.isDirect(p) ? "No Bluetooth reading" : "Relayed"))
+            InfoRow("Distance", p.status.distanceLabel)
+            InfoRow("Signal", p.status.signalLabel)
         }
         InfoSection("Network") {
-            InfoRow("Route", PeerTelemetry.isBluetooth(p) ? "Bluetooth link · voice needs Wi-Fi"
-                    : PeerTelemetry.isLora(p) ? "LoRa radio link · text only"
-                    : p.slowRoute ? "Via mesh and LoRa · \(p.hopCount) hops · text only"
-                    : PeerTelemetry.isDirect(p)
-                    ? "Direct P2P" + (p.ipAddress.isEmpty ? "" : " · \(p.ipAddress):\(p.port)")
-                    : "Via mesh · \(p.hopCount) hops")
-            InfoRow("Route quality", PeerTelemetry.routeQuality(p))
+            InfoRow("Route", p.status.routeLabel)
+            InfoRow("Route quality", p.status.routeQuality)
             InfoRow("Their network", p.networkMode.isEmpty ? "Unknown" : p.networkMode)
             InfoRow("Latency", details?.rttMs.map { "~\(Int($0.rounded())) ms" } ?? "— (send a message)")
             InfoRow("Relay reach", p.reachablePeers == 0 ? "—" : "\(p.directNeighbors) direct · reaches \(p.reachablePeers)")
-            InfoRow("Beacon", PeerTelemetry.beaconLabel(p.beaconIntervalSecs))
+            InfoRow("Beacon", p.status.beaconLabel)
             InfoRow("Last seen", PeerTelemetry.relativeTime(p.lastSeenEpoch, now: now))
             InfoRow("Nearby since", PeerTelemetry.relativeTime(p.firstSeenEpoch, now: now))
         }

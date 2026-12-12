@@ -86,6 +86,7 @@ import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.net.P2pRole
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.PeerInfo
+import uniffi.terralink_core.RouteKind
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -239,7 +240,6 @@ fun ListRow(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> Unit) {
-    val direct = p.hopCount.toInt() <= 1
     var menu by remember { mutableStateOf(false) }
     var trustMenu by remember { mutableStateOf(false) }
     var confirmBlock by remember { mutableStateOf(false) }
@@ -258,21 +258,14 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                 .padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val bluetooth = PeerTelemetry.isBluetooth(p)
-            val lora = PeerTelemetry.isLora(p)
             IconTile(
-                when {
-                    bluetooth -> Icons.Filled.Bluetooth
-                    lora -> Icons.Filled.CellTower
-                    direct -> Icons.Filled.Sensors
-                    else -> MeshIcon
+                when (p.status.route) {
+                    RouteKind.BLUETOOTH -> Icons.Filled.Bluetooth
+                    RouteKind.LORA -> Icons.Filled.CellTower
+                    RouteKind.WIFI -> Icons.Filled.Sensors
+                    RouteKind.MESH, RouteKind.MESH_LORA -> MeshIcon
                 },
-                when {
-                    bluetooth -> tl.indigo
-                    lora || p.slowRoute -> tl.amber
-                    direct -> tl.green
-                    else -> tl.orange
-                },
+                PeerTelemetry.routeColor(p.status.route),
             )
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
@@ -298,27 +291,15 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                     Spacer(Modifier.width(4.dp))
                     SoundIndicator(p)
                 }
-                val where = when {
-                    bluetooth -> PeerTelemetry.shortDistance(p) ?: "Bluetooth link"
-                    lora -> "LoRa radio link"
-                    direct -> PeerTelemetry.shortDistance(p) ?: p.ipAddress
-                    p.slowRoute -> "via LoRa"
-                    else -> "via mesh relay"
-                }
                 Text(
-                    listOf(PeerTelemetry.deviceLabel(p), where).filter { it.isNotBlank() }.joinToString(" · "),
+                    p.status.subtitle,
                     color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
-            UnreadBadge(unread)
-            IconButton(onClick = onMessage) { Icon(Icons.Filled.ChatBubble, "Message", tint = tl.accent) }
+            IconButton(onClick = onMessage) { IconWithCount(Icons.Filled.ChatBubble, "Message", tl.accent, unread) }
             Box {
-                val enabled = PeerTelemetry.canCall(p) && !inCall
-                val label = when {
-                    bluetooth || lora || p.slowRoute -> PeerTelemetry.VOICE_NEEDS_WIFI
-                    direct -> "Call"
-                    else -> "Voice calls need a direct link"
-                }
+                val enabled = p.status.canCall && !inCall
+                val label = p.status.callHint
                 IconButton(onClick = { menu = true }, enabled = enabled) {
                     Icon(Icons.Filled.Call, label, tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f))
                 }

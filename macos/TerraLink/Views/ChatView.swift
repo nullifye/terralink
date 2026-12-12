@@ -29,7 +29,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, PeerTelemetry.isBluetooth(p) { BluetoothBanner() }
+            if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, p.status.route == .bluetooth { BluetoothBanner(hint: p.status.callHint) }
             if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
             if searching {
                 searchBar
@@ -193,17 +193,17 @@ struct ChatView: View {
                     PeerInfoView(peerId: id).environmentObject(model)
                 }
                 Spacer()
-                if let p = peer, PeerTelemetry.isDirect(p) {
-                    let help = PeerTelemetry.canCall(p) ? "" : PeerTelemetry.voiceNeedsWifi
+                if let p = peer, p.status.isDirect {
+                    let help = p.status.canCall ? "" : p.status.callHint
                     Button { model.placeCall(to: id, mode: .fullDuplex) } label: {
                         Label("Call", systemImage: "phone.fill")
                     }
-                    .disabled(model.call != nil || !PeerTelemetry.canCall(p))
+                    .disabled(model.call != nil || !p.status.canCall)
                     .help(help)
                     Button { model.placeCall(to: id, mode: .pushToTalk) } label: {
                         Label("PTT", systemImage: "dot.radiowaves.left.and.right")
                     }
-                    .disabled(model.call != nil || !PeerTelemetry.canCall(p))
+                    .disabled(model.call != nil || !p.status.canCall)
                     .help(help)
                 }
             }
@@ -592,10 +592,13 @@ struct LoraBanner: View {
 }
 
 struct BluetoothBanner: View {
+    /// Why calls don't work over this link (from the core).
+    let hint: String
+
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "dot.radiowaves.left.and.right").foregroundColor(PeerTelemetry.bluetoothColor)
-            Text("Bluetooth link: encrypted messages work. \(PeerTelemetry.voiceNeedsWifi).")
+            Text("Bluetooth link: encrypted messages work. \(hint).")
                 .font(.callout)
             Spacer()
         }

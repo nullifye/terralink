@@ -260,7 +260,7 @@ struct HopBadge: View {
 
     /// The badge for a peer.
     init(peer p: PeerInfo, solid: Bool = false) {
-        self.init(hops: p.hopCount, bluetooth: PeerTelemetry.isBluetooth(p), lora: PeerTelemetry.isLora(p),
+        self.init(hops: p.hopCount, bluetooth: p.status.route == .bluetooth, lora: p.status.route == .lora,
                   slow: p.slowRoute, solid: solid)
     }
 
@@ -376,22 +376,16 @@ struct PeerRow: View {
     private var selected: Bool { model.selection == .peer(peer.peerId) }
 
     /// "realme · Android 16 · ~3 m" (falls back to the address for peers on older versions).
-    private var subtitle: String {
-        let place = PeerTelemetry.isBluetooth(peer) ? (PeerTelemetry.shortDistance(peer) ?? "Bluetooth link")
-            : PeerTelemetry.isLora(peer) ? "LoRa radio link"
-            : peer.hopCount <= 1 ? (PeerTelemetry.shortDistance(peer) ?? peer.ipAddress)
-            : peer.slowRoute ? "via LoRa" : "via mesh relay"
-        return [PeerTelemetry.deviceLabel(peer), place].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
+    private var subtitle: String { peer.status.subtitle }
 
     var body: some View {
         HStack(spacing: 8) {
             Group {
-                if PeerTelemetry.isBluetooth(peer) {
-                    BluetoothGlyph().frame(width: 9, height: 13)
-                } else {
-                    Image(systemName: PeerTelemetry.isLora(peer) ? "antenna.radiowaves.left.and.right"
-                          : peer.hopCount <= 1 ? "dot.radiowaves.left.and.right" : "point.3.connected.trianglepath.dotted")
+                switch peer.status.route {
+                case .bluetooth: BluetoothGlyph().frame(width: 9, height: 13)
+                case .lora: Image(systemName: "antenna.radiowaves.left.and.right")
+                case .wifi: Image(systemName: "dot.radiowaves.left.and.right")
+                case .mesh, .meshLora: Image(systemName: "point.3.connected.trianglepath.dotted")
                 }
             }
             // .primary follows the selection highlight (white on blue, dark on grey).
@@ -407,11 +401,11 @@ struct PeerRow: View {
                             .help("Trusted peer")
                     }
                     // The row icon shows the route; the badge adds only a relayed peer's hop count.
-                    if peer.hopCount > 1 && !PeerTelemetry.isLora(peer) {
+                    if peer.hopCount > 1 && peer.status.route != .lora {
                         HopCountBadge(peer: peer, solid: selected)
                     }
                     SignalBars(bars: peer.signalBars, onHighlight: selected)
-                        .help(PeerTelemetry.routeQuality(peer))
+                        .help(peer.status.routeQuality)
                     BatteryIndicator(peer: peer, onHighlight: selected)
                     SoundIndicator(peer: peer, onHighlight: selected)
                 }
@@ -424,14 +418,28 @@ struct PeerRow: View {
             if let k = model.knownPeer(peer.peerId), k.hasRequest, !k.isTrusted {
                 TrustBadges(record: k, onHighlight: selected)
             }
-            UnreadBadge(count: model.unread[peer.peerId] ?? 0, inverted: selected)
+            let unread = model.unread[peer.peerId] ?? 0
             Button {
                 model.selection = .peer(peer.peerId)
             } label: {
+                // The unread count, in white, inside the chat bubble.
                 Image(systemName: "bubble.left.fill")
+                    .font(.system(size: 16))
+                    .foregroundColor(selected ? .primary : .accentColor)
+                    .overlay {
+                        if unread > 0 {
+                            let text = unread > 99 ? "99+" : "\(unread)"
+                            Text(text)
+                                .font(.system(size: text.count > 2 ? 7 : text.count == 2 ? 9 : 10, weight: .bold))
+                                .foregroundColor(selected ? .accentColor : .white)
+                                .fixedSize()
+                                .offset(y: -1) // the bubble's body sits above its tail
+                        }
+                    }
             }
             .buttonStyle(.borderless)
-            .help("Message")
+            .help(unread > 0 ? "Message · \(unread) unread" : "Message")
+            let callable = peer.status.canCall && model.call == nil
             Menu {
                 Button("Voice Call (full duplex)") { model.placeCall(to: peer.peerId, mode: .fullDuplex) }
                 Button("Walkie-Talkie (push-to-talk)") { model.placeCall(to: peer.peerId, mode: .pushToTalk) }
@@ -441,9 +449,11 @@ struct PeerRow: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .disabled(!PeerTelemetry.canCall(peer) || model.call != nil)
-            .help(PeerTelemetry.isBluetooth(peer) || PeerTelemetry.isLora(peer) || peer.slowRoute ? PeerTelemetry.voiceNeedsWifi
-                  : peer.hopCount > 1 ? "Voice calls need a direct link" : "Call")
+            .disabled(!callable)
+            // A pull-down that goes from disabled to enabled can keep drawing grey: a new one draws
+            // its state afresh.
+            .id(callable)
+            .help(peer.status.callHint)
         }
         .padding(.vertical, 3)
     }

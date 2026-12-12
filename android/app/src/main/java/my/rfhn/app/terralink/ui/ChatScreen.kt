@@ -108,19 +108,13 @@ import uniffi.terralink_core.ChatMessage
 import java.text.DateFormat
 import java.util.Date
 
-/** "E2EE · realme (Android 16) · ~12 m (-68 dBm)" — parts are dropped when unknown. */
-private fun chatSubtitle(p: uniffi.terralink_core.PeerInfo): String {
-    val device = when {
-        p.deviceBrand.isNotBlank() && p.osVersion.isNotBlank() -> "${p.deviceBrand} (${p.osVersion})"
-        else -> p.deviceBrand.ifBlank { p.osVersion }
-    }
-    val dist = PeerTelemetry.shortDistance(p)?.let { "$it (${p.rssiDbm} dBm)" }
-    return listOfNotNull("E2EE", device.ifBlank { null }, dist).joinToString(" · ")
-}
+/** "E2EE · realme (Android 16) · ~12 m (-68 dBm)": the detail comes from the core. */
+private fun chatSubtitle(p: uniffi.terralink_core.PeerInfo): String =
+    listOf("E2EE", p.status.chatDetail).filter { it.isNotBlank() }.joinToString(" · ")
 
 /** Shown in a chat whose peer is reached over a Bluetooth link. */
 @Composable
-private fun BluetoothBanner() {
+private fun BluetoothBanner(callHint: String) {
     Row(
         Modifier.fillMaxWidth().background(tl.indigo.copy(alpha = 0.12f)).padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -128,7 +122,7 @@ private fun BluetoothBanner() {
         Icon(Icons.Filled.Bluetooth, null, tint = tl.indigo, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(8.dp))
         Text(
-            "Bluetooth link: encrypted messages work. ${PeerTelemetry.VOICE_NEEDS_WIFI}.",
+            "Bluetooth link: encrypted messages work. $callHint.",
             color = tl.text, fontSize = 13.sp,
         )
     }
@@ -236,8 +230,8 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
 
     val peerId = (channel as? Channel.Peer)?.peerId
     val peer = peerId?.let { peers[it] }
-    val direct = peer != null && PeerTelemetry.canCall(peer)
-    val bluetooth = peer != null && PeerTelemetry.isBluetooth(peer)
+    val direct = peer != null && peer.status.canCall
+    val bluetooth = peer != null && peer.status.route == uniffi.terralink_core.RouteKind.BLUETOOTH
     var showInfo by rememberSaveable(channel.key) { mutableStateOf(false) }
     if (showInfo && peerId != null) PeerInfoSheet(peerId) { showInfo = false }
 
@@ -317,7 +311,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                     },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
-                if (peer != null && peer.slowRoute) LoraBanner() else if (bluetooth) BluetoothBanner()
+                if (peer != null && peer.slowRoute) LoraBanner() else if (bluetooth) BluetoothBanner(peer!!.status.callHint)
                 if (peerId != null) ChatTrustBanner(peerId)
             }
         },

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -183,7 +184,7 @@ fun HopBadge(hops: Int, bluetooth: Boolean = false, lora: Boolean = false, slow:
 @Composable
 fun HopCount(p: uniffi.terralink_core.PeerInfo) {
     val hops = p.hopCount.toInt()
-    if (hops <= 1 || PeerTelemetry.isLora(p)) return
+    if (hops <= 1 || p.status.route == uniffi.terralink_core.RouteKind.LORA) return
     val c = if (p.slowRoute) tl.amber else tl.orange
     Box(Modifier.semantics(mergeDescendants = true) { contentDescription = if (p.slowRoute) "$hops hops via LoRa" else "$hops hops" }) {
         Capsule("$hops", c, c.copy(alpha = 0.18f))
@@ -217,11 +218,37 @@ fun SignalBars(bars: Int, modifier: Modifier = Modifier) {
 /** HopBadge for a peer. */
 @Composable
 fun PeerBadge(p: uniffi.terralink_core.PeerInfo) =
-    HopBadge(p.hopCount.toInt(), PeerTelemetry.isBluetooth(p), PeerTelemetry.isLora(p), p.slowRoute)
+    HopBadge(
+        p.hopCount.toInt(),
+        p.status.route == uniffi.terralink_core.RouteKind.BLUETOOTH,
+        p.status.route == uniffi.terralink_core.RouteKind.LORA,
+        p.slowRoute,
+    )
 
 @Composable
 fun UnreadBadge(count: Int, color: Color = tl.accent) {
     if (count > 0) Capsule("$count", Color.White, color)
+}
+
+/** A chat bubble icon with the unread count in white inside it. */
+@Composable
+fun IconWithCount(icon: ImageVector, label: String, tint: Color, count: Int) {
+    Box(contentAlignment = Alignment.Center) {
+        Icon(icon, if (count > 0) "$label, $count unread" else label, tint = tint, modifier = Modifier.size(26.dp))
+        if (count > 0) {
+            val text = if (count > 99) "99+" else "$count"
+            Text(
+                text, color = Color.White, fontWeight = FontWeight.Bold,
+                fontSize = if (text.length > 2) 8.sp else if (text.length == 2) 10.sp else 12.sp,
+                style = TextStyle(
+                    lineHeight = 12.sp,
+                    lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.Both),
+                ),
+                // The bubble's body sits above its tail.
+                modifier = Modifier.offset(y = (-1.5).dp),
+            )
+        }
+    }
 }
 
 @Composable
