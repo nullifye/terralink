@@ -19,9 +19,9 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
 | Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
-| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; raw UDP for voice |
+| Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; voice as raw UDP over IP, or as link frames ahead of other traffic over Bluetooth |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
-| Voice | Opus 16 kHz / 20 ms / ~16–20 kbps with in-band FEC; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
+| Voice | Opus 16 kHz / 20 ms with in-band FEC: 20 kbps over Wi-Fi, 16 kbps over Bluetooth, 10 kbps (two frames per packet) on Bluetooth Long Range or a congested link; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
 | Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered → Read, or Failed), unread counts that survive a restart, paged history and search |
 | Shared UI rules | `labels.rs` works out what both apps show about a peer (route kind, whether it can be called, distance, signal, route, battery, sound and beacon labels) and hands it over in `PeerInfo.status`, so Android, the Mac and Windows always agree |
 
@@ -157,9 +157,9 @@ publishes the release, and the apps find it on their next check.
   Another Android phone can also use *Find hosts* to join over Wi-Fi Direct.
 - **Discovery blocked** (client isolation, filtered multicast): use **+ / Connect by address** with the peer’s IP
   and port 45001.
-- **No Wi-Fi at all, Bluetooth on:** messages still work over Bluetooth links (see below).
+- **No Wi-Fi at all, Bluetooth on:** messages and calls still work over Bluetooth links (see below).
 - **Kilometres apart:** see [Reaching 5 km](#reaching-5-km).
-- Voice calls need a direct (1-hop) IP link. Text messages travel up to 5 hops.
+- Voice calls need a direct (1-hop) Wi-Fi or Bluetooth link. Text messages travel up to 5 hops.
 - **Network changes** (joining Wi-Fi, starting a hotspot, losing a network) are picked up within about a second,
   and the device beacons fast for half a minute so others find it quickly.
 
@@ -194,8 +194,11 @@ publishes the release, and the apps find it on their next check.
 
 ## Calls
 
-- Full-duplex voice calls and push-to-talk walkie-talkie need a direct Wi-Fi link (Wi-Fi, a hotspot or Wi-Fi
-  Direct). Over Bluetooth, LoRa or a relay the call buttons are disabled, and their hint says why.
+- Full-duplex voice calls and push-to-talk walkie-talkie work over a direct Wi-Fi link (Wi-Fi, a hotspot or Wi-Fi
+  Direct) or a direct Bluetooth link. Over LoRa or a relay the call buttons are disabled, and their hint says why.
+- A call follows the link: when Wi-Fi arrives during a Bluetooth call the call moves to Wi-Fi, and back to Bluetooth
+  when Wi-Fi goes. The call screen shows what carries it (*Via Wi-Fi*, *Via Bluetooth*, *Via Bluetooth Long Range*).
+- A call whose peer has had no direct link for 10 s ends as *connection lost*.
 - The caller sees *Connecting…* until the other device rings, then *Ringing…* with a ringback tone (425 Hz, 1 s on,
   4 s off) until the call is answered, declined or cancelled. Devices before 0.5.2 don't report ringing; the caller
   then treats the invite reaching them as ringing.
@@ -208,8 +211,12 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
 - **What works:** end-to-end encrypted 1:1 chat with delivery and read marks, the Emergency Channel, and multi-hop relay. A
   Bluetooth hop and a Wi-Fi hop mix freely on one route, so a phone with only Bluetooth can reach the whole Wi-Fi mesh
   through a neighbour.
-- **What doesn't:** voice calls and walkie-talkie. Their buttons are disabled with *Voice calls need Wi-Fi, a
-  hotspot or Wi-Fi Direct*.
+- **Calls (from 0.6.0):** full-duplex voice calls and walkie-talkie to a direct Bluetooth neighbour, encrypted the same
+  way as over Wi-Fi. Voice frames go ahead of other traffic on the link, with a queue of 3 frames that drops the oldest,
+  so delay stays low. Voice uses 16 kbps, and 10 kbps with two frames per packet when the link is on Long Range or
+  can't keep up. While a call uses a link, Android asks for a fast connection interval; a Mac does too when the
+  other device opened the link. Both devices need 0.6.0 or later; with an older one the hint reads *Bluetooth calls
+  need TerraLink 0.6.0 or later on both devices*. Calls don't cross Bluetooth relays.
 - **Fallback only:** a Bluetooth link opens only when IP doesn't reach the peer, and closes as soon as Wi-Fi does.
   Up to 6 links at a time.
 - **No pairing:** links are BLE L2CAP channels (connection-oriented, unencrypted at the Bluetooth layer; the Noise
@@ -229,7 +236,7 @@ needs one of these:
 |---|---|---|---|
 | [LoRa radios](#lora-radios) | 2–10 km line of sight | Short encrypted text, slowly | A Meshtastic LoRa board at each end |
 | [Long-range Wi-Fi bridge](#linking-sites-with-long-range-wi-fi-bridges) | 5–15 km with clear line of sight | Everything, voice included | A pair of point-to-point Wi-Fi radios on masts |
-| [Bluetooth Long Range](#bluetooth-long-range) | Up to about 1 km in the open | Text | Android phones with LE Coded PHY |
+| [Bluetooth Long Range](#bluetooth-long-range) | Up to about 1 km in the open | Text, and voice at lower quality | Android phones with LE Coded PHY |
 
 They mix with each other and with the normal mesh: a route can run phone → Wi-Fi → LoRa → Wi-Fi → phone.
 
@@ -288,6 +295,9 @@ where it isn't available.
 Links to a phone seen over Long Range switch automatically. Every 5 s the link's signal is read: two readings at or
 below -85 dBm move it to Long Range (Coded PHY, S8), and three at or above -70 dBm move it back to normal speed
 (1M PHY). macOS gives apps no control over this, so the Mac stays on normal Bluetooth.
+
+Calls keep going on Long Range at lower quality: the phone tells the core when its link switches, and voice drops to
+10 kbps with two frames per packet, about half the airtime.
 
 ## Mesh map
 
@@ -395,7 +405,9 @@ SwiftUI), not the Rust core. The PRD's fallback (XML Views on Android) is the ne
 - **mDNS/DNS-SD deferred.** The custom multicast beacon, subnet broadcast and BLE exchange cover discovery.
 - **TCP instead of QUIC** for the reliable channel (the PRD allows either; TCP is lighter).
 - **Bluetooth uses BLE L2CAP, not Classic RFCOMM.** Classic needs MAC addresses that neither Android 6+ nor macOS
-  expose, and usually pairing. L2CAP channels connect straight from a BLE scan.
+  expose, and usually pairing. L2CAP channels connect straight from a BLE scan. Bluetooth calls ride the same links
+  instead of a separate RFCOMM voice channel, and keep TerraLink's encryption rather than the PRD's plaintext JSON
+  control messages and `0xAA55` framing. The PRD's heartbeat watchdog becomes the 10 s lost-link timer.
 - **Voice is direct-link only** (no multi-hop voice) and 1:1 (no group calls).
 - **LoRa runs on existing Meshtastic radios** rather than custom firmware: off-the-shelf boards, no flashing of our
   own code, and the radios' own relaying.

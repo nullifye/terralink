@@ -675,7 +675,7 @@ func describe(_ error: Error) -> String {
         case .StorageFailure: return "storage failure"
         case .PeerNotFound: return "peer not reachable"
         case .PeerNotDirect: return "voice calls need a direct (1-hop) link"
-        case .VoiceNeedsWifi: return "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
+        case .VoiceNeedsWifi: return "voice calls need Wi-Fi or Bluetooth (TerraLink 0.6.0 or later on both devices)"
         case .TooLongForLora: return "messages over LoRa must be 1,000 characters or shorter"
         case .CallInProgress: return "another call is in progress"
         case .NoActiveCall: return "no active call"

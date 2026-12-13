@@ -143,6 +143,8 @@ export interface CallStats {
   packetsReceived: number
   transmitting: boolean
   muted: boolean
+  /** What carries the voice: "Wi-Fi", "Bluetooth", "Bluetooth Long Range" or "Reconnecting". */
+  transport: string
 }
 
 export interface Connectivity {

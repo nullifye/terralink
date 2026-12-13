@@ -39,6 +39,9 @@ pub const HANDSHAKES: Rate = Rate { capacity: 6.0, per_sec: 0.1 };
 pub const CALL_INVITE_GAP_MS: u64 = 15_000;
 /// Everything arriving over one neighbour's TCP link.
 pub const LINK: Rate = Rate { capacity: 300.0, per_sec: 60.0 };
+/// Voice frames of a call over one neighbour's Bluetooth link (50 a second, or 25 on a slow
+/// link), counted apart from `LINK` so a call never starves chat and call signals.
+pub const VOICE: Rate = Rate { capacity: 100.0, per_sec: 55.0 };
 /// Unicast envelopes from one source relayed through this node.
 pub const RELAY: Rate = Rate { capacity: 60.0, per_sec: 10.0 };
 
@@ -101,6 +104,7 @@ pub struct AntiSpamGuard {
     trusted_only: AtomicBool,
     peers: Mutex<LruCache<String, PeerRateState>>,
     links: Mutex<LruCache<String, Bucket>>,
+    voices: Mutex<LruCache<String, Bucket>>,
     relays: Mutex<LruCache<String, Bucket>>,
 }
 
@@ -116,6 +120,7 @@ impl AntiSpamGuard {
             trusted_only: AtomicBool::new(trusted_only),
             peers: lru(),
             links: lru(),
+            voices: lru(),
             relays: lru(),
         }
     }
@@ -241,6 +246,11 @@ impl AntiSpamGuard {
     /// Any frame received over a neighbour's link (mesh limit; applies to everyone).
     pub fn allow_link(&self, neighbor: &str, now_ms: u64) -> bool {
         take(&self.links, neighbor, LINK, now_ms)
+    }
+
+    /// A voice frame over a neighbour's Bluetooth link (its own limit, apart from `allow_link`).
+    pub fn allow_voice(&self, neighbor: &str, now_ms: u64) -> bool {
+        take(&self.voices, neighbor, VOICE, now_ms)
     }
 
     /// A unicast envelope from `src` that this node relays for someone else (mesh limit).

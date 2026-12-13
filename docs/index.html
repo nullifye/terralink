@@ -290,8 +290,9 @@
           read receipts can be turned off.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-phone"/></svg></div>
         <h3>Voice calls &amp; walkie-talkie</h3>
-        <p>Full-duplex calls or push-to-talk between nearby devices on Wi-Fi, with a ringback tone while the other
-          side rings. Uses the Opus codec at about 16–20 kbps, with error correction for lost packets.</p></div>
+        <p>Full-duplex calls or push-to-talk between nearby devices on Wi-Fi or Bluetooth, with a ringback tone while
+          the other side rings. A call moves between Wi-Fi and Bluetooth without dropping. Uses the Opus codec at
+          10–20 kbps, with error correction for lost packets.</p></div>
       <div class="card"><div class="icon red"><svg><use href="#i-alert"/></svg></div>
         <h3>Emergency broadcast</h3>
         <p>A pinned channel that reaches every device within 5 hops. Each broadcast is signed, so forged alerts are
@@ -308,7 +309,7 @@
       <div class="card"><div class="icon"><svg><use href="#i-wifi"/></svg></div>
         <h3>Any local network</h3>
         <p>Works on shared Wi-Fi, a phone hotspot or an Android Wi-Fi Direct group with no router at all. With no
-          Wi-Fi, messages travel over Bluetooth between phones and Macs, and switch back the moment Wi-Fi returns.</p></div>
+          Wi-Fi, messages and calls travel over Bluetooth between phones and Macs, and switch back the moment Wi-Fi returns.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-shield"/></svg></div>
         <h3>Spam protection</h3>
         <p>Block a peer for yourself while still relaying their traffic for others. Trusted Peers Only mode turns
@@ -405,8 +406,9 @@
             sound mode). This is how the radar works.</li>
           <li><strong>Distance is an estimate</strong> from Bluetooth signal strength. Walls and pockets can make
             someone look farther away than they are.</li>
-          <li><strong>Voice needs a direct Wi-Fi link.</strong> Calls work between devices on the same Wi-Fi,
-            hotspot or Wi-Fi Direct group. Over Bluetooth, LoRa or relays it's text only, up to 5 hops.</li>
+          <li><strong>Voice needs a direct link.</strong> Calls work between devices on the same Wi-Fi, hotspot or
+            Wi-Fi Direct group, or linked directly over Bluetooth (TerraLink 0.6.0 or later on both). Over LoRa or
+            relays it's text only, up to 5 hops.</li>
           <li><strong>Range depends on the radio.</strong> Each hop is limited by Wi-Fi, Bluetooth or LoRa
             coverage; every extra device that joins can relay and extend the mesh.</li>
         </ul>

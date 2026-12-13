@@ -43,7 +43,7 @@ pub enum TerraLinkError {
     PeerNotFound,
     #[error("Peer is not directly reachable (voice needs a direct link)")]
     PeerNotDirect,
-    #[error("Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct")]
+    #[error("Voice calls need Wi-Fi or Bluetooth")]
     VoiceNeedsWifi,
     #[error("Messages over LoRa must be 1000 bytes or shorter")]
     TooLongForLora,
@@ -117,7 +117,7 @@ pub struct PeerInfo {
 pub enum LinkKind {
     /// Direct, over Wi-Fi, a hotspot, Wi-Fi Direct or a LAN.
     Ip,
-    /// Direct, over a Bluetooth link (messages only; voice needs IP).
+    /// Direct, over a Bluetooth link (messages; calls with peers on 0.6.0 or later).
     Bluetooth,
     /// Direct, over a LoRa radio (short messages only, slow).
     Lora,
@@ -344,6 +344,9 @@ pub struct CallStats {
     pub packets_received: u64,
     pub transmitting: bool,
     pub muted: bool,
+    /// What carries the voice: "Wi-Fi", "Bluetooth", "Bluetooth Long Range", or "Reconnecting"
+    /// while the peer has no direct path (the call ends after 10 s of that).
+    pub transport: String,
 }
 
 pub trait NodeEventHandler: Send + Sync {
@@ -360,6 +363,12 @@ pub trait NodeEventHandler: Send + Sync {
 pub trait LinkDelegate: Send + Sync {
     /// Queues bytes for the link. Returns false (and the bytes are dropped) when its queue is full.
     fn send_frame(&self, link_id: u32, data: Vec<u8>) -> bool;
+    /// Queues one voice frame, written before any frame from `send_frame`. The voice queue is
+    /// short (about 3 frames) and drops its oldest frame when full, returning false, so voice
+    /// never waits behind a backlog.
+    fn send_voice(&self, link_id: u32, data: Vec<u8>) -> bool;
+    /// A call starts (or stops) using the link: the platform may ask for a low-latency connection.
+    fn link_realtime(&self, link_id: u32, realtime: bool);
     /// Closes the link. The platform need not call `link_closed` for it afterwards.
     fn close_link(&self, link_id: u32);
 }
@@ -489,6 +498,14 @@ pub fn link_data(link_id: u32, data: Vec<u8>) {
 pub fn link_closed(link_id: u32) {
     if let Ok(n) = node() {
         n.link_closed(link_id);
+    }
+}
+
+/// The platform's Bluetooth link switched to (or from) a slow mode such as Long Range (Coded
+/// PHY): calls over it then use a lower bitrate and fewer, larger frames.
+pub fn set_link_slow(link_id: u32, slow: bool) {
+    if let Ok(n) = node() {
+        n.set_link_slow(link_id, slow);
     }
 }
 

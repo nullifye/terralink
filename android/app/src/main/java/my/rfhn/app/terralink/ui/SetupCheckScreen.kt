@@ -199,7 +199,7 @@ private fun granted(ctx: Context, perm: String) =
 
 @SuppressLint("BatteryLife")
 private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> Unit): List<Item> = buildList {
-    // Network: Wi-Fi, a hotspot or Wi-Fi Direct carries calls and is fastest; Bluetooth covers the rest.
+    // Network: Wi-Fi, a hotspot or Wi-Fi Direct is fastest; Bluetooth carries messages and calls too.
     val wifiOn = runCatching { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled }
         .getOrDefault(false)
     add(
@@ -208,8 +208,8 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
             if (onNetwork) Check.READY else Check.OPTIONAL,
             when {
                 onNetwork -> "On a network: messages and calls go over Wi-Fi."
-                wifiOn -> "Wi-Fi is on but not connected. Join a network or turn on the hotspot for calls."
-                else -> "Wi-Fi is off: messages go over Bluetooth only, and calls need Wi-Fi."
+                wifiOn -> "Wi-Fi is on but not connected. Join a network or turn on the hotspot for the best range."
+                else -> "Wi-Fi is off: messages and calls go over Bluetooth only, to phones nearby."
             },
             "Open",
         ) {

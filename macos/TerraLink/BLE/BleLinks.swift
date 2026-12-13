@@ -4,9 +4,19 @@ import Foundation
 /// Bluetooth-only messaging: byte pipes over BLE L2CAP channels that carry the core's frames
 /// when no IP path reaches a peer. The core frames, identifies, encrypts and routes; this class
 /// only moves bytes. Channel streams run on one dedicated run-loop thread.
+///
+/// Calls ride the same links: voice frames have their own short queue, written ahead of other
+/// frames, and the stream thread runs at a higher priority while a call uses a link.
 final class BleLinks: LinkDelegate {
     /// Frames queued per link before more are dropped (the outbox retries messages).
     private static let writeQueueLimit = 64
+    /// Voice frames queued per link; older ones are dropped, so delay stays about 60 ms.
+    private static let voiceQueueLimit = 3
+    /// A call starts (true) or stops using an incoming link's channel: the beacon asks the
+    /// central for low latency. Called on the core's thread.
+    var onRealtime: ((CBL2CAPChannel, Bool) -> Void)?
+    /// Links a call uses now.
+    private var realtimeLinks = Set<UInt32>()
     private static let readBuffer = 4096
 
     private let lock = NSLock()
@@ -51,7 +61,7 @@ final class BleLinks: LinkDelegate {
         lock.lock()
         let id = nextId
         nextId &+= 1
-        let link = Link(id: id, channel: channel, owner: self, onClose: onClose)
+        let link = Link(id: id, channel: channel, outgoing: outgoing, owner: self, onClose: onClose)
         links[id] = link
         lock.unlock()
         // The core must know the link before any bytes arrive from it.
@@ -62,6 +72,7 @@ final class BleLinks: LinkDelegate {
     fileprivate func forget(_ id: UInt32) {
         lock.lock()
         links[id] = nil
+        realtimeLinks.remove(id)
         lock.unlock()
     }
 
@@ -85,6 +96,25 @@ final class BleLinks: LinkDelegate {
         return true
     }
 
+    func sendVoice(linkId: UInt32, data: Data) -> Bool {
+        guard let l = link(linkId) else { return false }
+        let kept = l.enqueueVoice(data)
+        perform { l.drain() }
+        return kept
+    }
+
+    func linkRealtime(linkId: UInt32, realtime: Bool) {
+        lock.lock()
+        let l = links[linkId]
+        if realtime, l != nil { realtimeLinks.insert(linkId) } else { realtimeLinks.remove(linkId) }
+        let any = !realtimeLinks.isEmpty
+        lock.unlock()
+        perform {
+            _ = pthread_set_qos_class_self_np(any ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0)
+        }
+        if let l, !l.outgoing { onRealtime?(l.channel, realtime) }
+    }
+
     func closeLink(linkId: UInt32) {
         guard let l = link(linkId) else { return }
         perform { l.close(notifyCore: false) }
@@ -95,17 +125,21 @@ final class BleLinks: LinkDelegate {
     fileprivate final class Link: NSObject, StreamDelegate {
         let id: UInt32
         let channel: CBL2CAPChannel
+        let outgoing: Bool
         weak var owner: BleLinks?
         let onClose: (() -> Void)?
         private let queueLock = NSLock()
         private var queue: [Data] = []
-        /// Bytes of `queue[0]` already written.
+        private var voice: [Data] = []
+        /// The frame being written (stream thread), and how many of its bytes are out.
+        private var current: Data?
         private var offset = 0
         private var closed = false
 
-        init(id: UInt32, channel: CBL2CAPChannel, owner: BleLinks, onClose: (() -> Void)?) {
+        init(id: UInt32, channel: CBL2CAPChannel, outgoing: Bool, owner: BleLinks, onClose: (() -> Void)?) {
             self.id = id
             self.channel = channel
+            self.outgoing = outgoing
             self.owner = owner
             self.onClose = onClose
         }
@@ -130,13 +164,33 @@ final class BleLinks: LinkDelegate {
             return true
         }
 
-        /// Stream thread: writes queued frames while the channel has room.
+        /// Queues a voice frame; false when it pushed out an older one (the link is too slow).
+        func enqueueVoice(_ data: Data) -> Bool {
+            queueLock.lock(); defer { queueLock.unlock() }
+            if closed { return false }
+            let full = voice.count >= BleLinks.voiceQueueLimit
+            if full { voice.removeFirst() }
+            voice.append(data)
+            return !full
+        }
+
+        /// The next frame to write: voice first.
+        private func next() -> Data? {
+            queueLock.lock(); defer { queueLock.unlock() }
+            if !voice.isEmpty { return voice.removeFirst() }
+            if !queue.isEmpty { return queue.removeFirst() }
+            return nil
+        }
+
+        /// Stream thread: writes queued frames, each whole, while the channel has room.
         func drain() {
             guard !closed, let out = channel.outputStream else { return }
             while out.hasSpaceAvailable {
-                queueLock.lock()
-                guard let head = queue.first else { queueLock.unlock(); return }
-                queueLock.unlock()
+                if current == nil {
+                    current = next()
+                    offset = 0
+                }
+                guard let head = current else { return }
                 let n = head.withUnsafeBytes { raw -> Int in
                     let base = raw.bindMemory(to: UInt8.self).baseAddress!
                     return out.write(base + offset, maxLength: head.count - offset)
@@ -145,9 +199,7 @@ final class BleLinks: LinkDelegate {
                 if n == 0 { return }
                 offset += n
                 if offset >= head.count {
-                    queueLock.lock()
-                    if !queue.isEmpty { queue.removeFirst() }
-                    queueLock.unlock()
+                    current = nil
                     offset = 0
                 }
             }
@@ -179,6 +231,7 @@ final class BleLinks: LinkDelegate {
             if closed { queueLock.unlock(); return }
             closed = true
             queue.removeAll()
+            voice.removeAll()
             queueLock.unlock()
             for s in [channel.inputStream as Stream?, channel.outputStream as Stream?].compactMap({ $0 }) {
                 s.delegate = nil

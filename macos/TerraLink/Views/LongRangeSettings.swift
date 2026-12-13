@@ -11,7 +11,7 @@ struct LongRangeSettings: View {
         VStack(alignment: .leading, spacing: 14) {
             settingsTitle("LoRa radio")
             LoraRadioRows(lora: model.lora, status: model.radios.first, running: model.isRunning)
-            settingsNote("A LoRa board running the open Meshtastic firmware reaches 2–10 km per hop. Give every radio the same private channel (its own key) in the Meshtastic app first. LoRa carries short, encrypted text only, slowly: voice needs Wi-Fi.")
+            settingsNote("A LoRa board running the open Meshtastic firmware reaches 2–10 km per hop. Give every radio the same private channel (its own key) in the Meshtastic app first. LoRa carries short, encrypted text only, slowly: voice needs Wi-Fi or Bluetooth.")
 
             Divider().padding(.vertical, 4)
 

@@ -8,7 +8,7 @@
 
 use crate::{
     antispam::{AntiSpamGuard, Verdict},
-    audio::{AudioPipeline, VoiceEncoder, FRAME_SAMPLES, MAX_OPUS_BYTES},
+    audio::{AudioPipeline, VoiceEncoder, BLE_BITRATE, BLE_SLOW_BITRATE, FRAME_SAMPLES, MAX_OPUS_BYTES, OPUS_BITRATE},
     crypto::{
         broadcast_signing_input, random_bytes, verify_broadcast, CryptoEngine, DecryptError, HsStep,
         Identity, VoiceCipher, TAG_LEN,
@@ -77,6 +77,14 @@ const MAX_BATCH: usize = 16;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
 const MESSAGE_EXPIRY_SECS: u64 = 24 * 3600;
 const VOICE_HEADER: usize = 12;
+/// A connected call whose peer no device path reaches (no IP, no Bluetooth link) ends after this.
+const CALL_PATH_GRACE: Duration = Duration::from_secs(10);
+/// How often the voice sender looks up how the peer is reached (in 20 ms ticks: 200 ms).
+const PATH_CHECK_TICKS: u32 = 10;
+/// After the platform's voice queue overflowed, a Bluetooth call stays in slow mode this long.
+const SLOW_HOLD: Duration = Duration::from_secs(10);
+/// Voice packets accepted from one `Wire::Voice` frame.
+const MAX_VOICE_PER_FRAME: usize = 4;
 /// Battery level below which peers are told immediately (instead of at the next beacon).
 const LOW_BATTERY: u8 = 15;
 /// Delivery receipts older than this no longer produce latency samples.
@@ -168,13 +176,34 @@ struct CallSession {
     mode: CallMode,
     phase: Phase,
     session_id: u32,
-    remote: SocketAddr,
+    /// Voice over UDP is accepted from this address (the peer's last IP).
+    peer_ip: Option<IpAddr>,
+    /// How voice reaches the peer now (kept by the sender).
+    path: Option<VoicePath>,
+    /// "Wi-Fi", "Bluetooth" or "Bluetooth Long Range", for the call statistics.
+    transport: &'static str,
     cipher: Option<Arc<VoiceCipher>>,
     created: Instant,
     connected_at: Option<Instant>,
     tx_task: Option<tokio::task::JoinHandle<()>>,
     /// Outgoing calls: the callee's device is known to be ringing.
     remote_ringing: bool,
+}
+
+/// How a call's voice reaches the peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoicePath {
+    /// UDP to the peer's address, while IP reaches it.
+    Udp(SocketAddr),
+    /// `Wire::Voice` frames on the Bluetooth link to the peer.
+    Ble(u32),
+}
+
+/// Where a voice packet came from.
+enum VoiceFrom<'a> {
+    Udp(IpAddr),
+    /// The Bluetooth link of this peer.
+    Link(&'a str),
 }
 
 pub struct Inner {
@@ -643,6 +672,11 @@ impl Node {
 
     pub fn link_closed(&self, link_id: u32) {
         self.inner.links.ble_closed(link_id);
+    }
+
+    /// The platform says a Bluetooth link switched to (or from) a slow mode (Long Range).
+    pub fn set_link_slow(&self, link_id: u32, slow: bool) {
+        self.inner.links.set_ble_slow(link_id, slow);
     }
 
     /// Whether a Bluetooth link to the device advertising `id_prefix` would help: none is open
@@ -1404,7 +1438,8 @@ impl Inner {
         }
         match wire {
             // LoRa neighbours age out on their own; goodbyes aren't worth the airtime.
-            Wire::Bye { .. } => {}
+            // Voice never goes over LoRa.
+            Wire::Bye { .. } | Wire::Voice(_) => {}
             Wire::Hello(h) => self.on_lora_hello(radio, node, h, now),
             Wire::Env(env) => {
                 let peer = self.routes.lock().ok().and_then(|r| r.lora_peer(radio, node));
@@ -2251,7 +2286,14 @@ impl Inner {
         if lost.is_empty() {
             return;
         }
-        let call_peer = self.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id.clone()));
+        // A connected call outlives a closed Bluetooth link: IP often takes over (the side that
+        // learns the address first closes the link), so the lost-path timer in voice_tx_loop
+        // decides whether the call is really gone.
+        let call_peer = self.call.lock().ok().and_then(|c| {
+            c.as_ref()
+                .filter(|s| !(matches!(why, Gone::BluetoothClosed) && s.connected_at.is_some()))
+                .map(|s| s.peer_id.clone())
+        });
         let now = now_epoch();
         for id in lost {
             if call_peer.as_deref() == Some(id.as_str()) {
@@ -2288,10 +2330,11 @@ impl Inner {
         if self.guard.is_blocked(peer_id) {
             return Err(TerraLinkError::PeerNotFound);
         }
-        let addr = {
+        let (path, peer_ip) = {
             let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
-            match r.direct_addr(peer_id) {
-                Some(a) => a,
+            match path_in(&r, peer_id) {
+                Some(p) => (p, r.ip_of(peer_id)),
+                // LoRa, or a Bluetooth peer too old for calls over Bluetooth.
                 None if matches!(r.direct_link(peer_id), Some(LinkTarget::Ble(_) | LinkTarget::Lora { .. }))
                     || r.is_slow(peer_id) =>
                 {
@@ -2301,6 +2344,7 @@ impl Inner {
                 None => return Err(TerraLinkError::PeerNotFound),
             }
         };
+        let transport = self.transport_label(Some(path));
         let session_id = u32::from_be_bytes(random_bytes::<4>());
         let salt = random_bytes::<32>();
         {
@@ -2314,7 +2358,9 @@ impl Inner {
                 mode,
                 phase: Phase::RingingOut,
                 session_id,
-                remote: addr,
+                peer_ip,
+                path: Some(path),
+                transport,
                 cipher: None,
                 created: Instant::now(),
                 connected_at: None,
@@ -2447,6 +2493,9 @@ impl Inner {
             if let Some(t) = s.tx_task {
                 t.abort();
             }
+            if let Some(VoicePath::Ble(link)) = s.path {
+                self.links.set_ble_realtime(link, false);
+            }
             self.audio.deactivate();
             self.ptt_tx.store(false, Ordering::Relaxed);
             let (outcome, secs) = match s.connected_at {
@@ -2524,18 +2573,23 @@ impl Inner {
                     return;
                 }
                 let mode = if ptt { CallMode::PushToTalk } else { CallMode::FullDuplex };
-                let addr = self.routes.lock().ok().and_then(|r| r.direct_addr(&src));
+                // Callable over IP, or over a Bluetooth link when the caller supports that.
+                let (path, peer_ip) =
+                    self.routes.lock().map(|r| (path_in(&r, &src), r.ip_of(&src))).unwrap_or((None, None));
+                let transport = self.transport_label(path);
                 let hh = self.crypto.handshake_hash(&src);
                 let salt: Option<[u8; 32]> = salt.as_slice().try_into().ok();
-                let accepted = match (self.call.lock(), addr, hh, salt) {
-                    (Ok(mut c), Some(addr), Some(hh), Some(salt)) if c.is_none() => {
+                let accepted = match (self.call.lock(), path, hh, salt) {
+                    (Ok(mut c), Some(path), Some(hh), Some(salt)) if c.is_none() => {
                         *c = Some(CallSession {
                             peer_id: src.clone(),
                             outgoing: false,
                             mode,
                             phase: Phase::RingingIn,
                             session_id,
-                            remote: addr,
+                            peer_ip,
+                            path: Some(path),
+                            transport,
                             cipher: Some(Arc::new(VoiceCipher::derive(&hh, &salt, &self.id, &src))),
                             created: Instant::now(),
                             connected_at: None,
@@ -2626,7 +2680,7 @@ impl Inner {
     }
 
     fn start_media(self: &Arc<Self>, sid: u32) {
-        let Some(udp) = self.udp.get().cloned() else { return };
+        let udp = self.udp.get().cloned();
         if !self.audio.activate() {
             return;
         }
@@ -2640,10 +2694,53 @@ impl Inner {
         self.ptt_tx.store(false, Ordering::Relaxed);
         self.muted.store(false, Ordering::Relaxed);
         let me = self.clone();
-        let remote = s.remote;
+        let peer = s.peer_id.clone();
         s.tx_task = Some(self.rt.spawn(async move {
-            voice_tx_loop(me, udp, cipher, sid, remote, ptt_mode).await;
+            voice_tx_loop(me, udp, cipher, sid, peer, ptt_mode).await;
         }));
+    }
+
+    /// How voice reaches `peer` now.
+    fn voice_path(&self, peer: &str) -> Option<VoicePath> {
+        self.routes.lock().ok().and_then(|r| path_in(&r, peer))
+    }
+
+    fn transport_label(&self, path: Option<VoicePath>) -> &'static str {
+        match path {
+            Some(VoicePath::Ble(link)) if self.links.ble_slow(link) => "Bluetooth Long Range",
+            Some(VoicePath::Ble(_)) => "Bluetooth",
+            Some(VoicePath::Udp(_)) => "Wi-Fi",
+            None => "Reconnecting",
+        }
+    }
+
+    /// One received voice packet (header, sealed Opus frame, tag): played if it belongs to the
+    /// connected call and arrived from its peer.
+    fn on_voice(&self, from: VoiceFrom, buf: &mut [u8]) {
+        let n = buf.len();
+        if n <= VOICE_HEADER + TAG_LEN || n > VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN {
+            return;
+        }
+        let mut header = [0u8; VOICE_HEADER];
+        header.copy_from_slice(&buf[..VOICE_HEADER]);
+        let sid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let seq = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        let cipher = self.call.lock().ok().and_then(|c| {
+            c.as_ref()
+                .filter(|s| {
+                    s.phase == Phase::Connected
+                        && s.session_id == sid
+                        && match from {
+                            VoiceFrom::Udp(ip) => s.peer_ip == Some(ip),
+                            VoiceFrom::Link(p) => s.peer_id == p,
+                        }
+                })
+                .and_then(|s| s.cipher.clone())
+        });
+        let Some(cipher) = cipher else { return };
+        if let Some(len) = cipher.open(&header, seq, &mut buf[VOICE_HEADER..]) {
+            self.audio.push_packet(seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
+        }
     }
 
     fn transmitting(&self, ptt_mode: bool) -> bool {
@@ -2668,6 +2765,7 @@ impl Inner {
             packets_received: st.rx_packets.load(Ordering::Relaxed),
             transmitting: s.phase == Phase::Connected && self.transmitting(s.mode == CallMode::PushToTalk),
             muted: self.muted.load(Ordering::Relaxed),
+            transport: s.transport.to_string(),
         })
     }
 }
@@ -2713,7 +2811,8 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
             }
             Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, &h.meta, &h.status, addr.ip(), h.port),
             Wire::Bye { peer_id } if peer_id == peer => inner.on_bye(&peer, Some(addr.ip()), None),
-            Wire::Bye { .. } => {}
+            // Voice over IP travels as UDP.
+            Wire::Bye { .. } | Wire::Voice(_) => {}
         }
     }
 }
@@ -2754,6 +2853,20 @@ async fn ble_reader(inner: Arc<Inner>, link: u32, mut rx: mpsc::Receiver<Vec<u8>
                     if peer.as_deref() == Some(peer_id.as_str()) {
                         inner.on_bye(&peer_id, None, Some(link));
                         break 'link;
+                    }
+                }
+                Ok(Some(Wire::Voice(packets))) => {
+                    // Before the link limit, so a call doesn't use up what chat and call
+                    // signals need; voice has its own allowance.
+                    let Some(p) = peer.clone() else { break 'link };
+                    if !inner.guard.allow_voice(&p, inner.now_ms()) {
+                        continue;
+                    }
+                    if let Ok(mut r) = inner.routes.lock() {
+                        r.touch_direct(&p, false, Instant::now());
+                    }
+                    for mut pkt in packets.into_iter().take(MAX_VOICE_PER_FRAME) {
+                        inner.on_voice(VoiceFrom::Link(&p), &mut pkt);
                     }
                 }
                 Ok(Some(Wire::Env(env))) => {
@@ -2821,13 +2934,30 @@ async fn maintenance_loop(inner: Arc<Inner>) {
     }
 }
 
+/// How voice reaches `peer` in `r`: UDP while IP is how we reach it, else its Bluetooth link
+/// when the peer can take voice there (0.6.0+). None for LoRa, relays and older Bluetooth peers.
+fn path_in(r: &RoutingTable, peer: &str) -> Option<VoicePath> {
+    match r.direct_link(peer)? {
+        LinkTarget::Tcp(a) => Some(VoicePath::Udp(a)),
+        LinkTarget::Ble(link) if r.app_of(peer).is_some_and(crate::mesh::understands_ble_voice) => {
+            Some(VoicePath::Ble(link))
+        }
+        _ => None,
+    }
+}
+
 /// 20 ms voice transmitter. Only runs while a call is connected.
+///
+/// Voice follows the route, looked up every 200 ms: UDP while IP reaches the peer, else its
+/// Bluetooth link, so a call carries on when Wi-Fi comes or goes. Over Bluetooth it uses a lower
+/// bitrate, and on a slow link (Long Range, or a voice queue that overflowed) a lower one still
+/// with two packets per frame. With no path at all for CALL_PATH_GRACE the call ends.
 async fn voice_tx_loop(
     inner: Arc<Inner>,
-    udp: Arc<UdpSocket>,
+    udp: Option<Arc<UdpSocket>>,
     cipher: Arc<VoiceCipher>,
     sid: u32,
-    remote: SocketAddr,
+    peer: String,
     ptt_mode: bool,
 ) {
     let Some(mut enc) = VoiceEncoder::new() else {
@@ -2839,8 +2969,64 @@ async fn voice_tx_loop(
     let mut seq: u32 = 0;
     let mut pcm = [0i16; FRAME_SAMPLES];
     let mut pkt = [0u8; VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN];
+    let mut ticks: u32 = 0;
+    let mut path: Option<VoicePath> = None;
+    let mut lost_since: Option<Instant> = None;
+    let mut last_drop: Option<Instant> = None;
+    let mut bitrate = OPUS_BITRATE;
+    let mut batch: Vec<serde_bytes::ByteBuf> = Vec::new();
     loop {
         ticker.tick().await;
+        if ticks.is_multiple_of(PATH_CHECK_TICKS) {
+            let now_path = inner.voice_path(&peer);
+            if now_path != path {
+                if let Some(VoicePath::Ble(old)) = path {
+                    inner.links.set_ble_realtime(old, false);
+                }
+                if let Some(VoicePath::Ble(new)) = now_path {
+                    inner.links.set_ble_realtime(new, true);
+                }
+                batch.clear();
+                path = now_path;
+            }
+            let peer_ip = inner.routes.lock().ok().and_then(|r| r.ip_of(&peer));
+            let transport = inner.transport_label(path);
+            match inner.call.lock() {
+                Ok(mut c) => match c.as_mut().filter(|s| s.session_id == sid) {
+                    Some(s) => {
+                        s.path = path;
+                        s.transport = transport;
+                        if peer_ip.is_some() {
+                            s.peer_ip = peer_ip;
+                        }
+                    }
+                    None => return,
+                },
+                Err(_) => return,
+            }
+            if path.is_some() {
+                lost_since = None;
+            } else if lost_since.get_or_insert_with(Instant::now).elapsed() >= CALL_PATH_GRACE {
+                inner.spawn_secure(peer.clone(), SecurePayload::Signal(CallSignal::End { session_id: sid }));
+                inner.finish_call(Some(sid), CallState::Ended, EndCause::Lost);
+                return;
+            }
+        }
+        ticks = ticks.wrapping_add(1);
+        let slow = match path {
+            Some(VoicePath::Ble(link)) => {
+                inner.links.ble_slow(link) || last_drop.is_some_and(|t| t.elapsed() < SLOW_HOLD)
+            }
+            _ => false,
+        };
+        let want = match path {
+            Some(VoicePath::Ble(_)) if slow => BLE_SLOW_BITRATE,
+            Some(VoicePath::Ble(_)) => BLE_BITRATE,
+            _ => OPUS_BITRATE,
+        };
+        if want != bitrate && enc.set_bitrate(want) {
+            bitrate = want;
+        }
         while inner.audio.pop_capture_frame(&mut pcm) {
             if !inner.transmitting(ptt_mode) {
                 continue;
@@ -2854,15 +3040,50 @@ async fn voice_tx_loop(
             header[8..].copy_from_slice(&seq.wrapping_mul(FRAME_SAMPLES as u32).to_be_bytes());
             let Some(sealed) = cipher.seal(&header, seq, &mut pkt[VOICE_HEADER..], n) else { continue };
             pkt[..VOICE_HEADER].copy_from_slice(&header);
-            if udp.send_to(&pkt[..VOICE_HEADER + sealed], remote).await.is_ok() {
-                inner.audio.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-            }
+            let packet = &pkt[..VOICE_HEADER + sealed];
             seq = seq.wrapping_add(1);
+            match path {
+                Some(VoicePath::Udp(addr)) => {
+                    if let Some(u) = &udp {
+                        if u.send_to(packet, addr).await.is_ok() {
+                            inner.audio.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Some(VoicePath::Ble(link)) => {
+                    batch.push(serde_bytes::ByteBuf::from(packet.to_vec()));
+                    if batch.len() >= if slow { 2 } else { 1 } && !send_voice_frame(&inner, link, &mut batch) {
+                        last_drop = Some(Instant::now());
+                    }
+                }
+                None => {}
+            }
+        }
+        // A pause (talk button released, mic muted) sends what is left of a pair at once.
+        if !batch.is_empty() && !inner.transmitting(ptt_mode) {
+            match path {
+                Some(VoicePath::Ble(link)) => {
+                    send_voice_frame(&inner, link, &mut batch);
+                }
+                _ => batch.clear(),
+            }
         }
     }
 }
 
-/// Receives voice packets. Sleeps in the kernel when idle (no timers).
+/// Sends the batched voice packets as one `Wire::Voice` frame on a Bluetooth link. False when the
+/// platform's voice queue was full.
+fn send_voice_frame(inner: &Inner, link: u32, batch: &mut Vec<serde_bytes::ByteBuf>) -> bool {
+    let count = batch.len() as u64;
+    let Some(frame) = transport::encode_wire(&Wire::Voice(std::mem::take(batch))) else { return false };
+    let ok = inner.links.send_ble_voice(link, &frame);
+    if ok {
+        inner.audio.stats.tx_packets.fetch_add(count, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Receives voice packets over UDP. Sleeps in the kernel when idle (no timers).
 async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
     let mut buf = [0u8; 1500];
     loop {
@@ -2873,22 +3094,7 @@ async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
                 continue;
             }
         };
-        if n <= VOICE_HEADER + TAG_LEN || n > VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN {
-            continue;
-        }
-        let mut header = [0u8; VOICE_HEADER];
-        header.copy_from_slice(&buf[..VOICE_HEADER]);
-        let sid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let seq = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-        let cipher = inner.call.lock().ok().and_then(|c| {
-            c.as_ref()
-                .filter(|s| s.phase == Phase::Connected && s.session_id == sid && s.remote.ip() == src.ip())
-                .and_then(|s| s.cipher.clone())
-        });
-        let Some(cipher) = cipher else { continue };
-        if let Some(len) = cipher.open(&header, seq, &mut buf[VOICE_HEADER..n]) {
-            inner.audio.push_packet(seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
-        }
+        inner.on_voice(VoiceFrom::Udp(src.ip()), &mut buf[..n]);
     }
 }
 

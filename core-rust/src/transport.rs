@@ -133,6 +133,8 @@ struct BleLink {
     /// True when this device opened the link.
     outgoing: bool,
     opened: Instant,
+    /// The platform says the link runs slowly (Bluetooth Long Range).
+    slow: bool,
 }
 
 impl LinkManager {
@@ -210,6 +212,38 @@ impl LinkManager {
         }
     }
 
+    /// Sends a voice frame ahead of other traffic. False when the link is gone or the platform's
+    /// voice queue is full (the platform then drops its oldest voice instead of queueing more).
+    pub fn send_ble_voice(&self, id: u32, frame: &[u8]) -> bool {
+        let open = self.ble.lock().map(|b| b.contains_key(&id)).unwrap_or(false);
+        match (open, self.delegate()) {
+            (true, Some(d)) => d.send_voice(id, frame.to_vec()),
+            _ => false,
+        }
+    }
+
+    /// Tells the platform a call does (or no longer does) run over the link, so it can ask for
+    /// low latency.
+    pub fn set_ble_realtime(&self, id: u32, on: bool) {
+        let open = self.ble.lock().map(|b| b.contains_key(&id)).unwrap_or(false);
+        if let (true, Some(d)) = (open, self.delegate()) {
+            d.link_realtime(id, on);
+        }
+    }
+
+    /// The platform says the link switched to (or from) a slow mode such as Bluetooth Long Range.
+    pub fn set_ble_slow(&self, id: u32, slow: bool) {
+        if let Ok(mut ble) = self.ble.lock() {
+            if let Some(l) = ble.get_mut(&id) {
+                l.slow = slow;
+            }
+        }
+    }
+
+    pub fn ble_slow(&self, id: u32) -> bool {
+        self.ble.lock().ok().and_then(|b| b.get(&id).map(|l| l.slow)).unwrap_or(false)
+    }
+
     /// Registers a new Bluetooth link and sends our hello on it. Returns the inbound byte queue
     /// for the link's reader task, or None when the link id is taken or there are too many links.
     pub fn ble_opened(&self, id: u32, outgoing: bool) -> Option<mpsc::Receiver<Vec<u8>>> {
@@ -219,7 +253,7 @@ impl LinkManager {
             if ble.contains_key(&id) || ble.len() >= MAX_BLE_LINKS {
                 return None;
             }
-            ble.insert(id, BleLink { tx, outgoing, opened: Instant::now() });
+            ble.insert(id, BleLink { tx, outgoing, opened: Instant::now(), slow: false });
         }
         self.send_hello(LinkTarget::Ble(id));
         Some(rx)

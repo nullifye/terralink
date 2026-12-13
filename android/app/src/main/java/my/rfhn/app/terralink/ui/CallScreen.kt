@@ -103,6 +103,9 @@ fun CallScreen(call: ActiveCall) {
                 Stat("Bitrate", s?.let { "%.1f kbps".format(it.bitrateKbps) } ?: "–")
                 Stat("Buffer", s?.let { "${it.bufferMs} ms" } ?: "–")
             }
+            s?.transport?.takeIf { it.isNotBlank() }?.let {
+                Text(if (it == "Reconnecting") "Reconnecting…" else "Via $it", color = tl.secondary, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+            }
             if (isPtt) {
                 Row(Modifier.padding(top = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (remoteTalking) {

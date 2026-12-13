@@ -69,7 +69,7 @@ const peers: PeerInfo[] = [
   peer({
     peerId: 'e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6', displayName: 'Base Camp', linkKind: 'lora', slowRoute: true, signalBars: 1,
     status: status({
-      route: 'lora', canCall: false, callHint: 'Voice needs Wi-Fi', subtitle: 'LoRa · Meshtastic radio', chatDetail: 'LoRa radio · text only',
+      route: 'lora', canCall: false, callHint: 'Voice calls need Wi-Fi or Bluetooth', subtitle: 'LoRa · Meshtastic radio', chatDetail: 'LoRa radio · text only',
       routeLabel: 'LoRa radio', routeQuality: 'Weak · LoRa -112 dBm', signalLabel: '-112 dBm · Weak',
     }),
   }),
@@ -219,7 +219,7 @@ export function invoke(cmd: string, a: any): unknown {
       call = null
       return null
     case 'call_stats':
-      return call && { peerId: call.peerId, mode: call.mode, durationSecs: now() - call.since, packetLossPct: 0.4, bitrateKbps: 18.6, bufferMs: 60, packetsSent: 900, packetsReceived: 897, transmitting: false, muted: false }
+      return call && { peerId: call.peerId, mode: call.mode, durationSecs: now() - call.since, packetLossPct: 0.4, bitrateKbps: 18.6, bufferMs: 60, packetsSent: 900, packetsReceived: 897, transmitting: false, muted: false, transport: 'Wi-Fi' }
     case 'diagnostics':
       return diagnostics()
     case 'radio_status':

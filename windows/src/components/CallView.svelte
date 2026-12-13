@@ -54,6 +54,9 @@
         <div><b>{(s?.bitrateKbps ?? 0).toFixed(1)} kbps</b><span class="caption secondary">Bitrate</span></div>
         <div><b>{s?.bufferMs ?? 0} ms</b><span class="caption secondary">Buffer</span></div>
       </div>
+      {#if s?.transport}
+        <div class="caption secondary">{s.transport === 'Reconnecting' ? 'Reconnecting…' : `Via ${s.transport}`}</div>
+      {/if}
       {#if ptt}
         <div class="caption" style="color:{app.remoteTalking ? 'var(--success)' : 'var(--text-2)'}">{pttHint}</div>
       {:else}

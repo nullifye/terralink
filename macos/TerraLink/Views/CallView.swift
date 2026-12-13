@@ -95,15 +95,21 @@ struct CallView: View {
 
     private var statsGrid: some View {
         let s = model.stats
-        return HStack(spacing: 22) {
-            stat("Duration", format(s?.durationSecs ?? 0))
-            stat("Packet loss", String(format: "%.1f %%", s?.packetLossPct ?? 0))
-            stat("Bitrate", String(format: "%.1f kbps", s?.bitrateKbps ?? 0))
-            stat("Buffer", "\(s?.bufferMs ?? 0) ms")
+        return VStack(spacing: 6) {
+            HStack(spacing: 22) {
+                stat("Duration", format(s?.durationSecs ?? 0))
+                stat("Packet loss", String(format: "%.1f %%", s?.packetLossPct ?? 0))
+                stat("Bitrate", String(format: "%.1f kbps", s?.bitrateKbps ?? 0))
+                stat("Buffer", "\(s?.bufferMs ?? 0) ms")
+            }
+            .padding(10)
+            .background(Color.secondary.opacity(0.1))
+            .cornerRadius(8)
+            if let t = s?.transport, !t.isEmpty {
+                Text(t == "Reconnecting" ? "Reconnecting…" : "Via \(t)")
+                    .font(.caption).foregroundColor(.secondary)
+            }
         }
-        .padding(10)
-        .background(Color.secondary.opacity(0.1))
-        .cornerRadius(8)
     }
 
     private func stat(_ title: String, _ value: String) -> some View {

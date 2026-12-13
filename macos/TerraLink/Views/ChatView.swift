@@ -33,7 +33,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, p.status.route == .bluetooth { BluetoothBanner(hint: p.status.callHint) }
+            if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, p.status.route == .bluetooth { BluetoothBanner(canCall: p.status.canCall, hint: p.status.callHint) }
             if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
             if searching {
                 searchBar
@@ -754,13 +754,15 @@ struct LoraBanner: View {
 }
 
 struct BluetoothBanner: View {
-    /// Why calls don't work over this link (from the core).
+    let canCall: Bool
+    /// Why calls don't work over this link, when they don't (from the core).
     let hint: String
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "dot.radiowaves.left.and.right").foregroundColor(PeerTelemetry.bluetoothColor)
-            Text("Bluetooth link: encrypted messages work. \(hint).")
+            Text(canCall ? "Bluetooth link: encrypted messages and calls work."
+                         : "Bluetooth link: encrypted messages work. \(hint).")
                 .font(.callout)
             Spacer()
         }

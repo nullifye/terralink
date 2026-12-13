@@ -109,7 +109,7 @@ fun LoraRadioSection() {
     SectionFooter(
         "A LoRa board running the open Meshtastic firmware reaches 2–10 km per hop. Give every radio the same " +
             "private channel (its own key) in the Meshtastic app first. LoRa carries short, encrypted text only, " +
-            "slowly: voice needs Wi-Fi.",
+            "slowly: voice needs Wi-Fi or Bluetooth.",
     )
 }
 
@@ -264,6 +264,7 @@ fun BluetoothLongRangeSection() {
     SectionFooter(
         "Bluetooth Long Range (LE Coded PHY) reaches several times farther than normal Bluetooth, in the open. " +
             "Links to phones that have it switch to Long Range by themselves when the signal weakens, and back to " +
-            "faster normal Bluetooth when it is strong again. Macs and older phones use normal range.",
+            "faster normal Bluetooth when it is strong again. Calls keep going on Long Range at lower quality. " +
+            "Macs and older phones use normal range.",
     )
 }

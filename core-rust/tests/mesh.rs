@@ -18,6 +18,7 @@ struct Recorder {
     messages: Mutex<Vec<ChatMessage>>,
     statuses: Mutex<Vec<(String, DeliveryStatus)>>,
     calls: Mutex<Vec<(String, CallState)>>,
+    ptt: Mutex<Vec<bool>>,
 }
 
 impl NodeEventHandler for Recorder {
@@ -34,7 +35,9 @@ impl NodeEventHandler for Recorder {
     fn on_call_state_changed(&self, peer: String, state: CallState, _mode: CallMode) {
         self.calls.lock().unwrap().push((peer, state));
     }
-    fn on_remote_ptt(&self, _peer: String, _talking: bool) {}
+    fn on_remote_ptt(&self, _peer: String, talking: bool) {
+        self.ptt.lock().unwrap().push(talking);
+    }
 }
 
 fn start(name: &str) -> (Node, Arc<Recorder>) {
@@ -46,6 +49,12 @@ fn start(name: &str) -> (Node, Arc<Recorder>) {
 fn start_new(name: &str) -> (Node, Arc<Recorder>) {
     let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like()));
     start_in(name, &dir.to_string_lossy(), 0, "0.5.0")
+}
+
+/// A node that calls over Bluetooth links (0.6.0+).
+fn start_bt(name: &str) -> (Node, Arc<Recorder>) {
+    let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like()));
+    start_in(name, &dir.to_string_lossy(), 0, "0.6.0")
 }
 
 fn start_in(name: &str, dir: &str, port: u16, app: &str) -> (Node, Arc<Recorder>) {
@@ -471,6 +480,10 @@ struct Radio {
     pump: Mutex<()>,
     /// Frames vanish without an error, like a path that just died.
     muted: std::sync::atomic::AtomicBool,
+    /// Voice frames each node sent.
+    voice_frames: Mutex<std::collections::HashMap<usize, usize>>,
+    /// (node, link, realtime) as the core asked.
+    realtime: Mutex<Vec<(usize, u32, bool)>>,
 }
 
 impl Radio {
@@ -482,6 +495,8 @@ impl Radio {
             tx: Mutex::new(tx),
             pump: Mutex::new(()),
             muted: std::sync::atomic::AtomicBool::new(false),
+            voice_frames: Mutex::default(),
+            realtime: Mutex::default(),
         });
         let weak = Arc::downgrade(&radio);
         thread::spawn(move || {
@@ -540,6 +555,13 @@ impl LinkDelegate for FakeBle {
             None => false,
         }
     }
+    fn send_voice(&self, link_id: u32, data: Vec<u8>) -> bool {
+        *self.radio.voice_frames.lock().unwrap().entry(self.me).or_insert(0) += 1;
+        self.send_frame(link_id, data)
+    }
+    fn link_realtime(&self, link_id: u32, realtime: bool) {
+        self.radio.realtime.lock().unwrap().push((self.me, link_id, realtime));
+    }
     fn close_link(&self, link_id: u32) {
         let mut ends = self.radio.ends.lock().unwrap();
         if let Some((n, l)) = ends.remove(&(self.me, link_id)) {
@@ -589,7 +611,7 @@ fn bluetooth_link_carries_chat_relay_and_hands_over_to_ip() {
     });
     assert!(rb.messages.lock().unwrap().iter().any(|m| m.message_id == bid));
 
-    // Voice stays on IP.
+    // Builds before 0.6.0 can't call over Bluetooth.
     assert_eq!(a.start_call(b.peer_id(), CallMode::FullDuplex), Err(TerraLinkError::VoiceNeedsWifi));
 
     // IP reaches B: the Bluetooth link closes and B stays reachable over IP.
@@ -599,6 +621,176 @@ fn bluetooth_link_carries_chat_relay_and_hands_over_to_ip() {
         peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Ip))
     });
     assert!(!a.link_wanted(&b.peer_id()[..8]), "IP works");
+}
+
+/// A tone frame, and the energy of what one node plays back.
+fn tone() -> [i16; FRAME_SAMPLES] {
+    let mut t = [0i16; FRAME_SAMPLES];
+    for (i, s) in t.iter_mut().enumerate() {
+        *s = ((i as f32 * 0.17).sin() * 9000.0) as i16;
+    }
+    t
+}
+
+/// Feeds `frames` of tone into the nodes that talk, 20 ms apart, and returns the playback
+/// energy each node heard.
+fn talk(nodes: &[(&Arc<Node>, bool)], frames: usize) -> Vec<f64> {
+    let t = tone();
+    let mut out = [0i16; FRAME_SAMPLES];
+    let mut energy = vec![0f64; nodes.len()];
+    for _ in 0..frames {
+        for (n, speaks) in nodes {
+            if *speaks {
+                n.audio().write_capture(&t);
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+        for (i, (n, _)) in nodes.iter().enumerate() {
+            n.audio().read_playback(&mut out);
+            energy[i] += out.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+        }
+    }
+    energy
+}
+
+/// Two 0.6.0 nodes over one Bluetooth link, called and connected.
+/// The link's radio, then each side's node and recorder.
+type BtCall = (Arc<Radio>, Arc<Node>, Arc<Recorder>, Arc<Node>, Arc<Recorder>);
+
+fn bt_call(mode: CallMode) -> BtCall {
+    let radio = Radio::new();
+    let (a, ra) = start_bt("CallAlpha");
+    let (b, rb) = start_bt("CallBravo");
+    let (a, b) = (radio.add(a), radio.add(b));
+    radio.connect(0, 1, 1);
+    wait_until("A sees B over Bluetooth", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Bluetooth))
+    });
+    let info = a.list_peers().into_iter().find(|p| p.peer_id == b.peer_id()).unwrap();
+    assert!(info.status.can_call, "a 0.6.0 peer over Bluetooth can be called");
+    assert_eq!(info.status.route_label, "Bluetooth link");
+    a.start_call(b.peer_id(), mode).unwrap();
+    wait_until("B rings", Duration::from_secs(10), || {
+        rb.calls.lock().unwrap().iter().any(|(_, s)| *s == CallState::RingingIncoming)
+    });
+    b.accept_call().unwrap();
+    wait_until("A connected", Duration::from_secs(10), || {
+        ra.calls.lock().unwrap().iter().any(|(_, s)| *s == CallState::Connected)
+    });
+    (radio, a, ra, b, rb)
+}
+
+#[test]
+fn bluetooth_link_carries_a_call() {
+    let (radio, a, _ra, b, rb) = bt_call(CallMode::FullDuplex);
+    let heard = talk(&[(&a, true), (&b, true)], 100);
+    assert!(heard[0] > 0.0 && heard[1] > 0.0, "audio both ways over Bluetooth ({heard:?})");
+    let (sa, sb) = (a.call_stats().unwrap(), b.call_stats().unwrap());
+    println!("A {sa:?}\nB {sb:?}");
+    assert_eq!((sa.transport.as_str(), sb.transport.as_str()), ("Bluetooth", "Bluetooth"));
+    assert!(sa.packets_received > 50 && sb.packets_received > 50);
+    assert!(sa.packet_loss_pct < 1.0 && sb.packet_loss_pct < 1.0);
+    assert!(sa.bitrate_kbps > 4.0 && sa.bitrate_kbps < 30.0, "lower bitrate on Bluetooth");
+    let voice = radio.voice_frames.lock().unwrap().clone();
+    assert!(voice.get(&0).copied().unwrap_or(0) > 50 && voice.get(&1).copied().unwrap_or(0) > 50);
+    let rt = radio.realtime.lock().unwrap().clone();
+    assert!(rt.contains(&(0, 1, true)) && rt.contains(&(1, 1, true)), "asked for low latency: {rt:?}");
+
+    // Wi-Fi arrives mid-call: the Bluetooth link closes and voice carries on over UDP.
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("Bluetooth link closed", Duration::from_secs(10), || radio.open_links() == 0);
+    wait_until("both on Wi-Fi", Duration::from_secs(10), || {
+        a.call_stats().is_some_and(|s| s.transport == "Wi-Fi") && b.call_stats().is_some_and(|s| s.transport == "Wi-Fi")
+    });
+    let before = (a.call_stats().unwrap().packets_received, b.call_stats().unwrap().packets_received);
+    let heard = talk(&[(&a, true), (&b, true)], 50);
+    assert!(heard[0] > 0.0 && heard[1] > 0.0, "audio both ways after the handover ({heard:?})");
+    let after = (a.call_stats().unwrap().packets_received, b.call_stats().unwrap().packets_received);
+    assert!(after.0 > before.0 + 20 && after.1 > before.1 + 20, "{before:?} -> {after:?}");
+
+    a.end_call();
+    wait_until("B sees Ended", Duration::from_secs(10), || {
+        rb.calls.lock().unwrap().iter().any(|(_, s)| *s == CallState::Ended)
+    });
+    let call = b.history(Some(a.peer_id()), 10).into_iter().rev().find_map(|m| m.call).expect("call record");
+    assert_eq!(call.outcome, CallOutcome::Completed);
+}
+
+#[test]
+fn bluetooth_link_carries_push_to_talk() {
+    let (radio, a, _ra, b, rb) = bt_call(CallMode::PushToTalk);
+    // Nothing goes out until the talk button is held.
+    talk(&[(&a, true), (&b, false)], 25);
+    assert_eq!(b.call_stats().unwrap().packets_received, 0);
+
+    a.set_ptt_transmitting(true);
+    wait_until("B sees A talking", Duration::from_secs(5), || rb.ptt.lock().unwrap().last() == Some(&true));
+    let heard = talk(&[(&a, true), (&b, false)], 50);
+    assert!(heard[1] > 0.0, "B hears A while the button is held");
+    let got = b.call_stats().unwrap().packets_received;
+    assert!(got > 30, "{got} packets");
+    a.set_ptt_transmitting(false);
+    wait_until("B sees A stop", Duration::from_secs(5), || rb.ptt.lock().unwrap().last() == Some(&false));
+    talk(&[(&a, true), (&b, false)], 15);
+    let quiet = b.call_stats().unwrap().packets_received;
+    talk(&[(&a, true), (&b, false)], 25);
+    assert_eq!(b.call_stats().unwrap().packets_received, quiet, "released: nothing more is sent");
+
+    // Long Range: a lower bitrate and two packets per frame; pressing again resyncs playback.
+    a.set_link_slow(1, true);
+    wait_until("A on Long Range", Duration::from_secs(5), || {
+        a.call_stats().is_some_and(|s| s.transport == "Bluetooth Long Range")
+    });
+    let frames_before = radio.voice_frames.lock().unwrap().get(&0).copied().unwrap_or(0);
+    let sent_before = a.call_stats().unwrap().packets_sent;
+    a.set_ptt_transmitting(true);
+    let heard = talk(&[(&a, true), (&b, false)], 60);
+    a.set_ptt_transmitting(false);
+    assert!(heard[1] > 0.0, "B hears A over Long Range");
+    let frames = radio.voice_frames.lock().unwrap().get(&0).copied().unwrap_or(0) - frames_before;
+    let sent = (a.call_stats().unwrap().packets_sent - sent_before) as usize;
+    assert!(sent > 30, "{sent} packets");
+    assert!(frames * 2 <= sent + 2, "two packets per frame on Long Range ({frames} frames, {sent} packets)");
+    assert!(b.call_stats().unwrap().packets_received > quiet + 30);
+}
+
+#[test]
+fn a_bluetooth_call_ends_when_the_link_is_lost() {
+    let (radio, a, ra, b, rb) = bt_call(CallMode::FullDuplex);
+    talk(&[(&a, true), (&b, true)], 20);
+    // Out of range: the radio drops the link on both ends.
+    let ends: Vec<(usize, u32)> = radio.ends.lock().unwrap().drain().map(|(k, _)| k).collect();
+    let nodes = radio.nodes.lock().unwrap().clone();
+    for (n, link) in ends {
+        nodes[n].link_closed(link);
+    }
+    wait_until("both calls end", Duration::from_secs(15), || {
+        ra.calls.lock().unwrap().iter().any(|(_, s)| *s == CallState::Ended)
+            && rb.calls.lock().unwrap().iter().any(|(_, s)| *s == CallState::Ended)
+    });
+    assert!(a.call_stats().is_none() && b.call_stats().is_none());
+}
+
+#[test]
+fn bluetooth_calls_need_both_sides_on_0_6_0() {
+    let radio = Radio::new();
+    let (a, _) = start_bt("NewAlpha");
+    let (b, rb) = start("OldBravo");
+    let (a, b) = (radio.add(a), radio.add(b));
+    radio.connect(0, 1, 1);
+    wait_until("A sees B over Bluetooth", Duration::from_secs(10), || {
+        peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Bluetooth))
+    });
+    let info = a.list_peers().into_iter().find(|p| p.peer_id == b.peer_id()).unwrap();
+    assert!(!info.status.can_call);
+    assert_eq!(info.status.call_hint, "Bluetooth calls need TerraLink 0.6.0 or later on both devices");
+    assert_eq!(a.start_call(b.peer_id(), CallMode::FullDuplex), Err(TerraLinkError::VoiceNeedsWifi));
+    assert_eq!(a.start_call(b.peer_id(), CallMode::PushToTalk), Err(TerraLinkError::VoiceNeedsWifi));
+    thread::sleep(Duration::from_millis(300));
+    assert!(rb.calls.lock().unwrap().is_empty(), "the old peer never rings");
+    assert_eq!(radio.voice_frames.lock().unwrap().len(), 0, "no voice frames to an old peer");
+    // The old peer's link still carries messages.
+    assert!(a.send_direct_message(b.peer_id(), "still texting").is_ok());
 }
 
 #[test]

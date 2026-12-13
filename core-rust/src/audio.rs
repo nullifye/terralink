@@ -28,6 +28,10 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
 pub const MAX_OPUS_BYTES: usize = 160;
 pub const OPUS_BITRATE: i32 = 20_000; // within the PRD's 16–24 kbps window
+/// Calls over a Bluetooth link: about 35 kbps on air each way with framing and encryption.
+pub const BLE_BITRATE: i32 = 16_000;
+/// Calls over a slow Bluetooth link (Long Range), sent two packets per frame.
+pub const BLE_SLOW_BITRATE: i32 = 10_000;
 const CAPTURE_RING_FRAMES: usize = 10;
 const MAX_CAPTURE_BACKLOG_FRAMES: usize = 5; // drop old mic audio beyond 100 ms
 const PACKET_RING: usize = 32;
@@ -442,6 +446,11 @@ impl VoiceEncoder {
         e.set_inband_fec(true).ok()?;
         e.set_packet_loss_perc(10).ok()?;
         Some(Self(e))
+    }
+
+    /// Changes the bitrate for the next frames. False when Opus refused it.
+    pub fn set_bitrate(&mut self, bits_per_sec: i32) -> bool {
+        self.0.set_bitrate(Bitrate::BitsPerSecond(bits_per_sec)).is_ok()
     }
 
     pub fn encode(&mut self, pcm: &[i16; FRAME_SAMPLES], out: &mut [u8]) -> Option<usize> {

@@ -133,7 +133,7 @@ private fun chatSubtitle(p: uniffi.terralink_core.PeerInfo): String =
 
 /** Shown in a chat whose peer is reached over a Bluetooth link. */
 @Composable
-private fun BluetoothBanner(callHint: String) {
+private fun BluetoothBanner(canCall: Boolean, callHint: String) {
     Row(
         Modifier.fillMaxWidth().background(tl.indigo.copy(alpha = 0.12f)).padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -141,7 +141,8 @@ private fun BluetoothBanner(callHint: String) {
         Icon(Icons.Filled.Bluetooth, null, tint = tl.indigo, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(8.dp))
         Text(
-            "Bluetooth link: encrypted messages work. $callHint.",
+            if (canCall) "Bluetooth link: encrypted messages and calls work."
+            else "Bluetooth link: encrypted messages work. $callHint.",
             color = tl.text, fontSize = 13.sp,
         )
     }
@@ -360,7 +361,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                     },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
-                if (peer != null && peer.slowRoute) LoraBanner() else if (bluetooth) BluetoothBanner(peer!!.status.callHint)
+                if (peer != null && peer.slowRoute) LoraBanner() else if (bluetooth) BluetoothBanner(peer!!.status.canCall, peer.status.callHint)
                 if (peerId != null) ChatTrustBanner(peerId)
             }
         },

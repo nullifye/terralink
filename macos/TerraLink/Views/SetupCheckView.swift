@@ -25,7 +25,7 @@ struct SetupCheckView: View {
                     state: model.connectivity.address != nil ? .ready : .missing(optional: true),
                     title: "Network",
                     detail: model.connectivity.address.map { "\(model.connectivity.mode) · \($0)" }
-                        ?? "No Wi-Fi or LAN: messages go over Bluetooth only, and calls need Wi-Fi.",
+                        ?? "No Wi-Fi or LAN: messages and calls go over Bluetooth only, to devices nearby.",
                     fix: ("Open Network Settings", { open("com.apple.wifi-settings-extension", fallback: "com.apple.preference.network") })
                 )
                 Divider()

@@ -124,6 +124,17 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     private var dialing: [UUID: (peripheral: CBPeripheral, psm: CBL2CAPPSM)] = [:]
     private var linked: [UUID: CBPeripheral] = [:]
 
+    override init() {
+        super.init()
+        // A call on a link a peer opened to us: ask that central for a fast connection interval.
+        links.onRealtime = { [weak self] channel, on in
+            guard let self, let central = channel.peer as? CBCentral else { return }
+            self.queue.async {
+                self.peripheral?.setDesiredConnectionLatency(on ? .low : .medium, for: central)
+            }
+        }
+    }
+
     func start(ip: String?, port: UInt16, ownPeerId: String) {
         queue.async {
             self.ownPeerId = ownPeerId

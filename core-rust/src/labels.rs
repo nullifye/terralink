@@ -11,7 +11,7 @@ use crate::{LinkKind, PeerInfo, SoundMode};
 pub enum RouteKind {
     /// Direct, over Wi-Fi, a hotspot, Wi-Fi Direct or a LAN: everything works, calls too.
     Wifi,
-    /// Direct, over a Bluetooth link: messages only.
+    /// Direct, over a Bluetooth link: messages, and calls with peers on 0.6.0 or later.
     Bluetooth,
     /// Direct, over a LoRa radio: short texts only, slow.
     Lora,
@@ -44,7 +44,7 @@ pub struct PeerStatus {
     pub route: RouteKind,
     /// One hop away: on Wi-Fi, Bluetooth or LoRa.
     pub is_direct: bool,
-    /// Voice needs a direct Wi-Fi link (Wi-Fi, a hotspot or Wi-Fi Direct).
+    /// Calls and walkie-talkie work: a direct IP link, or a Bluetooth link to a 0.6.0+ peer.
     pub can_call: bool,
     /// "Call", or why calls aren't possible.
     pub call_hint: String,
@@ -55,7 +55,7 @@ pub struct PeerStatus {
     /// "realme (Android 16) · ~12 m (-68 dBm)": the chat title's second line, after the
     /// encryption note. Empty when nothing is known.
     pub chat_detail: String,
-    /// "Bluetooth link · voice needs Wi-Fi", "Direct P2P · 192.168.1.4:45001", …
+    /// "Bluetooth link", "Direct P2P · 192.168.1.4:45001", …
     pub route_label: String,
     /// "Fair · Bluetooth -80 dBm": the signal bars and why.
     pub route_quality: String,
@@ -73,7 +73,8 @@ pub struct PeerStatus {
     pub beacon_label: String,
 }
 
-pub const VOICE_NEEDS_WIFI: &str = "Voice calls need Wi-Fi, a hotspot or Wi-Fi Direct";
+pub const VOICE_NEEDS_WIFI: &str = "Voice calls need Wi-Fi or Bluetooth";
+pub const VOICE_NEEDS_UPDATE: &str = "Bluetooth calls need TerraLink 0.6.0 or later on both devices";
 const VOICE_NEEDS_DIRECT: &str = "Voice calls need a direct link";
 const NO_RSSI: i16 = -127;
 
@@ -87,10 +88,13 @@ pub fn peer_status(p: &PeerInfo) -> PeerStatus {
         _ if !is_direct => RouteKind::Mesh,
         _ => RouteKind::Wifi,
     };
-    let can_call = route == RouteKind::Wifi;
+    // Calls and walkie-talkie need a direct link: IP, or Bluetooth when the peer is new enough.
+    let ble_voice = crate::mesh::understands_ble_voice(&p.app_version);
+    let can_call = route == RouteKind::Wifi || (route == RouteKind::Bluetooth && ble_voice);
     let call_hint = match route {
         _ if can_call => "Call",
         RouteKind::Mesh => VOICE_NEEDS_DIRECT,
+        RouteKind::Bluetooth => VOICE_NEEDS_UPDATE,
         _ => VOICE_NEEDS_WIFI,
     }
     .to_string();
@@ -130,7 +134,8 @@ pub fn peer_status(p: &PeerInfo) -> PeerStatus {
     let chat_detail = join(&[&device, &dist], " · ");
 
     let route_label = match route {
-        RouteKind::Bluetooth => "Bluetooth link · voice needs Wi-Fi".into(),
+        RouteKind::Bluetooth if can_call => "Bluetooth link".into(),
+        RouteKind::Bluetooth => "Bluetooth link · calls need an update".into(),
         RouteKind::Lora => "LoRa radio link · text only".into(),
         RouteKind::MeshLora => format!("Via mesh and LoRa · {hops} hops · text only"),
         RouteKind::Mesh => format!("Via mesh · {hops} hops"),
@@ -345,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_neighbours_message_but_cannot_call() {
+    fn bluetooth_neighbours_call_from_0_6_0() {
         let mut p = peer();
         p.link_kind = LinkKind::Bluetooth;
         p.ip_address.clear();
@@ -354,14 +359,22 @@ mod tests {
         p.signal_bars = 2;
         let s = peer_status(&p);
         assert_eq!(s.route, RouteKind::Bluetooth);
+        // The test peer runs 0.5.3: messages only.
         assert!(!s.can_call);
-        assert_eq!(s.call_hint, VOICE_NEEDS_WIFI);
+        assert_eq!(s.call_hint, VOICE_NEEDS_UPDATE);
         assert_eq!(s.subtitle, "realme · Android 16 · ~10 m");
         assert_eq!(s.map_caption, "Bluetooth · ~10 m");
         assert_eq!(s.chat_detail, "realme (Android 16) · ~10 m (-68 dBm)");
         assert_eq!(s.route_quality, "Fair · Bluetooth -68 dBm");
         assert_eq!(s.signal_label, "-68 dBm · Good");
-        assert_eq!(s.route_label, "Bluetooth link · voice needs Wi-Fi");
+        assert_eq!(s.route_label, "Bluetooth link · calls need an update");
+
+        // From 0.6.0 calls and walkie-talkie run over the link.
+        p.app_version = "0.6.0".into();
+        let s = peer_status(&p);
+        assert!(s.can_call);
+        assert_eq!(s.call_hint, "Call");
+        assert_eq!(s.route_label, "Bluetooth link");
 
         p.estimated_meters = 0.6;
         assert_eq!(peer_status(&p).distance_label, "Very close (under 1 m)");

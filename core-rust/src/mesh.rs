@@ -70,6 +70,10 @@ pub enum Wire {
     /// The sender is shutting down: drop it now instead of waiting for it to go quiet. Sent
     /// only to builds from 0.5.2, as older ones close a link on a frame they can't read.
     Bye { peer_id: String },
+    /// Voice packets of the active call over a Bluetooth link (UDP carries them over IP): each is
+    /// the 12-byte header, the sealed Opus frame and its tag. One per frame normally, two on a
+    /// slow link. Sent only to builds from 0.6.0 (`understands_ble_voice`).
+    Voice(Vec<serde_bytes::ByteBuf>),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -298,6 +302,13 @@ pub fn understands_batch(app: &str) -> bool {
 /// From 0.5.3 a recipient can say it read messages (`SecurePayload::Read`).
 pub fn understands_read(app: &str) -> bool {
     app_at_least(app, V0_5_3)
+}
+
+/// From 0.6.0 calls run over Bluetooth links, with voice in `Wire::Voice` frames.
+const V0_6_0: (u32, u32, u32) = (0, 6, 0);
+
+pub fn understands_ble_voice(app: &str) -> bool {
+    app_at_least(app, V0_6_0)
 }
 
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
@@ -666,6 +677,16 @@ impl RoutingTable {
         self.peers.values().filter_map(|e| e.ble).collect()
     }
 
+    /// The app version the peer reported.
+    pub fn app_of(&self, id: &str) -> Option<&str> {
+        self.peers.get(id).map(|e| e.meta.app.as_str())
+    }
+
+    /// The neighbour's last IP address, working or not.
+    pub fn ip_of(&self, id: &str) -> Option<std::net::IpAddr> {
+        self.peers.get(id).and_then(|e| e.addr).map(|a| a.ip())
+    }
+
     /// The Bluetooth link open to `id`, if any.
     pub fn ble_link(&self, id: &str) -> Option<u32> {
         self.peers.get(id).and_then(|e| e.ble)
@@ -906,7 +927,8 @@ impl RoutingTable {
         self.peers.contains_key(id)
     }
 
-    /// The neighbour's IP address while IP is how we reach it (voice needs it).
+    /// The neighbour's IP address while IP is how we reach it.
+    #[cfg(test)]
     pub fn direct_addr(&self, id: &str) -> Option<SocketAddr> {
         match self.direct_link(id) {
             Some(LinkTarget::Tcp(a)) => Some(a),
@@ -1536,7 +1558,7 @@ mod tests {
         assert!(!t.ble_wanted(&b[..8]), "a link is already open");
         assert!(!t.ble_wanted("abc"), "prefix too short");
         assert_eq!(t.direct_link(&b), Some(LinkTarget::Ble(7)));
-        assert_eq!(t.direct_addr(&b), None, "voice needs IP");
+        assert_eq!(t.direct_addr(&b), None, "no IP to it: voice goes over the link");
         // Routes learned over Bluetooth work like any other.
         t.apply_announce(&b, &[ap(&c, "C", 1)], None, now);
         assert_eq!(t.next_hop(&c), Some((b.clone(), LinkTarget::Ble(7))));

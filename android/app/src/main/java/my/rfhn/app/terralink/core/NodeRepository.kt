@@ -650,7 +650,7 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.CryptoFailure -> "secure session could not be established"
     is TerraLinkException.PeerNotFound -> "peer not reachable"
     is TerraLinkException.PeerNotDirect -> "voice calls need a direct (1-hop) link"
-    is TerraLinkException.VoiceNeedsWifi -> "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct"
+    is TerraLinkException.VoiceNeedsWifi -> "voice calls need Wi-Fi or Bluetooth (TerraLink 0.6.0 or later on both devices)"
     is TerraLinkException.TooLongForLora -> "messages over LoRa must be 1,000 characters or shorter"
     is TerraLinkException.CallInProgress -> "another call is in progress"
     is TerraLinkException.NoActiveCall -> "no active call"

@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresApi
 import uniffi.terralink_core.LinkDelegate
@@ -18,11 +19,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,6 +37,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * as the link. Peers known to have Long Range get that GATT connection even when dialled on
  * normal Bluetooth, so the link can switch: to Long Range when the signal weakens, back to normal
  * (faster) Bluetooth when it is strong again.
+ *
+ * Calls ride the same links: voice frames have their own short queue, written ahead of other
+ * frames, and a link carrying a call asks for a fast connection interval.
  */
 @RequiresApi(Build.VERSION_CODES.Q)
 class BleLinks(
@@ -49,6 +51,8 @@ class BleLinks(
         private const val TAG = "TerraLinkBleLinks"
         /** Frames queued per link before more are dropped (the outbox retries messages). */
         private const val WRITE_QUEUE = 64
+        /** Voice frames queued per link; older ones are dropped, so delay stays about 60 ms. */
+        private const val VOICE_QUEUE = 3
         private const val RETRY_MS = 30_000L
         /** The side with the higher PeerID prefix waits this long, so usually only one side dials. */
         private const val DEFER_MS = 8_000L
@@ -108,18 +112,36 @@ class BleLinks(
                 )
             }.getOrNull()
         }
-        val writer = ThreadPoolExecutor(
-            1, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue(WRITE_QUEUE),
-        ) { r -> Thread(r, "tl-ble-w$id").apply { isDaemon = true } }.apply { allowCoreThreadTimeOut(true) }
+        /** Guards both write queues; the writer thread waits on it. */
+        private val lock = Object()
+        private val voice = ArrayDeque<ByteArray>()
+        private val frames = ArrayDeque<ByteArray>()
+        /** A call uses this link: its threads run at audio priority. */
+        @Volatile var realtime = false
+        /** A GATT connection opened only to ask for a fast connection interval during a call. */
+        @Volatile var priorityLe: LeConnection? = null
+
+        private fun applyPriority(current: Boolean): Boolean {
+            if (realtime != current) {
+                runCatching {
+                    Process.setThreadPriority(
+                        if (realtime) Process.THREAD_PRIORITY_URGENT_AUDIO else Process.THREAD_PRIORITY_DEFAULT,
+                    )
+                }
+            }
+            return realtime
+        }
 
         fun startReader() {
             Thread({
                 val buf = ByteArray(READ_BUFFER)
+                var prio = false
                 try {
                     val input = socket.inputStream
                     while (!closed.get()) {
                         val n = input.read(buf)
                         if (n < 0) break
+                        prio = applyPriority(prio)
                         if (n > 0) uniffi.terralink_core.linkData(id.toUInt(), buf.copyOf(n))
                     }
                 } catch (_: IOException) {
@@ -128,27 +150,58 @@ class BleLinks(
             }, "tl-ble-r$id").apply { isDaemon = true }.start()
         }
 
-        fun send(data: ByteArray): Boolean = try {
-            writer.execute {
+        /** Writes whole frames, voice first, until the link closes. */
+        fun startWriter() {
+            Thread({
+                var prio = false
                 try {
-                    socket.outputStream.write(data)
-                    socket.outputStream.flush()
+                    val out = socket.outputStream
+                    while (true) {
+                        val data = synchronized(lock) {
+                            while (!closed.get() && voice.isEmpty() && frames.isEmpty()) lock.wait()
+                            if (closed.get()) null else voice.removeFirstOrNull() ?: frames.removeFirst()
+                        } ?: break
+                        prio = applyPriority(prio)
+                        out.write(data)
+                        out.flush()
+                    }
                 } catch (_: IOException) {
                     close(notifyCore = true)
+                } catch (_: InterruptedException) {
                 }
-            }
+            }, "tl-ble-w$id").apply { isDaemon = true }.start()
+        }
+
+        fun send(data: ByteArray): Boolean = synchronized(lock) {
+            if (closed.get() || frames.size >= WRITE_QUEUE) return false
+            frames.addLast(data)
+            lock.notify()
             true
-        } catch (_: RejectedExecutionException) {
-            false
+        }
+
+        /** Queues a voice frame; false when it pushed out an older one (the link is too slow). */
+        fun sendVoice(data: ByteArray): Boolean = synchronized(lock) {
+            if (closed.get()) return false
+            val full = voice.size >= VOICE_QUEUE
+            if (full) voice.removeFirst()
+            voice.addLast(data)
+            lock.notify()
+            !full
         }
 
         fun close(notifyCore: Boolean) {
             if (!closed.compareAndSet(false, true)) return
             links.remove(id)
             reading?.cancel(false)
-            writer.shutdownNow()
+            synchronized(lock) {
+                voice.clear()
+                frames.clear()
+                lock.notifyAll()
+            }
             runCatching { socket.close() }
             closeGatt(le?.gatt)
+            closeGatt(priorityLe?.gatt)
+            priorityLe = null
             if (notifyCore) uniffi.terralink_core.linkClosed(id.toUInt())
         }
     }
@@ -158,8 +211,52 @@ class BleLinks(
     override fun sendFrame(linkId: UInt, data: ByteArray): Boolean =
         links[linkId.toInt()]?.send(data) ?: false
 
+    override fun sendVoice(linkId: UInt, data: ByteArray): Boolean =
+        links[linkId.toInt()]?.sendVoice(data) ?: false
+
     override fun closeLink(linkId: UInt) {
         links[linkId.toInt()]?.close(notifyCore = false)
+    }
+
+    /**
+     * A call starts or stops using a link: ask for a fast connection interval (or the normal one
+     * back). A link we dialled with an LE connection asks on it; others open one to the peer,
+     * which also tells whether the link runs on Long Range.
+     */
+    @SuppressLint("MissingPermission")
+    override fun linkRealtime(linkId: UInt, realtime: Boolean) {
+        val link = links[linkId.toInt()] ?: return
+        link.realtime = realtime
+        val own = link.le
+        if (own != null) {
+            runCatching {
+                own.gatt.requestConnectionPriority(
+                    if (realtime) BluetoothGatt.CONNECTION_PRIORITY_HIGH
+                    else BluetoothGatt.CONNECTION_PRIORITY_BALANCED,
+                )
+            }
+            return
+        }
+        if (!realtime) {
+            val le = link.priorityLe
+            link.priorityLe = null
+            if (le != null) runCatching {
+                le.gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+            }
+            closeGatt(le?.gatt)
+            return
+        }
+        if (link.priorityLe != null) return
+        val le = LeConnection("link $linkId", onCoded = false, linkId = linkId.toInt(), highPriority = true)
+        val gatt = runCatching {
+            link.socket.remoteDevice.connectGatt(context, false, le, BluetoothDevice.TRANSPORT_LE)
+        }.getOrNull() ?: return
+        le.gatt = gatt
+        if (link.closed.get() || !link.realtime) {
+            closeGatt(gatt)
+        } else {
+            link.priorityLe = le
+        }
     }
 
     // ------------------------------------------------------------ server
@@ -222,8 +319,10 @@ class BleLinks(
         // The core must know the link before any bytes arrive from it.
         uniffi.terralink_core.linkOpened(id.toUInt(), outgoing)
         if (links.containsKey(id)) {
+            link.startWriter()
             link.startReader()
             link.startTuning()
+            le?.attach(id)
         }
     }
 
@@ -284,28 +383,57 @@ class BleLinks(
      * An LE connection under a link, with its PHY: Long Range (Coded) or normal (1M). It switches
      * to Long Range when the signal stays weak and back when it stays strong.
      */
-    private inner class LeConnection(val prefix: String, onCoded: Boolean) : BluetoothGattCallback() {
+    private inner class LeConnection(
+        val prefix: String,
+        onCoded: Boolean,
+        /** The link it carries, once registered (0 before). */
+        @Volatile private var linkId: Int = 0,
+        /** Opened for a call: ask for a fast connection interval as soon as it is up. */
+        private val highPriority: Boolean = false,
+    ) : BluetoothGattCallback() {
         lateinit var gatt: BluetoothGatt
         val up = CountDownLatch(1)
         @Volatile var onRssi: ((Int) -> Unit)? = null
         @Volatile private var coded = onCoded
+
+        /** The link is registered: from now on PHY changes reach the core. */
+        fun attach(id: Int) {
+            linkId = id
+            report()
+        }
+
+        /** Tells the core whether the link runs on Long Range, so calls send less. */
+        private fun report() {
+            val id = linkId
+            if (id != 0) uniffi.terralink_core.setLinkSlow(id.toUInt(), coded)
+        }
         /** A switch was asked for and hasn't been confirmed yet. */
         @Volatile private var switching = false
         private var weak = 0
         private var strong = 0
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) up.countDown()
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                up.countDown()
+                if (highPriority) {
+                    runCatching {
+                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                        g.readPhy()
+                    }
+                }
+            }
         }
 
         override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
             switching = false
             if (status == BluetoothGatt.GATT_SUCCESS) coded = txPhy == BluetoothDevice.PHY_LE_CODED
             Log.i(TAG, "link to $prefix now ${if (coded) "Long Range" else "normal Bluetooth"} (tx=$txPhy rx=$rxPhy)")
+            report()
         }
 
         override fun onPhyRead(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) coded = txPhy == BluetoothDevice.PHY_LE_CODED
+            report()
         }
 
         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {

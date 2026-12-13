@@ -146,7 +146,7 @@
   </div>
   <p class="note caption secondary">
     A LoRa board running the open Meshtastic firmware reaches 2–10 km per hop. Give every radio the same private channel
-    (its own key) in the Meshtastic app first. LoRa carries short, encrypted text only, slowly: voice needs Wi-Fi.
+    (its own key) in the Meshtastic app first. LoRa carries short, encrypted text only, slowly: voice needs Wi-Fi or Bluetooth.
   </p>
 
   <div class="card group">

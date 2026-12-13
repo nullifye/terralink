@@ -23,7 +23,7 @@ pub fn describe(e: TerraLinkError) -> String {
         TerraLinkError::StorageFailure => "storage failure".into(),
         TerraLinkError::PeerNotFound => "peer not reachable".into(),
         TerraLinkError::PeerNotDirect => "voice calls need a direct (1-hop) link".into(),
-        TerraLinkError::VoiceNeedsWifi => "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct".into(),
+        TerraLinkError::VoiceNeedsWifi => "voice calls need Wi-Fi or Bluetooth (TerraLink 0.6.0 or later on both devices)".into(),
         TerraLinkError::TooLongForLora => "messages over LoRa must be 1,000 characters or shorter".into(),
         TerraLinkError::CallInProgress => "another call is in progress".into(),
         TerraLinkError::NoActiveCall => "no active call".into(),
