@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TerraLink · Off-grid encrypted messenger</title>
-<meta name="description" content="Off-grid encrypted messenger for Android and macOS: chat, voice calls and emergency broadcasts over a local Wi-Fi, Bluetooth and LoRa mesh, with no internet or servers.">
+<meta name="description" content="Off-grid encrypted messenger for Android, macOS and Windows: chat, voice calls and emergency broadcasts over a local Wi-Fi, Bluetooth and LoRa mesh, with no internet or servers.">
 <meta property="og:title" content="TerraLink: talk when the network is down">
 <meta property="og:description" content="Encrypted chat, voice calls, walkie-talkie and emergency broadcasts over a local Wi-Fi/Bluetooth mesh. No internet, no servers, no accounts.">
 <meta property="og:image" content="https://nullifye.github.io/terralink/assets/icon-512.png">
@@ -168,8 +168,9 @@
   .list strong { color: var(--text); font-weight: 600; }
 
   /* Download */
-  .dl { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-  @media (max-width: 800px) { .dl { grid-template-columns: 1fr; } }
+  .dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  @media (max-width: 1000px) { .dl { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 700px) { .dl { grid-template-columns: 1fr; } }
   .dl .card h3 { display: flex; align-items: center; gap: 10px; margin-top: 0; }
   .dl ol { margin: 12px 0 18px; padding-left: 20px; color: var(--muted); font-size: 15px; }
   .dl ol li { margin: 4px 0; }
@@ -197,6 +198,7 @@
     <symbol id="i-wifi" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 8.8a15 15 0 0 1 20 0M5 12.6a10 10 0 0 1 14 0M8.5 16.4a5 5 0 0 1 7 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></g></symbol>
     <symbol id="i-android" viewBox="0 0 24 24"><path fill="currentColor" d="M17.6 9.5 19.4 6.3a.4.4 0 0 0-.7-.4l-1.8 3.2A10.9 10.9 0 0 0 12 8a10.9 10.9 0 0 0-4.9 1.1L5.3 5.9a.4.4 0 0 0-.7.4l1.8 3.2A10 10 0 0 0 1.5 17h21a10 10 0 0 0-4.9-7.5ZM7 14.3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm10 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></symbol>
     <symbol id="i-apple" viewBox="0 0 24 24"><path fill="currentColor" d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7a4.6 4.6 0 0 0-3.6-2c-1.5-.2-3 .9-3.7.9-.8 0-2-.9-3.2-.9a4.8 4.8 0 0 0-4 2.5c-1.7 3-.5 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.5s1.7-.8 3.2-.8 1.9.8 3.2.8 2.1-1.2 2.9-2.4a10 10 0 0 0 1.3-2.7 4.2 4.2 0 0 1-2.4-4ZM14 5.3A4.3 4.3 0 0 0 15 2a4.4 4.4 0 0 0-2.9 1.5 4.1 4.1 0 0 0-1 3.1A3.6 3.6 0 0 0 14 5.3Z"/></symbol>
+    <symbol id="i-windows" viewBox="0 0 24 24"><path fill="currentColor" d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z"/></symbol>
     <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 1.5a10.5 10.5 0 0 0-3.3 20.5c.5.1.7-.2.7-.5v-1.9c-2.9.6-3.5-1.2-3.5-1.2-.5-1.2-1.2-1.6-1.2-1.6-1-.6.1-.6.1-.6 1 .1 1.6 1.1 1.6 1.1.9 1.6 2.5 1.1 3.1.9.1-.7.4-1.1.7-1.4-2.3-.3-4.8-1.2-4.8-5.2 0-1.1.4-2.1 1.1-2.8-.1-.3-.5-1.4.1-2.8 0 0 .9-.3 2.9 1.1a10 10 0 0 1 5.3 0c2-1.4 2.9-1.1 2.9-1.1.6 1.4.2 2.5.1 2.8.7.7 1.1 1.7 1.1 2.8 0 4-2.5 4.9-4.8 5.2.4.3.7 1 .7 2v3c0 .3.2.6.7.5A10.5 10.5 0 0 0 12 1.5Z"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></g></symbol>
     <symbol id="i-antenna" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12v10M9 22h6"/><circle cx="12" cy="10" r="2"/><path d="M8.5 6.5a5 5 0 0 0 0 7M15.5 6.5a5 5 0 0 1 0 7M5.6 3.6a9 9 0 0 0 0 12.8M18.4 3.6a9 9 0 0 1 0 12.8"/></g></symbol>
@@ -222,13 +224,15 @@
     <div>
       <span class="eyebrow"><span class="dot"></span>Works with no internet, no towers, no servers</span>
       <h1>Talk when the <em>network is down</em>.</h1>
-      <p class="lead">TerraLink turns nearby phones and Macs into an encrypted mesh. Chat, call, push-to-talk and send
+      <p class="lead">TerraLink turns nearby phones, Macs and PCs into an encrypted mesh. Chat, call, push-to-talk and send
         emergency broadcasts over local Wi-Fi, a hotspot, Wi-Fi Direct and Bluetooth. No accounts or SIM needed.</p>
       <div class="cta">
         <a class="btn primary js-dl-android" href="https://github.com/nullifye/terralink/releases/latest">
           <svg><use href="#i-android"/></svg><span>Android<small class="js-dl-android-note">Android 8.0 or later</small></span></a>
         <a class="btn js-dl-mac" href="https://github.com/nullifye/terralink/releases/latest">
           <svg><use href="#i-apple"/></svg><span>macOS<small class="js-dl-mac-note">macOS 12 or later</small></span></a>
+        <a class="btn js-dl-win" href="https://github.com/nullifye/terralink/releases/latest">
+          <svg><use href="#i-windows"/></svg><span>Windows<small class="js-dl-win-note">Windows 10 or 11, 64-bit</small></span></a>
       </div>
       <p class="fine">Free downloads from GitHub Releases. <span class="js-release-line"></span></p>
     </div>
@@ -276,8 +280,8 @@
 <section id="features">
   <div class="wrap">
     <h2>Everything you need when the grid isn't there</h2>
-    <p class="section-lead">One small Rust core does the networking and encryption. Native Android and macOS apps sit on
-      top of it, so both behave the same way.</p>
+    <p class="section-lead">One small Rust core does the networking and encryption. Native apps for Android, macOS and
+      Windows sit on top of it, so they all behave the same way.</p>
     <div class="grid">
       <div class="card"><div class="icon"><svg><use href="#i-chat"/></svg></div>
         <h3>Mesh messaging</h3>
@@ -327,7 +331,7 @@
           for each. Diagnostics explain how each peer is reached and why one dropped out.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-update"/></svg></div>
         <h3>Updates when online</h3>
-        <p>When you do have internet, both apps can check GitHub for a new version and download it, or you can turn
+        <p>When you do have internet, every app can check GitHub for a new version and download it, or you can turn
           that off.</p></div>
     </div>
   </div>
@@ -444,16 +448,32 @@
         </div>
         <p class="spec">Updates are offered in the app (toolbar or TerraLink › Check for Updates…).</p>
       </div>
+      <div class="card">
+        <h3><svg width="24" height="24" style="color:#0078d4"><use href="#i-windows"/></svg>Windows</h3>
+        <ol>
+          <li>Download the exe and keep it in any folder you like. There's nothing to install.</li>
+          <li>The first time, SmartScreen may say it protected your PC: click <strong>More info › Run anyway</strong>.</li>
+          <li>When Windows Firewall asks, allow TerraLink on <strong>Private</strong> networks. A setup check shows
+            anything still missing.</li>
+        </ol>
+        <div class="cta">
+          <a class="btn primary js-dl-win" href="https://github.com/nullifye/terralink/releases/latest">
+            <svg><use href="#i-update"/></svg><span>Download EXE<small class="js-dl-win-note">Windows 10 or 11 · 64-bit</small></span></a>
+        </div>
+        <p class="spec">Updates install in the app (Update button or Settings › Updates). PCs find nearby devices
+          over Bluetooth but message them over Wi-Fi, Ethernet or LoRa.</p>
+      </div>
     </div>
     <div class="card" style="margin-top:18px">
       <h3 style="margin-top:0">Build from source</h3>
-      <p style="color:var(--muted);margin:0 0 14px">Rust core with UniFFI bindings, a Kotlin/Compose Android app
-        and a SwiftUI macOS app. See the <a href="https://github.com/nullifye/terralink#readme">README</a> for
+      <p style="color:var(--muted);margin:0 0 14px">Rust core with UniFFI bindings, a Kotlin/Compose Android app,
+        a SwiftUI macOS app and a Tauri Windows app. See the <a href="https://github.com/nullifye/terralink#readme">README</a> for
         prerequisites.</p>
 <pre><code>git clone https://github.com/nullifye/terralink.git && cd terralink
 cd core-rust && cargo test                      # core tests, including a 3-node mesh
 cd ../android && ./gradlew assembleRelease      # APKs in app/build/outputs/apk/release
-cd ../macos && ./package_dmg.sh                 # DMG in macos/dist</code></pre>
+cd ../macos && ./package_dmg.sh                 # DMG in macos/dist
+cd ../windows && npm install && npm run tauri build -- --no-bundle   # TerraLink.exe, on Windows</code></pre>
     </div>
   </div>
 </section>
@@ -486,6 +506,10 @@ cd ../macos && ./package_dmg.sh                 # DMG in macos/dist</code></pre>
       set(".js-dl-android", find("-arm64-v8a.apk"), (a) => `v${version} · ${mb(a)} · Android 8.0+`);
       set(".js-dl-android32", find("-armeabi-v7a.apk"));
       set(".js-dl-mac", find("-macOS.dmg"), (a) => `v${version} · ${mb(a)} · macOS 12+`);
+      const win = find("-windows-x64.exe");
+      set(".js-dl-win", win, (a) => `v${version} · ${mb(a)} · Windows 10/11`);
+      // Releases before the Windows app have no exe: say so instead of sending people to a page without one.
+      if (!win) document.querySelectorAll(".js-dl-win-note").forEach((el) => { el.textContent = "Coming in the next release"; });
       document.querySelectorAll(".js-version").forEach((el) => { el.textContent = version; });
       const date = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
       document.querySelector(".js-release-line").innerHTML =

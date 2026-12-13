@@ -23,7 +23,7 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
 | Voice | Opus 16 kHz / 20 ms / ~16–20 kbps with in-band FEC; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
 | Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered → Read, or Failed), unread counts that survive a restart, paged history and search |
-| Shared UI rules | `labels.rs` works out what both apps show about a peer (route kind, whether it can be called, distance, signal, route, battery, sound and beacon labels) and hands it over in `PeerInfo.status`, so Android and the Mac always agree |
+| Shared UI rules | `labels.rs` works out what both apps show about a peer (route kind, whether it can be called, distance, signal, route, battery, sound and beacon labels) and hands it over in `PeerInfo.status`, so Android, the Mac and Windows always agree |
 
 ## Prerequisites
 
@@ -119,10 +119,11 @@ also publishes a GitHub Release with the APKs, DMG and exe.
 - **macOS signing:** CI builds are ad-hoc signed, so macOS warns the first time. Right-click the app, choose
   *Open*, or run `xattr -dr com.apple.quarantine /Applications/TerraLink.app`. Signing and notarizing need a
   Developer ID certificate.
+- **Windows signing:** the exe is unsigned, so SmartScreen warns the first time: *More info › Run anyway*.
 
 ### Updates
 
-Both apps check the latest GitHub Release
+All three apps check the latest GitHub Release
 ([nullifye/terralink](https://github.com/nullifye/terralink/releases)) when they open, at most every 12 hours.
 You can turn this off in Settings, or check by hand (Settings, or *TerraLink › Check for Updates…* on the Mac). The
 check is one plain HTTPS request to the GitHub API, and nothing about you or your peers is sent. Off-grid it fails
@@ -137,6 +138,10 @@ silently; messaging never needs internet.
   - The DMG is downloaded to Downloads.
   - *Quit & Open Installer* opens it. Drag TerraLink onto Applications and choose Replace. The app is sandboxed,
     so it can't replace itself.
+- **Windows:** an *Update* button at the top of the sidebar, and an Updates section in Settings.
+  - The new exe is downloaded next to the running one (or to Downloads if that folder isn't writable).
+  - *Restart to update* swaps it in (the old exe is kept as `.exe.old` until the new one starts) and restarts
+    TerraLink.
 
 Publishing an update: bump the versions (Android `versionName`/`versionCode`, macOS `MARKETING_VERSION`/
 `CURRENT_PROJECT_VERSION`, the core crate, and Windows `version` in `windows/package.json`,
@@ -148,7 +153,7 @@ publishes the release, and the apps find it on their next check.
 - **Same Wi-Fi / hotspot:** devices find each other automatically within one beacon interval (5 s Emergency mode,
   30 s Eco mode).
 - **No router at all (Android):** Nearby → Wi-Fi Direct → *Host group*. The phone shows a `DIRECT-TL-xxxx` network
-  and its password. Other phones and Macs join it from their normal Wi-Fi menu, and discovery then works as above.
+  and its password. Other phones, Macs and PCs join it from their normal Wi-Fi menu, and discovery then works as above.
   Another Android phone can also use *Find hosts* to join over Wi-Fi Direct.
 - **Discovery blocked** (client isolation, filtered multicast): use **+ / Connect by address** with the peer’s IP
   and port 45001.
@@ -162,11 +167,14 @@ publishes the release, and the apps find it on their next check.
 
 - **Setup Check** lists what TerraLink needs, what is ready and what is missing, each with a button that opens the
   right system setting or asks for the permission. It appears once after setup (and once after updating from a build without it),
-  then from Settings › Troubleshooting (Android) or *Help › Setup Check…* (Mac).
+  then from Settings › Troubleshooting (Android and Windows) or *Help › Setup Check…* (Mac).
   - Android: Wi-Fi, Bluetooth, Nearby devices (Location on Android 11 and older), location services (Android 11 and
     older), microphone, notifications, and battery optimisation, which can pause TerraLink with the screen off.
   - Mac: network, Bluetooth, microphone and notifications.
-- **Diagnostics** (Settings › Troubleshooting › Diagnostics on Android, *Help › Diagnostics…* or ⌥⌘D on the Mac)
+  - Windows: network, the Windows Firewall rule for TerraLink on Private networks, Bluetooth, microphone,
+    notifications and location.
+- **Diagnostics** (Settings › Troubleshooting › Diagnostics on Android and Windows, *Help › Diagnostics…* or ⌥⌘D
+  on the Mac)
   show each peer's route in words, when it was last heard, its signal and round trip, queued messages, link
   restarts and failed connects, plus recently lost peers and why they left. Copy or share the report when a device
   can't see another.
@@ -177,10 +185,10 @@ publishes the release, and the apps find it on their next check.
   delivered (green), `///` read (blue), or a red mark when delivery failed.
 - **Read receipts** are sent when you open a chat. They go only to devices on 0.5.3 or later, and you can turn them
   off in Settings (Privacy); then you don't send any.
-- **Retry:** long-press (Android) or right-click (Mac) a failed message and choose *Retry*. It gets a fresh 12
+- **Retry:** long-press (Android) or right-click (Mac, Windows) a failed message and choose *Retry*. It gets a fresh 12
   attempts over 24 hours.
 - **History and search:** a chat opens with its newest 200 messages; *Show earlier messages* loads more. The search
-  button (⌘F on the Mac) finds messages in the open chat; picking a result jumps to it and highlights it.
+  button (⌘F on the Mac, Ctrl+F on Windows) finds messages in the open chat; picking a result jumps to it and highlights it.
 - **Unread counts** are stored with the messages, so they survive a restart. They show inside the chat bubble in the
   Nearby list. Missed calls count too; message requests and blocked peers never do.
 
@@ -207,7 +215,8 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
 - **No pairing:** links are BLE L2CAP channels (connection-oriented, unencrypted at the Bluetooth layer; the Noise
   session encrypts everything). Each device advertises its channel number (PSM) in the BLE beacon, which grew from 11
   to 13 bytes. Builds before 0.4.6 ignore the extra bytes, so they still exchange addresses but can't form links.
-- **Platforms:** Android 10 or later and macOS 12 or later. Android 8 and 9 stay Wi-Fi only.
+- **Platforms:** Android 10 or later and macOS 12 or later. Android 8 and 9 stay Wi-Fi only. Windows has no public
+  API for BLE L2CAP channels, so a PC only uses Bluetooth to find devices and reaches them over the network.
 - The platform only moves bytes. Framing, identification, spam limits, encryption, routing and the outbox are the same
   Rust code as over TCP.
 
@@ -226,8 +235,8 @@ They mix with each other and with the normal mesh: a route can run phone → Wi-
 
 ## LoRa radios
 
-A LoRa board running the open [Meshtastic](https://meshtastic.org) firmware becomes a TerraLink link. The phone or
-Mac connects to the board over Bluetooth; TerraLink sends its own end-to-end encrypted frames as private-app packets,
+A LoRa board running the open [Meshtastic](https://meshtastic.org) firmware becomes a TerraLink link. The phone, Mac
+or PC connects to the board over Bluetooth; TerraLink sends its own end-to-end encrypted frames as private-app packets,
 and the firmware carries them over LoRa, relaying through up to 3 other radios.
 
 **Set up each radio once:**
@@ -238,7 +247,7 @@ and the firmware carries them over LoRa, relaying through up to 3 other radios.
    traffic off public meshes.
 3. Close the Meshtastic app (a radio talks to one phone at a time).
 
-**Connect it in TerraLink:** Settings → *LoRa radio* → *Find LoRa radios* (on the Mac: Settings → *Long Range*) and
+**Connect it in TerraLink:** Settings → *LoRa radio* → *Find LoRa radios* (on the Mac and Windows: Settings → *Long Range*) and
 pick the radio. Pair with the PIN on the radio's screen, or 123456 for boards without one. TerraLink remembers the
 radio and reconnects whenever it is in range.
 
@@ -264,16 +273,16 @@ the link as on one network, voice included.
 
 - **Bridge (transparent) mode:** both sites share one network. Discovery just works; nothing to set up.
 - **Routed mode** (each site has its own subnet): multicast discovery doesn't cross the link. Give one always-on
-  device at each site a fixed IP, and on each of them pin the other: Settings → *Pinned sites* → *Pin a site* (Mac:
-  Settings → *Long Range*), or tick *Keep reconnecting* in *Connect by address*. TerraLink re-dials a pinned site
+  device at each site a fixed IP, and on each of them pin the other: Settings → *Pinned sites* → *Pin a site* (Mac and
+  Windows: Settings → *Long Range*), or tick *Keep reconnecting* in *Connect by address*. TerraLink re-dials a pinned site
   every 15 s (30 s in Eco mode) while it isn't answering, and the rest of each site reaches the other through those two devices.
   Allow TCP and UDP port 45001 across the link.
 
 ## Bluetooth Long Range
 
 Android phones whose Bluetooth supports LE Coded PHY also advertise and scan in Long Range mode, which reaches several
-times farther than normal Bluetooth, up to about 1 km in the open. Both phones need it, so Macs and older phones stay
-on normal range. Settings → *Bluetooth* → *Long Range* switches it off, and reads *Not supported on this phone*
+times farther than normal Bluetooth, up to about 1 km in the open. Both phones need it, so Macs, PCs and older phones
+stay on normal range. Settings → *Bluetooth* → *Long Range* switches it off, and reads *Not supported on this phone*
 where it isn't available.
 
 Links to a phone seen over Long Range switch automatically. Every 5 s the link's signal is read: two readings at or
@@ -284,20 +293,20 @@ below -85 dBm move it to Long Range (Coded PHY, S8), and three at or above -70 d
 
 A sonar-style view of who is reachable and how. On Android, switch Nearby from list to map with the toggle beside its
 heading. On the Mac, the map fills the right-hand pane whenever no chat is open; *Mesh Map* in the sidebar returns
-to it.
+to it. On Windows, *Mesh Map* sits under Pinned in the sidebar.
 
 - You sit in the middle, with one ring per hop count. Green peers are direct; orange peers are reached through
-  relays. Tap or click a peer to open the chat.
+  relays. Tap or click a peer to open the chat; right-click it on Windows for its info.
 - The dotted lines are the routes messages actually take: each peer is joined to the node just before it on its
   path. The map shows each peer's single best route, so a mesh with loops is drawn as a tree.
 - From 0.4.5, mesh announces carry that "node before" (`AnnouncedPeer::parent`). It is sent only to peers on 0.4.5
   or later, which can decode it. Older peers get the old frame layout, so mixed versions keep routing. Peers that
   can't report the full path are joined to their next hop instead.
-- The sweep stops when the system's reduce-motion setting is on (Android: *Remove animations*).
+- The sweep stops when the system's reduce-motion setting is on (Android: *Remove animations*; Windows: *Animation effects* off).
 
 ## Peer telemetry
 
-Tap a chat header (or click it on the Mac) to open the peer info screen.
+Tap a chat header (or click it on the Mac or Windows) to open the peer info screen.
 
 - **What each device advertises, in plaintext** (like the display name). It is sent in UDP beacons, the TCP hello and
   mesh announces, so 2-hop peers get it too:
@@ -305,7 +314,7 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
   - battery % and charging state;
   - sound mode (sound, vibrate, silent or Do Not Disturb) and volume %. Android reports the ring volume, which is
     what TerraLink calls ring on. The Mac reports output volume and mute; macOS has no vibrate mode, and apps
-    can't read its Focus state.
+    can't read its Focus state. Windows reports the default speaker's volume and mute.
   - beacon interval and network mode (for example "Wi-Fi Direct · host"; the group password is never sent);
   - how many direct neighbours and reachable peers it has.
 
@@ -336,15 +345,15 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
 
 - **Known devices.** Every peer you have seen is remembered in SQLite (`known_peers`): name, last address,
   first and last seen, and how many times it reappeared. Peers that are not nearby are listed under *Known
-  devices* (Android) or in the *Known Devices* sidebar section (Mac), so you can open their chat history.
+  devices* (Android) or in the *Known Devices* sidebar section (Mac, Windows), so you can open their chat history.
   Messages to them stay queued until a route appears.
-- **Trust and block.** Long-press a peer (Android) or right-click it (Mac), or use the peer info screen.
+- **Trust and block.** Long-press a peer (Android) or right-click it (Mac, Windows), or use the peer info screen.
   - **Block is personal.** A blocked peer is hidden, and nothing they send reaches you: direct messages,
     emergency broadcasts and calls are all dropped. Your device still relays their traffic for other people,
     so one user's block list can't cut a path through the mesh. Blocking clears trust, and unblocking
     delivers anything still queued.
   - **Trusted** peers skip the rate limits below and can always reach you.
-- **Trusted Peers Only** (Settings on both apps; also the shield button in the Mac toolbar). Direct messages from
+- **Trusted Peers Only** (Settings on every app; also the shield button in the Mac toolbar and the Windows sidebar). Direct messages from
   peers you haven't trusted are still stored, but arrive silently as *message requests*: no notification or
   unread count, just a *Request* badge and a banner in the chat with *Trust* and *Block*. Their calls are
   declined automatically. Emergency broadcasts still reach you unless the sender is blocked.
@@ -371,6 +380,7 @@ Tap a chat header (or click it on the Mac) to open the peer info screen.
 |---|---|
 | APK < 8 MB | **4.70 MB** arm64-v8a, **4.06 MB** armeabi-v7a (0.5.4 release, R8) |
 | DMG < 8 MB | **3.2 MB** (0.5.4, universal arm64 + x86_64) |
+| Windows exe | **6.1 MB** portable x64 exe, 3 MB zipped (CI build after 0.5.4) |
 | Voice | LAN phone ↔ Mac: 0–0.2 % loss, ~7–20 kbps, 20–80 ms jitter buffer |
 | Android RAM idle < 25 MB | **~58 MB PSS** (release; Java heap 6 MB, native 23 MB, incl. ART + Compose/HWUI) |
 | Android RAM in call < 45 MB | **~61 MB PSS** |
