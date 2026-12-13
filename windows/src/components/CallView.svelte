@@ -1,5 +1,6 @@
 <!-- The call screen (as the Mac's CallView): who and the state, live stats, round controls, and the
-     push-to-talk bar (hold it or the Space bar). -->
+     push-to-talk bar (hold it or the Space bar). A group call shows the group's name and who is in
+     the call, with a talking indicator per person. -->
 <script lang="ts">
   import { app } from '../lib/app.svelte'
   import { pad2 } from '../lib/format'
@@ -8,7 +9,18 @@
   let { call: c }: { call: ActiveCall } = $props()
 
   const ptt = $derived(c.mode === 'pushToTalk')
-  const kind = $derived(ptt ? 'Walkie-talkie' : 'Voice call')
+  const group = $derived(c.groupId ? app.groups[c.groupId] : undefined)
+  const groupName = $derived(c.groupId ? (group?.name ?? 'Group') : null)
+  const kind = $derived(c.groupId ? (ptt ? 'Group walkie-talkie' : 'Group call') : ptt ? 'Walkie-talkie' : 'Voice call')
+  /** The other device, or for a group call "group · host" while it rings here, then the group. */
+  const title = $derived(
+    groupName == null ? app.peerName(c.peerId)
+      : c.state === 'ringingIncoming' ? `${groupName} · ${app.memberName(c.peerId, c.groupId)}`
+      : groupName,
+  )
+  const participants = $derived(app.participants.length ? app.participants : (app.stats?.participants ?? []))
+  const meId = $derived(app.identity?.peerId)
+  const talkers = $derived(app.talking.map((id) => app.memberName(id, c.groupId)))
   const fmt = (s: number) => `${pad2(Math.floor(s / 60))}:${pad2(s % 60)}`
   const stateText = $derived.by(() => {
     switch (c.state) {
@@ -19,7 +31,11 @@
       default: return 'Call ended'
     }
   })
-  const pttHint = $derived(app.remoteTalking ? `${app.peerName(c.peerId)} is talking…` : app.pttActive ? 'Transmitting…' : 'Hold the button below or the Space bar to talk')
+  const pttHint = $derived(
+    talkers.length ? `${talkers.join(', ')} ${talkers.length === 1 ? 'is' : 'are'} talking…`
+      : app.pttActive ? 'Transmitting…'
+      : 'Hold the button below or the Space bar to talk',
+  )
 
   function keydown(e: KeyboardEvent) {
     if (e.code === 'Space' && ptt && c.state === 'connected') {
@@ -41,10 +57,25 @@
 <div class="smoke">
   <div class="callcard" role="dialog" aria-label="Call">
     <div class="avatar" class:talking={app.remoteTalking}>
-      <Icon name={ptt ? 'walkie' : 'call'} size={36} />
+      <Icon name={c.groupId ? 'people' : ptt ? 'walkie' : 'call'} size={36} />
     </div>
-    <div class="name title">{app.peerName(c.peerId)}</div>
+    <div class="name title">{title}</div>
     <div class="secondary">{stateText}</div>
+
+    {#if c.groupId && participants.length}
+      <ul class="people card" aria-label="In the call">
+        {#each participants as id, i (id)}
+          {@const talking = id === meId ? app.pttActive : app.talking.includes(id)}
+          <li class:talking>
+            <span class="who-icon"><Icon name={talking ? 'mic' : 'person'} size={14} /></span>
+            <span class="ellipsis">{app.memberName(id, c.groupId)}</span>
+            {#if i === 0}<span class="pill host">Host</span>{/if}
+            <span class="spacer"></span>
+            {#if talking}<span class="caption">Talking</span>{/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
 
     {#if c.state === 'connected'}
       {@const s = app.stats}
@@ -121,7 +152,29 @@
     color: var(--accent);
   }
   .avatar.talking { background: color-mix(in srgb, var(--success) 18%, transparent); color: var(--success); }
-  .name { font-size: 24px; line-height: 32px; }
+  .name { font-size: 24px; line-height: 32px; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+  .people {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-height: 196px;
+    margin: 10px 0 0;
+    padding: 4px 0;
+    list-style: none;
+    overflow-y: auto;
+  }
+  .people li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 4px 14px;
+  }
+  .people li.talking { color: var(--success); }
+  .who-icon { display: inline-flex; color: var(--text-2); }
+  .talking .who-icon { color: var(--success); }
+  .host { background: var(--subtle-hover); color: var(--text-2); }
+  .spacer { flex: 1; }
   .stats {
     display: flex;
     gap: 18px;

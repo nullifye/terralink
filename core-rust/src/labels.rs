@@ -3,7 +3,7 @@
 //! The apps map [`RouteKind`] and [`BatteryLevel`] to their own icons and colours, and show
 //! these strings as they are.
 
-use crate::{LinkKind, PeerInfo, SoundMode};
+use crate::{mesh::RelayCall, LinkKind, PeerInfo, SoundMode};
 
 /// How a peer is reached, for its icon and colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,7 +44,8 @@ pub struct PeerStatus {
     pub route: RouteKind,
     /// One hop away: on Wi-Fi, Bluetooth or LoRa.
     pub is_direct: bool,
-    /// Calls and walkie-talkie work: a direct IP link, or a Bluetooth link to a 0.6.0+ peer.
+    /// Calls and walkie-talkie work: a direct IP link, a Bluetooth link to a 0.6.0+ peer, or a
+    /// route of up to 3 Wi-Fi/Bluetooth hops where every device is on 0.7.0+.
     pub can_call: bool,
     /// "Call", or why calls aren't possible.
     pub call_hint: String,
@@ -75,11 +76,20 @@ pub struct PeerStatus {
 
 pub const VOICE_NEEDS_WIFI: &str = "Voice calls need Wi-Fi or Bluetooth";
 pub const VOICE_NEEDS_UPDATE: &str = "Bluetooth calls need TerraLink 0.6.0 or later on both devices";
+pub const VOICE_RELAY_NEEDS_UPDATE: &str = "Calls through relays need TerraLink 0.7.0 or later on every device";
+pub const VOICE_TOO_FAR: &str = "Too far for a call (more than 3 hops)";
 const VOICE_NEEDS_DIRECT: &str = "Voice calls need a direct link";
 const NO_RSSI: i16 = -127;
 
-/// Works out what the apps show about `p` (whose own `status` is ignored).
+/// Works out what the apps show about `p` (whose own `status` is ignored), for a peer whose
+/// calls can't be relayed.
+#[cfg(test)]
 pub fn peer_status(p: &PeerInfo) -> PeerStatus {
+    peer_status_with(p, RelayCall::No)
+}
+
+/// Works out what the apps show about `p`; `relay` says whether a call to it can be relayed.
+pub fn peer_status_with(p: &PeerInfo, relay: RelayCall) -> PeerStatus {
     let is_direct = p.hop_count <= 1;
     let route = match p.link_kind {
         LinkKind::Bluetooth if is_direct => RouteKind::Bluetooth,
@@ -88,11 +98,15 @@ pub fn peer_status(p: &PeerInfo) -> PeerStatus {
         _ if !is_direct => RouteKind::Mesh,
         _ => RouteKind::Wifi,
     };
-    // Calls and walkie-talkie need a direct link: IP, or Bluetooth when the peer is new enough.
+    // Calls and walkie-talkie: IP, Bluetooth when the peer is new enough, or relays.
     let ble_voice = crate::mesh::understands_ble_voice(&p.app_version);
-    let can_call = route == RouteKind::Wifi || (route == RouteKind::Bluetooth && ble_voice);
+    let can_call = route == RouteKind::Wifi
+        || (route == RouteKind::Bluetooth && ble_voice)
+        || (route == RouteKind::Mesh && relay == RelayCall::Ok);
     let call_hint = match route {
         _ if can_call => "Call",
+        RouteKind::Mesh if relay == RelayCall::TooFar => VOICE_TOO_FAR,
+        RouteKind::Mesh if relay == RelayCall::NeedsUpdate => VOICE_RELAY_NEEDS_UPDATE,
         RouteKind::Mesh => VOICE_NEEDS_DIRECT,
         RouteKind::Bluetooth => VOICE_NEEDS_UPDATE,
         _ => VOICE_NEEDS_WIFI,
@@ -138,6 +152,7 @@ pub fn peer_status(p: &PeerInfo) -> PeerStatus {
         RouteKind::Bluetooth => "Bluetooth link · calls need an update".into(),
         RouteKind::Lora => "LoRa radio link · text only".into(),
         RouteKind::MeshLora => format!("Via mesh and LoRa · {hops} hops · text only"),
+        RouteKind::Mesh if can_call => format!("Via mesh · {hops} hops · calls work"),
         RouteKind::Mesh => format!("Via mesh · {hops} hops"),
         RouteKind::Wifi if p.ip_address.is_empty() => "Direct P2P".into(),
         RouteKind::Wifi => format!("Direct P2P · {}:{}", p.ip_address, p.port),
@@ -347,6 +362,29 @@ mod tests {
         assert_eq!(s.chat_detail, "realme (Android 16)");
         assert_eq!(s.device_name, "realme RMX3085");
         assert_eq!(s.beacon_label, "Emergency · every 5 s");
+    }
+
+    #[test]
+    fn relayed_peers_can_be_called_up_to_3_hops_on_0_7_0() {
+        let mut p = peer();
+        p.hop_count = 2;
+        p.link_kind = LinkKind::Relayed;
+        p.ip_address.clear();
+        p.app_version = "0.7.0".into();
+        let s = peer_status_with(&p, RelayCall::Ok);
+        assert!(s.can_call);
+        assert_eq!(s.route_label, "Via mesh · 2 hops · calls work");
+        let s = peer_status_with(&p, RelayCall::NeedsUpdate);
+        assert!(!s.can_call);
+        assert_eq!(s.call_hint, VOICE_RELAY_NEEDS_UPDATE);
+        p.hop_count = 4;
+        let s = peer_status_with(&p, RelayCall::TooFar);
+        assert!(!s.can_call);
+        assert_eq!(s.call_hint, VOICE_TOO_FAR);
+        // Over LoRa, relays never carry voice.
+        p.hop_count = 2;
+        p.slow_route = true;
+        assert!(!peer_status_with(&p, RelayCall::No).can_call);
     }
 
     #[test]

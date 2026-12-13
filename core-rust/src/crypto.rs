@@ -14,7 +14,7 @@ use crate::TerraLinkError;
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
-    ChaCha20Poly1305, Key, Nonce, Tag,
+    ChaCha20Poly1305, Key, Nonce, Tag, XChaCha20Poly1305, XNonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use snow::{params::NoiseParams, Builder, HandshakeState, StatelessTransportState};
@@ -31,6 +31,7 @@ const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const IDENTITY_CONTEXT: &[u8] = b"TL-noise-v1";
 const BROADCAST_CONTEXT: &[u8] = b"TL-bcast-v1";
 const VOICE_CONTEXT: &[u8] = b"TL-voice-v1";
+const GROUP_CONTEXT: &[u8] = b"TL-group-v1";
 const PEER_ID_CONTEXT: &[u8] = b"TL-peer-id";
 const PROOF_LEN: usize = 32 + 64;
 const IDENTITY_FILE_LEN: usize = 96;
@@ -218,6 +219,83 @@ pub fn verify_broadcast(
     };
     peer_id_from_ed(&pk) == sender_id
         && verify_ed(ed_pub, &broadcast_signing_input(message_id, sender_name, text, ts), sig)
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+/// Canonical bytes a member signs for a group message: bound to the group, so a message
+/// can't be replayed into another group or the Emergency Channel.
+pub fn group_signing_input(group_id: &str, message_id: &str, sender_name: &str, text: &str, ts: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(GROUP_CONTEXT.len() + 24 + group_id.len() + message_id.len() + sender_name.len() + text.len());
+    v.extend_from_slice(GROUP_CONTEXT);
+    for field in [group_id, message_id, sender_name, text] {
+        v.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        v.extend_from_slice(field.as_bytes());
+    }
+    v.extend_from_slice(&ts.to_be_bytes());
+    v
+}
+
+/// Verifies a group message's signature and that its key belongs to `sender_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_group_msg(
+    sender_id: &str,
+    group_id: &str,
+    ed_pub: &[u8],
+    sig: &[u8],
+    message_id: &str,
+    sender_name: &str,
+    text: &str,
+    ts: u64,
+) -> bool {
+    let Ok(pk) = <[u8; 32]>::try_from(ed_pub) else {
+        return false;
+    };
+    peer_id_from_ed(&pk) == sender_id
+        && verify_ed(ed_pub, &group_signing_input(group_id, message_id, sender_name, text, ts), sig)
+}
+
+/// The cipher for a group's messages in `epoch`.
+fn group_cipher(key: &[u8; 32], epoch: u32) -> XChaCha20Poly1305 {
+    let mut h = Blake2s256::new();
+    h.update(GROUP_CONTEXT);
+    h.update(key);
+    h.update(epoch.to_be_bytes());
+    let k: [u8; 32] = h.finalize().into();
+    XChaCha20Poly1305::new(Key::from_slice(&k))
+}
+
+fn group_aad(group_id: &str, epoch: u32, src: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(group_id.len() + 4 + src.len() + 2);
+    v.extend_from_slice(group_id.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&epoch.to_be_bytes());
+    v.extend_from_slice(src.as_bytes());
+    v
+}
+
+/// Seals a group message from `src`: (24-byte random nonce, ciphertext and tag).
+pub fn group_seal(key: &[u8; 32], epoch: u32, group_id: &str, src: &str, plain: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let nonce = random_bytes::<24>();
+    let mut buf = plain.to_vec();
+    group_cipher(key, epoch)
+        .encrypt_in_place(XNonce::from_slice(&nonce), &group_aad(group_id, epoch, src), &mut buf)
+        .ok()?;
+    Some((nonce.to_vec(), buf))
+}
+
+/// Opens a group message sealed by `src`; None for the wrong key, group, epoch or sender.
+pub fn group_open(key: &[u8; 32], epoch: u32, group_id: &str, src: &str, nonce: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    if nonce.len() != 24 {
+        return None;
+    }
+    let mut buf = sealed.to_vec();
+    group_cipher(key, epoch)
+        .decrypt_in_place(XNonce::from_slice(nonce), &group_aad(group_id, epoch, src), &mut buf)
+        .ok()?;
+    Some(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +664,18 @@ impl VoiceCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_messages_open_only_with_their_key_group_epoch_and_sender() {
+        let key = random_bytes::<32>();
+        let (g, a) = ("0123456789abcdef0123456789abcdef", "aa".repeat(16));
+        let (nonce, sealed) = group_seal(&key, 3, g, &a, b"hello").unwrap();
+        assert_eq!(group_open(&key, 3, g, &a, &nonce, &sealed).as_deref(), Some(&b"hello"[..]));
+        assert!(group_open(&random_bytes::<32>(), 3, g, &a, &nonce, &sealed).is_none());
+        assert!(group_open(&key, 4, g, &a, &nonce, &sealed).is_none());
+        assert!(group_open(&key, 3, &"11".repeat(16), &a, &nonce, &sealed).is_none());
+        assert!(group_open(&key, 3, g, &"bb".repeat(16), &nonce, &sealed).is_none());
+    }
 
     fn handshake(a: &CryptoEngine, b: &CryptoEngine) {
         let (aid, bid) = (a.peer_id().to_string(), b.peer_id().to_string());

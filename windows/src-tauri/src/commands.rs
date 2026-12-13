@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 use terralink_core as core;
 use terralink_core::{
-    CallMode, CallStats, LocalIdentity, NodeConfig, NodeDiagnostics, PeerDetails, PeerInfo, PinnedSite, RadioStatus,
-    SavedPeerRecord, SharedLocation, TerraLinkError, UnreadCount,
+    CallMode, CallStats, GroupInfo, LocalIdentity, NodeConfig, NodeDiagnostics, PeerDetails, PeerInfo, PinnedSite,
+    RadioStatus, SavedPeerRecord, SharedLocation, TerraLinkError, UnreadCount,
 };
 
 type Res<T> = Result<T, String>;
@@ -22,12 +22,17 @@ pub fn describe(e: TerraLinkError) -> String {
         TerraLinkError::AudioCodecFailure => "audio codec failure".into(),
         TerraLinkError::StorageFailure => "storage failure".into(),
         TerraLinkError::PeerNotFound => "peer not reachable".into(),
-        TerraLinkError::PeerNotDirect => "voice calls need a direct (1-hop) link".into(),
+        TerraLinkError::PeerNotDirect => {
+            "calls reach up to 3 hops, and every device on the way needs TerraLink 0.7.0 or later".into()
+        }
         TerraLinkError::VoiceNeedsWifi => "voice calls need Wi-Fi or Bluetooth (TerraLink 0.6.0 or later on both devices)".into(),
         TerraLinkError::TooLongForLora => "messages over LoRa must be 1,000 characters or shorter".into(),
         TerraLinkError::CallInProgress => "another call is in progress".into(),
         TerraLinkError::NoActiveCall => "no active call".into(),
         TerraLinkError::InvalidInput => "invalid input".into(),
+        TerraLinkError::NotGroupAdmin => "Only the group's creator can do that".into(),
+        TerraLinkError::GroupNotFound => "This group no longer exists here".into(),
+        TerraLinkError::GroupFull => "Groups hold up to 32 people".into(),
     }
 }
 
@@ -242,11 +247,76 @@ pub fn retry(message_id: String) -> Res<()> {
     core::retry_message(message_id).map_err(err)
 }
 
+// ---- Groups ----
+
+#[tauri::command]
+pub fn list_groups() -> Vec<GroupInfo> {
+    core::list_groups()
+}
+
+#[tauri::command]
+pub fn get_group(group_id: String) -> Option<GroupInfo> {
+    core::get_group(group_id)
+}
+
+/// Members must be trusted peers (the core refuses anyone else).
+#[tauri::command]
+pub fn create_group(name: String, member_ids: Vec<String>) -> Res<GroupInfo> {
+    core::create_group(name.trim().to_string(), member_ids).map_err(err)
+}
+
+#[tauri::command]
+pub fn add_group_members(group_id: String, member_ids: Vec<String>) -> Res<GroupInfo> {
+    core::add_group_members(group_id, member_ids).map_err(err)
+}
+
+#[tauri::command]
+pub fn remove_group_member(group_id: String, peer_id: String) -> Res<GroupInfo> {
+    core::remove_group_member(group_id, peer_id).map_err(err)
+}
+
+#[tauri::command]
+pub fn rename_group(group_id: String, name: String) -> Res<GroupInfo> {
+    core::rename_group(group_id, name.trim().to_string()).map_err(err)
+}
+
+#[tauri::command]
+pub fn leave_group(group_id: String) -> Res<()> {
+    core::leave_group(group_id).map_err(err)
+}
+
+/// Floods a message to the group (not confirmed). Returns its message id.
+#[tauri::command]
+pub fn send_group_message(group_id: String, text: String) -> Res<String> {
+    core::send_group_message(group_id, text.trim().to_string()).map_err(err)
+}
+
+#[tauri::command]
+pub fn group_history(group_id: String, limit: u32) -> Vec<UiMessage> {
+    ui_messages(core::get_group_history(group_id, limit))
+}
+
+#[tauri::command]
+pub fn group_history_before(group_id: String, before: String, limit: u32) -> Vec<UiMessage> {
+    ui_messages(core::get_group_history_before(group_id, before, limit))
+}
+
+#[tauri::command]
+pub fn mark_group_read(group_id: String) {
+    core::mark_group_read(group_id);
+}
+
 // ---- Calls ----
 
 #[tauri::command]
 pub fn start_call(peer_id: String, mode: CallMode) -> Res<()> {
     core::start_call(peer_id, mode).map_err(err)
+}
+
+/// Calls the group's reachable members (up to 5); this PC hosts and mixes.
+#[tauri::command]
+pub fn start_group_call(group_id: String, mode: CallMode) -> Res<()> {
+    core::start_group_call(group_id, mode).map_err(err)
 }
 
 #[tauri::command]

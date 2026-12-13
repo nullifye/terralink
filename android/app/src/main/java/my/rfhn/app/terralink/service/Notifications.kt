@@ -95,14 +95,20 @@ object Notifications {
             ))
             .build()
 
-    fun showIncomingCall(ctx: Context, peerName: String, mode: CallMode) {
+    /** `peerName` is the caller, or for a group call "<group> · <host>". */
+    fun showIncomingCall(ctx: Context, peerName: String, mode: CallMode, group: Boolean = false) {
         val full = openApp(ctx, 10)
         val answer = openApp(ctx, 11) { putExtra(EXTRA_ACCEPT_CALL, true) }
         val decline = PendingIntent.getService(
             ctx, 12, Intent(ctx, TerraLinkService::class.java).setAction(TerraLinkService.ACTION_DECLINE),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = if (mode == CallMode.PUSH_TO_TALK) "Incoming walkie-talkie call" else "Incoming voice call"
+        val text = when {
+            group && mode == CallMode.PUSH_TO_TALK -> "Incoming group walkie-talkie"
+            group -> "Incoming group call"
+            mode == CallMode.PUSH_TO_TALK -> "Incoming walkie-talkie call"
+            else -> "Incoming voice call"
+        }
         fun base() = NotificationCompat.Builder(ctx, CH_CALLS)
             .setSmallIcon(R.drawable.ic_stat_radio)
             .setContentTitle(peerName)
@@ -132,17 +138,32 @@ object Notifications {
         ctx.getSystemService(NotificationManager::class.java).cancel(ID_INCOMING_CALL)
     }
 
-    fun showMessage(ctx: Context, channelKey: String, m: ChatMessage) {
-        val emergency = m.recipientId == null
+    /** `groupName` is set for a group message: the group is the title and the sender leads the text. */
+    fun showMessage(ctx: Context, channelKey: String, m: ChatMessage, groupName: String? = null) {
+        val group = m.groupId != null
+        // Group messages have no recipient either; only the rest are emergency broadcasts.
+        val emergency = !group && m.recipientId == null
         val missed = m.call != null
-        val text = if (missed) "Missed ${if (m.call?.mode == CallMode.PUSH_TO_TALK) "walkie-talkie" else "voice"} call" else m.text
+        val ptt = m.call?.mode == CallMode.PUSH_TO_TALK
+        val text = when {
+            !missed -> m.text
+            group -> if (ptt) "Missed group walkie-talkie" else "Missed group call"
+            else -> "Missed ${if (ptt) "walkie-talkie" else "voice"} call"
+        }
         // The location line shows as "📍 Location" in the one-line view; the expanded view keeps the coordinates.
         val line = if (missed) text else uniffi.terralink_core.locationPreview(text)
+        val sender = if (group) "${m.senderName}: " else ""
         val n = NotificationCompat.Builder(ctx, if (emergency) CH_EMERGENCY else CH_MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_radio)
-            .setContentTitle(if (emergency) "Emergency · ${m.senderName}" else m.senderName)
-            .setContentText(line)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentTitle(
+                when {
+                    group -> groupName ?: "Group"
+                    emergency -> "Emergency · ${m.senderName}"
+                    else -> m.senderName
+                },
+            )
+            .setContentText(sender + line)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(sender + text))
             .setCategory(if (missed) NotificationCompat.CATEGORY_MISSED_CALL else NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVibrate(if (emergency) VIBRATE_EMERGENCY else VIBRATE_MESSAGE)

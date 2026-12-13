@@ -1,5 +1,5 @@
-<!-- A conversation (the Emergency Channel or a peer), as in the Mac's ChatView: header, banners,
-     messages with "Show earlier", search (Ctrl+F), and the composer with "Share my location". -->
+<!-- A conversation (the Emergency Channel, a peer or a group), as in the Mac's ChatView: header,
+     banners, messages with "Show earlier", search (Ctrl+F), and the composer with "Share my location". -->
 <script lang="ts" module>
   const drafts = new Map<string, string>()
 </script>
@@ -10,7 +10,7 @@
   import { app } from '../lib/app.svelte'
   import { chatSubtitle, coordinates, formatDateTime } from '../lib/format'
   import type { Fix, Message } from '../lib/types'
-  import { EMERGENCY } from '../lib/types'
+  import { EMERGENCY, groupIdOf } from '../lib/types'
   import Battery from './Battery.svelte'
   import CallNotice from './CallNotice.svelte'
   import Composer from './Composer.svelte'
@@ -24,11 +24,19 @@
   let { channelKey }: { channelKey: string } = $props()
 
   const emergency = $derived(channelKey === EMERGENCY)
-  const peerId = $derived(emergency ? null : channelKey)
+  const groupId = $derived(groupIdOf(channelKey))
+  const group = $derived(groupId ? app.groups[groupId] : undefined)
+  const peerId = $derived(emergency || groupId ? null : channelKey)
   const peer = $derived(peerId ? app.peers[peerId] : undefined)
   const known = $derived(peerId ? app.knownPeer(peerId) : undefined)
   const messages = $derived(app.messages[channelKey] ?? [])
-  const name = $derived(peerId ? app.peerName(peerId) : '')
+  const name = $derived(peerId ? app.peerName(peerId) : group ? group.name : '')
+  /** Left or removed: the history stays, read-only. */
+  const leftGroup = $derived(!!group?.left)
+  const groupCallable = $derived(!!group && group.canCall && !group.left && !app.call)
+  const groupCallHint = $derived(
+    !group ? '' : group.left ? "You're no longer in this group" : group.canCall ? '' : 'No member can be reached for a call right now',
+  )
 
   // App remounts this view for each conversation; drafts outlive it, while the app runs.
   // svelte-ignore state_referenced_locally
@@ -154,6 +162,8 @@
   }
 
   function keys(e: KeyboardEvent) {
+    // Search covers the Emergency Channel and direct conversations (the core has no group search).
+    if (groupId) return
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault()
       searching ? closeSearch() : openSearch()
@@ -173,6 +183,16 @@
         <div class="body-strong t">Community Emergency Channel</div>
         <div class="caption secondary">Signed broadcast relayed up to 5 hops to every reachable node</div>
       </div>
+    {:else if groupId}
+      <button class="subtle who" title="Group info" onclick={() => (app.infoGroup = groupId)}>
+        <span class="avatar"><Icon name="people" size={18} /></span>
+        <span class="titles">
+          <span class="body-strong t ellipsis">{group?.name ?? 'Group'}</span>
+          <span class="caption secondary ellipsis">
+            {group ? `${group.members.length} member${group.members.length === 1 ? '' : 's'}` : ''}
+          </span>
+        </span>
+      </button>
     {:else if peerId}
       <button class="subtle who" title="Peer info" onclick={() => (app.infoPeer = peerId)}>
         <span class="avatar"><Icon name="person" size={18} /></span>
@@ -192,7 +212,14 @@
       </button>
     {/if}
     <span class="spacer"></span>
-    {#if peer?.status.isDirect && peerId}
+    {#if groupId}
+      <button class="btn" disabled={!groupCallable} title={groupCallHint} onclick={() => app.placeGroupCall(groupId, 'fullDuplex')}>
+        <Icon name="call" size={16} /> Call group
+      </button>
+      <button class="btn" disabled={!groupCallable} title={groupCallHint} onclick={() => app.placeGroupCall(groupId, 'pushToTalk')}>
+        <Icon name="walkie" size={16} /> Group walkie-talkie
+      </button>
+    {:else if peer && peerId}
       {@const hint = peer.status.canCall ? '' : peer.status.callHint}
       <button class="btn" disabled={!!app.call || !peer.status.canCall} title={hint} onclick={() => app.placeCall(peerId, 'fullDuplex')}>
         <Icon name="call" size={16} /> Call
@@ -201,15 +228,22 @@
         <Icon name="walkie" size={16} /> Walkie-talkie
       </button>
     {/if}
-    <button class="subtle square" class:on={searching} title="Search messages (Ctrl+F)" aria-label="Search messages" onclick={() => (searching ? closeSearch() : openSearch())}>
-      <Icon name="search" size={16} />
-    </button>
+    {#if !groupId}
+      <button class="subtle square" class:on={searching} title="Search messages (Ctrl+F)" aria-label="Search messages" onclick={() => (searching ? closeSearch() : openSearch())}>
+        <Icon name="search" size={16} />
+      </button>
+    {/if}
   </header>
 
   {#if peer?.slowRoute}
     <div class="banner"><InfoBar severity="caution" message="LoRa link: text only, and messages can take a minute. Keep them short." /></div>
   {:else if peer?.status.route === 'bluetooth'}
-    <div class="banner"><InfoBar message="Bluetooth link: encrypted messages work. {peer.status.callHint}." /></div>
+    <div class="banner"><InfoBar message={peer.status.canCall ? 'Bluetooth link: encrypted messages and calls work.' : `Bluetooth link: encrypted messages work. ${peer.status.callHint}.`} /></div>
+  {/if}
+  {#if leftGroup}
+    <div class="banner"><InfoBar severity="caution" message="You're no longer in this group. Its history stays here, read-only." /></div>
+  {:else if groupId}
+    <div class="slim caption secondary"><Icon name="info" size={14} /> Group messages aren't confirmed; members out of range may miss them</div>
   {/if}
   {#if peerId && known?.isBlocked}
     <div class="banner">
@@ -257,8 +291,8 @@
       {/if}
       {#if messages.length === 0}
         <div class="placeholder secondary">
-          <Icon name={emergency ? 'warning' : 'chat'} size={32} />
-          {emergency ? 'No broadcasts yet. Messages here reach every TerraLink device in the mesh.' : `No messages with ${name} yet.`}
+          <Icon name={emergency ? 'warning' : groupId ? 'people' : 'chat'} size={32} />
+          {emergency ? 'No broadcasts yet. Messages here reach every TerraLink device in the mesh.' : groupId ? `No messages in ${name} yet.` : `No messages with ${name} yet.`}
         </div>
       {/if}
       {#each messages as m (m.messageId)}
@@ -266,7 +300,7 @@
           {#if m.call}
             <CallNotice message={m} record={m.call} peerName={name || 'Peer'} highlighted={highlighted === m.messageId} />
           {:else}
-            <MessageBubble message={m} showSender={emergency || !m.isOutgoing} highlighted={highlighted === m.messageId} />
+            <MessageBubble message={m} showSender={emergency || !!groupId || !m.isOutgoing} highlighted={highlighted === m.messageId} />
           {/if}
         </div>
       {/each}
@@ -295,8 +329,8 @@
   {/if}
 
   <div class="compose">
-    <Composer bind:text={draft} emergency={emergency}
-      placeholder={emergency ? 'Broadcast to everyone in range' : 'Message'}
+    <Composer bind:text={draft} emergency={emergency} disabled={leftGroup}
+      placeholder={emergency ? 'Broadcast to everyone in range' : leftGroup ? "You're no longer in this group" : groupId ? `Message ${name}` : 'Message'}
       canSendEmpty={share.kind === 'ready'} onsend={send}
       onlocation={emergency ? shareLocation : undefined} locating={share.kind === 'locating'} />
   </div>
@@ -343,6 +377,14 @@
   .spacer { flex: 1; }
   .on { background: var(--subtle-hover); }
   .banner { padding: 8px 16px 0; }
+  .slim {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 20px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--card-secondary);
+  }
   .messages {
     flex: 1;
     display: flex;

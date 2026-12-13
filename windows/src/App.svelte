@@ -9,9 +9,11 @@
   import CallView from './components/CallView.svelte'
   import Chat from './components/Chat.svelte'
   import Diagnostics from './components/Diagnostics.svelte'
+  import GroupInfo from './components/GroupInfo.svelte'
   import InfoBar from './components/InfoBar.svelte'
   import LoraPin from './components/LoraPin.svelte'
   import MeshMap from './components/MeshMap.svelte'
+  import NewGroup from './components/NewGroup.svelte'
   import Onboarding from './components/Onboarding.svelte'
   import PeerInfo from './components/PeerInfo.svelte'
   import PinSite from './components/PinSite.svelte'
@@ -79,6 +81,8 @@
 
   {#if app.showAddPeer}<AddPeer />{/if}
   {#if app.infoPeer}<PeerInfo peerId={app.infoPeer} />{/if}
+  {#if app.showNewGroup}<NewGroup />{/if}
+  {#if app.infoGroup}<GroupInfo groupId={app.infoGroup} />{/if}
   {#if app.blockCandidate}<BlockConfirm peerId={app.blockCandidate} />{/if}
   {#if app.showPinSite}<PinSite />{/if}
   {#if app.showDiagnostics}<Diagnostics />{/if}

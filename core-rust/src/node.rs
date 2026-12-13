@@ -8,21 +8,27 @@
 
 use crate::{
     antispam::{AntiSpamGuard, Verdict},
-    audio::{AudioPipeline, VoiceEncoder, BLE_BITRATE, BLE_SLOW_BITRATE, FRAME_SAMPLES, MAX_OPUS_BYTES, OPUS_BITRATE},
-    crypto::{
-        broadcast_signing_input, random_bytes, verify_broadcast, CryptoEngine, DecryptError, HsStep,
-        Identity, VoiceCipher, TAG_LEN,
+    audio::{
+        mix_into, AudioPipeline, VoiceEncoder, BLE_BITRATE, BLE_SLOW_BITRATE, FRAME_SAMPLES, MAX_OPUS_BYTES, MAX_STREAMS,
+        OPUS_BITRATE,
     },
+    crypto::{
+        broadcast_signing_input, group_open, group_seal, group_signing_input, random_bytes, verify_broadcast,
+        verify_group_msg, CryptoEngine, DecryptError, HsStep, Identity, VoiceCipher, TAG_LEN,
+    },
+    groups::{Group, MAX_MEMBERS},
     discovery::{self, now_epoch},
     lora::{self, Priority, RadioEvent},
     mesh::{
-        clean_meta, clean_name, valid_peer_id, BatchedChat, Body, BroadcastMsg, CallSignal, DeviceMeta, DirectLink, DirectUpdate,
-        Envelope, Hello, PeerStatus, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS,
+        clean_meta, clean_name, understands_groups, valid_peer_id, BatchedChat, Body, BroadcastMsg, CallSignal, DeviceMeta,
+        DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope, GroupMsg, Hello, PeerStatus, RelayCall,
+        RelayedVoice, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
+        RELAY_HEADER, RELAY_MAGIC,
     },
     storage::{MessageStore, OutboxItem},
     telemetry::safety_number,
     transport::{self, LinkEvent, LinkManager, LinkTarget, MAX_BLE_LINKS},
-    CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, LocalIdentity,
+    CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, LocalIdentity,
     LinkDelegate, LinkKind, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics, PeerInfo, PinnedSite, RadioDelegate, RadioStatus,
     SavedPeerRecord, SoundMode, TerraLinkError,
 };
@@ -77,6 +83,13 @@ const MAX_BATCH: usize = 16;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
 const MESSAGE_EXPIRY_SECS: u64 = 24 * 3600;
 const VOICE_HEADER: usize = 12;
+/// On calls with 0.7.0+ peers each side sends something at least this often, even when quiet,
+/// so a relay that stopped passing voice on is noticed.
+const KEEPALIVE: Duration = Duration::from_millis(500);
+/// How often the admin re-sends a group's update to a member that hasn't confirmed it.
+/// Groups this device keeps at most.
+const MAX_GROUPS: usize = 64;
+const GROUP_RESEND: Duration = Duration::from_secs(30);
 /// A connected call whose peer no device path reaches (no IP, no Bluetooth link) ends after this.
 const CALL_PATH_GRACE: Duration = Duration::from_secs(10);
 /// How often the voice sender looks up how the peer is reached (in 20 ms ticks: 200 ms).
@@ -169,25 +182,91 @@ enum EndCause {
     Failed,
 }
 
-struct CallSession {
+/// One other device in the call: the peer of a 1:1 call, the host for a member of a group
+/// call, or one member for the host.
+struct Leg {
     peer_id: String,
-    /// True when this device placed the call.
-    outgoing: bool,
-    mode: CallMode,
+    /// The incoming audio stream this leg's voice plays on.
+    slot: u8,
     phase: Phase,
     session_id: u32,
     /// Voice over UDP is accepted from this address (the peer's last IP).
     peer_ip: Option<IpAddr>,
     /// How voice reaches the peer now (kept by the sender).
     path: Option<VoicePath>,
-    /// "Wi-Fi", "Bluetooth" or "Bluetooth Long Range", for the call statistics.
-    transport: &'static str,
+    /// "Wi-Fi", "Bluetooth", "Bluetooth · 2 hops", …, for the call statistics.
+    transport: String,
     cipher: Option<Arc<VoiceCipher>>,
     created: Instant,
-    connected_at: Option<Instant>,
-    tx_task: Option<tokio::task::JoinHandle<()>>,
     /// Outgoing calls: the callee's device is known to be ringing.
     remote_ringing: bool,
+    /// When voice from the peer last arrived (or the leg connected).
+    last_rx: Option<Instant>,
+    /// The peer (0.7.0+) sends a keepalive at least every `KEEPALIVE`, so silence means the
+    /// path died.
+    keepalive: bool,
+}
+
+impl Leg {
+    #[allow(clippy::too_many_arguments)]
+    fn new(peer_id: String, slot: u8, phase: Phase, session_id: u32, peer_ip: Option<IpAddr>, path: Option<VoicePath>, transport: String, keepalive: bool) -> Self {
+        Self {
+            peer_id,
+            slot,
+            phase,
+            session_id,
+            peer_ip,
+            path,
+            transport,
+            cipher: None,
+            created: Instant::now(),
+            remote_ringing: false,
+            last_rx: None,
+            keepalive,
+        }
+    }
+}
+
+struct CallSession {
+    /// Tells this call from a later one.
+    call_id: u64,
+    mode: CallMode,
+    /// True when this device placed the call.
+    outgoing: bool,
+    group_id: Option<String>,
+    /// This device hosts a group call: it mixes everyone's voice for each member.
+    host: bool,
+    /// The peer the apps show: the other device, or the group call's host (this device's own id
+    /// when it hosts).
+    host_id: String,
+    /// A member's view of who is in a group call, from the host.
+    roster: Vec<String>,
+    connected_at: Option<Instant>,
+    tx_task: Option<tokio::task::JoinHandle<()>>,
+    legs: Vec<Leg>,
+    /// "Ringing" was shown for this outgoing call.
+    ringing_shown: bool,
+}
+
+impl CallSession {
+    fn leg_mut(&mut self, peer: &str, sid: u32) -> Option<&mut Leg> {
+        self.legs.iter_mut().find(|l| l.peer_id == peer && l.session_id == sid)
+    }
+
+    fn connected(&self) -> impl Iterator<Item = &Leg> {
+        self.legs.iter().filter(|l| l.phase == Phase::Connected)
+    }
+
+    /// Everyone in the call now, the host first.
+    fn participants(&self, me: &str) -> Vec<String> {
+        if self.host {
+            std::iter::once(me.to_string()).chain(self.connected().map(|l| l.peer_id.clone())).collect()
+        } else if self.group_id.is_some() && !self.roster.is_empty() {
+            self.roster.clone()
+        } else {
+            vec![self.host_id.clone(), me.to_string()]
+        }
+    }
 }
 
 /// How a call's voice reaches the peer.
@@ -197,6 +276,23 @@ enum VoicePath {
     Udp(SocketAddr),
     /// `Wire::Voice` frames on the Bluetooth link to the peer.
     Ble(u32),
+    /// Relayed packets by UDP to the next hop, with the route's hop count.
+    RelayUdp(SocketAddr, u8),
+    /// Relayed packets in `Wire::VoiceRelay` frames on the Bluetooth link to the next hop.
+    RelayBle(u32, u8),
+}
+
+impl VoicePath {
+    fn ble_link(self) -> Option<u32> {
+        match self {
+            VoicePath::Ble(l) | VoicePath::RelayBle(l, _) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn relayed(self) -> bool {
+        matches!(self, VoicePath::RelayUdp(..) | VoicePath::RelayBle(..))
+    }
 }
 
 /// Where a voice packet came from.
@@ -204,6 +300,8 @@ enum VoiceFrom<'a> {
     Udp(IpAddr),
     /// The Bluetooth link of this peer.
     Link(&'a str),
+    /// Relayed, from this peer.
+    Relay(&'a str),
 }
 
 pub struct Inner {
@@ -224,6 +322,13 @@ pub struct Inner {
     pub(crate) beacon_kick: Notify,
     session_events: broadcast::Sender<String>,
     call: Mutex<Option<CallSession>>,
+    /// Group chats, by id.
+    groups: Mutex<HashMap<String, Group>>,
+    /// When the admin last sent a group's update to a member: (group, member).
+    group_sent: Mutex<HashMap<(String, String), Instant>>,
+    /// Each group as the UI last heard of it, so a change in who is reachable or callable
+    /// reaches the UI too.
+    groups_shown: Mutex<HashMap<String, GroupInfo>>,
     audio: Arc<AudioPipeline>,
     udp: OnceLock<Arc<UdpSocket>>,
     ptt_tx: AtomicBool,
@@ -356,6 +461,7 @@ impl Node {
             },
         }))
         .ok_or(TerraLinkError::NetworkFailure)?;
+        let groups: HashMap<String, Group> = store.load_groups().into_iter().map(|g| (g.id.clone(), g)).collect();
         let (blocked, trusted) = store.load_blocked_and_trusted_sets();
         let trusted_only = store.get_setting(SETTING_TRUSTED_ONLY).as_deref() == Some("1");
         let read_receipts = store.get_setting(SETTING_READ_RECEIPTS).as_deref() != Some("0");
@@ -394,6 +500,9 @@ impl Node {
             beacon_kick: Notify::new(),
             session_events,
             call: Mutex::new(None),
+            groups: Mutex::new(groups),
+            group_sent: Mutex::new(HashMap::new()),
+            groups_shown: Mutex::new(HashMap::new()),
             audio: Arc::new(AudioPipeline::new()),
             udp: OnceLock::new(),
             ptt_tx: AtomicBool::new(false),
@@ -797,9 +906,19 @@ impl Node {
         inner.store.set_peer_blocked(peer_id, blocked, now_epoch())?;
         inner.guard.set_blocked(peer_id, blocked);
         if blocked {
-            let in_call = inner.call.lock().ok().and_then(|c| c.as_ref().map(|s| s.peer_id == peer_id)).unwrap_or(false);
-            if in_call {
-                inner.end_call();
+            // In a group call this device hosts, only that member's leg ends.
+            let leg = inner.call.lock().ok().and_then(|c| {
+                c.as_ref().and_then(|s| {
+                    s.legs.iter().find(|l| l.peer_id == peer_id).map(|l| (l.session_id, s.host && s.legs.len() > 1))
+                })
+            });
+            match leg {
+                Some((sid, true)) => {
+                    inner.spawn_secure(peer_id.to_string(), SecurePayload::Signal(CallSignal::End { session_id: sid }));
+                    inner.end_leg(peer_id, sid, CallState::Ended, EndCause::Local);
+                }
+                Some((_, false)) => inner.end_call(),
+                None => {}
             }
             inner.crypto.drop_session(peer_id);
             inner.handler.on_peer_lost(peer_id.to_string());
@@ -920,6 +1039,50 @@ impl Node {
     pub fn call_stats(&self) -> Option<CallStats> {
         self.inner.call_stats()
     }
+
+    pub fn start_group_call(&self, group_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
+        self.inner.start_group_call(group_id, mode)
+    }
+
+    pub fn create_group(&self, name: &str, member_ids: &[String]) -> Result<GroupInfo, TerraLinkError> {
+        self.inner.create_group(name, member_ids)
+    }
+
+    pub fn list_groups(&self) -> Vec<GroupInfo> {
+        self.inner.list_groups()
+    }
+
+    pub fn group_info(&self, group_id: &str) -> Option<GroupInfo> {
+        self.inner.group_info_by_id(group_id)
+    }
+
+    pub fn add_group_members(&self, group_id: &str, member_ids: &[String]) -> Result<GroupInfo, TerraLinkError> {
+        self.inner.add_group_members(group_id, member_ids)
+    }
+
+    pub fn remove_group_member(&self, group_id: &str, peer_id: &str) -> Result<GroupInfo, TerraLinkError> {
+        self.inner.remove_group_member(group_id, peer_id)
+    }
+
+    pub fn rename_group(&self, group_id: &str, name: &str) -> Result<GroupInfo, TerraLinkError> {
+        self.inner.rename_group(group_id, name)
+    }
+
+    pub fn leave_group(&self, group_id: &str) -> Result<(), TerraLinkError> {
+        self.inner.leave_group(group_id)
+    }
+
+    pub fn send_group_message(&self, group_id: &str, text: &str) -> Result<String, TerraLinkError> {
+        self.inner.send_group_message(group_id, text)
+    }
+
+    pub fn group_history(&self, group_id: &str, before_id: Option<&str>, limit: u32) -> Vec<ChatMessage> {
+        self.inner.store.group_history(group_id, before_id, limit)
+    }
+
+    pub fn mark_group_read(&self, group_id: &str) {
+        self.inner.store.mark_group_seen(group_id);
+    }
 }
 
 impl Drop for Node {
@@ -1009,9 +1172,11 @@ impl Inner {
     fn emit_peer(&self, info: PeerInfo) {
         self.record_known(&info);
         self.note_route(&info);
+        let id = info.peer_id.clone();
         if !self.guard.is_blocked(&info.peer_id) {
             self.handler.on_peer_upserted(info);
         }
+        self.refresh_groups_of(&[id]);
     }
 
     /// A peer is now reached another way (Wi-Fi gave way to Bluetooth, a relay took over, it
@@ -1027,7 +1192,7 @@ impl Inner {
         }
     }
 
-    fn on_link_event(&self, addr: SocketAddr, event: LinkEvent) {
+    fn on_link_event(self: &Arc<Self>, addr: SocketAddr, event: LinkEvent) {
         if let Ok(mut s) = self.link_stats.lock() {
             if s.len() >= MAX_LINK_STATS && !s.contains_key(&addr) {
                 s.retain(|_, st| st.last.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)));
@@ -1308,7 +1473,7 @@ impl Inner {
 
     /// A neighbour said goodbye on its own link (`ip` of its TCP connection, or its Bluetooth
     /// `ble` link): it goes now, with everything routed through it.
-    fn on_bye(&self, peer: &str, ip: Option<IpAddr>, ble: Option<u32>) {
+    fn on_bye(self: &Arc<Self>, peer: &str, ip: Option<IpAddr>, ble: Option<u32>) {
         let dropped = match self.routes.lock() {
             Ok(mut r) => r.drop_departed(peer, ip, ble, Instant::now()),
             Err(_) => return,
@@ -1326,7 +1491,7 @@ impl Inner {
 
     /// Nothing listens at a neighbour's TCP address any more: it goes now unless Bluetooth or
     /// LoRa still reaches it, and its beacons are ignored for REFUSED_HOLD.
-    fn on_refused(&self, addr: SocketAddr) {
+    fn on_refused(self: &Arc<Self>, addr: SocketAddr) {
         if let Ok(mut r) = self.refused_at.lock() {
             r.retain(|_, t| t.elapsed() < REFUSED_HOLD);
             r.insert(addr, Instant::now());
@@ -1355,7 +1520,7 @@ impl Inner {
     }
 
     /// A Bluetooth link ended: the peer it served is lost unless IP still reaches it.
-    fn on_ble_closed(&self, link: u32) {
+    fn on_ble_closed(self: &Arc<Self>, link: u32) {
         let dropped = match self.routes.lock() {
             Ok(mut r) => r.drop_ble(link, Instant::now()),
             Err(_) => return,
@@ -1439,7 +1604,7 @@ impl Inner {
         match wire {
             // LoRa neighbours age out on their own; goodbyes aren't worth the airtime.
             // Voice never goes over LoRa.
-            Wire::Bye { .. } | Wire::Voice(_) => {}
+            Wire::Bye { .. } | Wire::Voice(_) | Wire::VoiceRelay(_) => {}
             Wire::Hello(h) => self.on_lora_hello(radio, node, h, now),
             Wire::Env(env) => {
                 let peer = self.routes.lock().ok().and_then(|r| r.lora_peer(radio, node));
@@ -1668,7 +1833,7 @@ impl Inner {
     fn dispatch(&self, env: &Envelope, exclude: Option<&str>, from_radio: Option<u32>) {
         let Some(frame) = transport::encode_wire(&Wire::Env(env.clone())) else { return };
         let prio = match &env.body {
-            Body::Broadcast(_) => Priority::Mid,
+            Body::Broadcast(_) | Body::Group(_) => Priority::Mid,
             Body::Announce { .. } => Priority::Low,
             _ => Priority::High,
         };
@@ -1678,6 +1843,16 @@ impl Inner {
                     Some((hop, link)) if Some(hop.as_str()) != exclude => vec![link],
                     _ => r.neighbors_except(exclude).into_iter().filter(|l| l.radio().is_none()).collect(),
                 },
+                // Older builds close a link on a body they don't know; LoRa casts are ignored.
+                None if matches!(env.body, Body::Group(_)) => r
+                    .neighbors()
+                    .into_iter()
+                    .filter(|(id, l)| {
+                        Some(id.as_str()) != exclude
+                            && (l.radio().is_some() || r.app_of(id).is_some_and(crate::mesh::understands_groups))
+                    })
+                    .map(|(_, l)| l)
+                    .collect(),
                 None => r.neighbors_except(exclude),
             },
             Err(_) => return,
@@ -1724,6 +1899,12 @@ impl Inner {
                 }
             }
             if !self.guard.is_trusted(&env.src) && !self.guard.allow_broadcast(&key, now) {
+                return;
+            }
+        }
+        // Group messages are floods too: relayed by everyone (on 0.7.0+), read only by members.
+        if let Body::Group(_) = &env.body {
+            if env.dst.is_some() || !self.guard.allow_group(&key, &env.src, now) {
                 return;
             }
         }
@@ -1781,6 +1962,7 @@ impl Inner {
                 self.outbox_kick.notify_one();
             }
             Body::Broadcast(b) => self.on_broadcast(src, hops, b),
+            Body::Group(g) => self.on_group_envelope(src, hops, g),
             Body::Announce { peers, status } => {
                 let changed = match self.routes.lock() {
                     Ok(mut r) => r.apply_announce(&src, &peers, status.as_ref(), Instant::now()),
@@ -1930,6 +2112,7 @@ impl Inner {
             status: DeliveryStatus::Pending,
             call: None,
             is_request: false,
+            group_id: None,
         };
         self.store.insert_message(&msg)?;
         let id = msg.message_id.clone();
@@ -1961,6 +2144,7 @@ impl Inner {
             status: DeliveryStatus::Sent,
             call: None,
             is_request: false,
+            group_id: None,
         };
         self.store.insert_message(&msg)?;
         self.originate(
@@ -1998,6 +2182,7 @@ impl Inner {
             status: DeliveryStatus::Delivered,
             call: None,
             is_request: false,
+            group_id: None,
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             self.handler.on_message_received(msg);
@@ -2042,6 +2227,7 @@ impl Inner {
                 }
             }
             SecurePayload::Signal(sig) => self.on_call_signal(src, sig),
+            SecurePayload::Group(g) => self.on_group_control(src, g),
         }
     }
 
@@ -2071,6 +2257,7 @@ impl Inner {
             status: DeliveryStatus::Delivered,
             call: None,
             is_request: request,
+            group_id: None,
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             if request {
@@ -2266,38 +2453,55 @@ impl Inner {
         }
         self.run_outbox();
 
-        // Ring timeout
-        let expired = self
+        // Ring timeout, per leg: a group call's host stops ringing members that don't answer.
+        let expired: Vec<(String, u32)> = self
             .call
             .lock()
             .ok()
             .and_then(|c| {
-                c.as_ref()
-                    .filter(|s| s.phase != Phase::Connected && s.created.elapsed() > RING_TIMEOUT)
-                    .map(|s| (s.peer_id.clone(), s.session_id))
-            });
-        if let Some((peer, sid)) = expired {
-            self.spawn_secure(peer, SecurePayload::Signal(CallSignal::End { session_id: sid }));
-            self.finish_call(Some(sid), CallState::Ended, EndCause::Timeout);
+                c.as_ref().map(|s| {
+                    s.legs
+                        .iter()
+                        .filter(|l| l.phase != Phase::Connected && l.created.elapsed() > RING_TIMEOUT)
+                        .map(|l| (l.peer_id.clone(), l.session_id))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        for (peer, sid) in expired {
+            self.spawn_secure(peer.clone(), SecurePayload::Signal(CallSignal::End { session_id: sid }));
+            self.end_leg(&peer, sid, CallState::Ended, EndCause::Timeout);
         }
+        self.group_tick();
+        self.refresh_groups_of(&[]);
     }
 
-    fn peers_lost(&self, lost: Vec<String>, why: Gone) {
+    fn peers_lost(self: &Arc<Self>, lost: Vec<String>, why: Gone) {
         if lost.is_empty() {
             return;
         }
+        self.refresh_groups_of(&lost);
         // A connected call outlives a closed Bluetooth link: IP often takes over (the side that
         // learns the address first closes the link), so the lost-path timer in voice_tx_loop
         // decides whether the call is really gone.
-        let call_peer = self.call.lock().ok().and_then(|c| {
-            c.as_ref()
-                .filter(|s| !(matches!(why, Gone::BluetoothClosed) && s.connected_at.is_some()))
-                .map(|s| s.peer_id.clone())
-        });
+        let legs: Vec<(String, u32)> = self
+            .call
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.as_ref().map(|s| {
+                    s.legs
+                        .iter()
+                        .filter(|l| !(matches!(why, Gone::BluetoothClosed) && l.phase == Phase::Connected))
+                        .map(|l| (l.peer_id.clone(), l.session_id))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
         let now = now_epoch();
         for id in lost {
-            if call_peer.as_deref() == Some(id.as_str()) {
-                self.finish_call(None, CallState::Ended, EndCause::Lost);
+            for (_, sid) in legs.iter().filter(|(p, _)| *p == id) {
+                self.end_leg(&id, *sid, CallState::Ended, EndCause::Lost);
             }
             self.crypto.drop_session(&id);
             let written = self.known_written.lock().ok().and_then(|mut w| w.remove(&id));
@@ -2320,8 +2524,473 @@ impl Inner {
     }
 
     // ---------------------------------------------------------------------
+    // Groups
+    // ---------------------------------------------------------------------
+
+    fn group_info(&self, g: &Group) -> GroupInfo {
+        let r = self.routes.lock().ok();
+        let mut members: Vec<GroupMember> = g
+            .members
+            .iter()
+            .map(|m| {
+                let is_me = m.id == self.id;
+                let reachable = !is_me && r.as_ref().is_some_and(|r| r.contains(&m.id));
+                let can_call = reachable && !self.guard.is_blocked(&m.id) && r.as_ref().is_some_and(|r| path_in(r, &m.id).is_some());
+                GroupMember {
+                    peer_id: m.id.clone(),
+                    display_name: if is_me { self.name() } else { m.name.clone() },
+                    is_me,
+                    is_reachable: reachable,
+                    can_call,
+                }
+            })
+            .collect();
+        members.sort_by_key(|m| m.peer_id != g.admin);
+        let can_call = !g.left && members.iter().any(|m| m.can_call);
+        GroupInfo {
+            group_id: g.id.clone(),
+            name: g.name.clone(),
+            admin_id: g.admin.clone(),
+            is_admin: g.admin == self.id,
+            members,
+            left: g.left,
+            can_call,
+        }
+    }
+
+    /// Tells the UI about a group, and remembers what it was told.
+    fn emit_group(&self, info: GroupInfo) {
+        if let Ok(mut shown) = self.groups_shown.lock() {
+            shown.insert(info.group_id.clone(), info.clone());
+        }
+        self.handler.on_group_updated(info);
+    }
+
+    /// Re-sends the groups whose members' reachability or callability changed: those with any of
+    /// `peers` in them, or every group when `peers` is empty. The call buttons follow it.
+    fn refresh_groups_of(&self, peers: &[String]) {
+        let affected: Vec<Group> = match self.groups.lock() {
+            Ok(gs) => gs
+                .values()
+                .filter(|g| !g.left && (peers.is_empty() || g.members.iter().any(|m| peers.contains(&m.id))))
+                .cloned()
+                .collect(),
+            Err(_) => return,
+        };
+        for g in affected {
+            let info = self.group_info(&g);
+            let changed = self
+                .groups_shown
+                .lock()
+                .map(|shown| shown.get(&g.id) != Some(&info))
+                .unwrap_or(false);
+            if changed {
+                self.emit_group(info);
+            }
+        }
+    }
+
+    fn group_info_by_id(&self, group_id: &str) -> Option<GroupInfo> {
+        let g = self.groups.lock().ok()?.get(group_id).cloned()?;
+        Some(self.group_info(&g))
+    }
+
+    fn list_groups(&self) -> Vec<GroupInfo> {
+        let mut gs: Vec<Group> = self.groups.lock().map(|g| g.values().cloned().collect()).unwrap_or_default();
+        gs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+        let infos: Vec<GroupInfo> = gs.iter().map(|g| self.group_info(g)).collect();
+        if let Ok(mut shown) = self.groups_shown.lock() {
+            for i in &infos {
+                shown.insert(i.group_id.clone(), i.clone());
+            }
+        }
+        infos
+    }
+
+    /// Trusted peers to add, with their names. Anyone else is refused: groups are for trusted peers.
+    fn group_candidates(&self, member_ids: &[String]) -> Result<Vec<(String, String)>, TerraLinkError> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for id in member_ids {
+            if id == &self.id || out.iter().any(|(m, _)| m == id) {
+                continue;
+            }
+            if !valid_peer_id(id) || !self.guard.is_trusted(id) || self.guard.is_blocked(id) {
+                return Err(TerraLinkError::InvalidInput);
+            }
+            out.push((id.clone(), self.peer_name(id)));
+        }
+        Ok(out)
+    }
+
+    /// Admin only: runs `change` on the group, saves it, and tells every member.
+    fn admin_change(
+        self: &Arc<Self>,
+        group_id: &str,
+        change: impl FnOnce(&mut Group) -> Result<(), TerraLinkError>,
+    ) -> Result<GroupInfo, TerraLinkError> {
+        let g = {
+            let mut gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            let g = gs.get_mut(group_id).filter(|g| !g.left).ok_or(TerraLinkError::GroupNotFound)?;
+            if g.admin != self.id {
+                return Err(TerraLinkError::NotGroupAdmin);
+            }
+            change(g)?;
+            g.clone()
+        };
+        self.store.save_group(&g);
+        self.push_group(&g);
+        let info = self.group_info(&g);
+        self.emit_group(info.clone());
+        Ok(info)
+    }
+
+    /// Admin: sends the group as it is now to members that haven't confirmed it.
+    fn push_group(self: &Arc<Self>, g: &Group) {
+        let update = g.update();
+        let reachable: Vec<String> = match self.routes.lock() {
+            Ok(r) => g.unacked(&self.id).into_iter().filter(|m| r.contains(m)).collect(),
+            Err(_) => return,
+        };
+        let now = Instant::now();
+        if let Ok(mut sent) = self.group_sent.lock() {
+            for m in &reachable {
+                sent.insert((g.id.clone(), m.clone()), now);
+            }
+        }
+        for m in reachable {
+            self.spawn_secure(m, SecurePayload::Group(update.clone()));
+        }
+    }
+
+    fn create_group(self: &Arc<Self>, name: &str, member_ids: &[String]) -> Result<GroupInfo, TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let members = self.group_candidates(member_ids)?;
+        if members.is_empty() {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        if members.len() + 1 > MAX_MEMBERS {
+            return Err(TerraLinkError::GroupFull);
+        }
+        let g = Group::create(name, &self.id, &self.name(), &members, now_epoch());
+        if !self.store.save_group(&g) {
+            return Err(TerraLinkError::StorageFailure);
+        }
+        if let Ok(mut gs) = self.groups.lock() {
+            gs.insert(g.id.clone(), g.clone());
+        }
+        self.push_group(&g);
+        let info = self.group_info(&g);
+        self.emit_group(info.clone());
+        Ok(info)
+    }
+
+    fn add_group_members(self: &Arc<Self>, group_id: &str, member_ids: &[String]) -> Result<GroupInfo, TerraLinkError> {
+        let admin = self.groups.lock().ok().and_then(|gs| gs.get(group_id).filter(|g| !g.left).map(|g| g.admin == self.id));
+        match admin {
+            None => return Err(TerraLinkError::GroupNotFound),
+            Some(false) => return Err(TerraLinkError::NotGroupAdmin),
+            Some(true) => {}
+        }
+        let members = self.group_candidates(member_ids)?;
+        self.admin_change(group_id, |g| {
+            let new = members.iter().filter(|(id, _)| !g.is_member(id)).count();
+            if g.members.len() + new > MAX_MEMBERS {
+                return Err(TerraLinkError::GroupFull);
+            }
+            g.add(&members);
+            Ok(())
+        })
+    }
+
+    fn remove_group_member(self: &Arc<Self>, group_id: &str, peer_id: &str) -> Result<GroupInfo, TerraLinkError> {
+        let info = self.admin_change(group_id, |g| {
+            if g.remove(peer_id, now_epoch()) {
+                Ok(())
+            } else {
+                Err(TerraLinkError::InvalidInput)
+            }
+        })?;
+        self.spawn_secure(peer_id.to_string(), SecurePayload::Group(GroupControl::Removed { group_id: group_id.to_string() }));
+        Ok(info)
+    }
+
+    fn rename_group(self: &Arc<Self>, group_id: &str, name: &str) -> Result<GroupInfo, TerraLinkError> {
+        self.admin_change(group_id, |g| {
+            g.rename(name);
+            Ok(())
+        })
+    }
+
+    /// Leaves the group. The admin leaving ends it for everyone.
+    fn leave_group(self: &Arc<Self>, group_id: &str) -> Result<(), TerraLinkError> {
+        let g = {
+            let mut gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            let g = gs.get_mut(group_id).filter(|g| !g.left).ok_or(TerraLinkError::GroupNotFound)?;
+            let before = g.clone();
+            g.forget_keys();
+            self.store.save_group(g);
+            before
+        };
+        let others = g.members.iter().filter(|m| m.id != self.id).map(|m| m.id.clone());
+        if g.admin == self.id {
+            for m in others {
+                self.spawn_secure(m, SecurePayload::Group(GroupControl::Removed { group_id: g.id.clone() }));
+            }
+        } else {
+            self.spawn_secure(g.admin.clone(), SecurePayload::Group(GroupControl::Leave { group_id: g.id.clone() }));
+        }
+        self.handler.on_group_removed(g.id);
+        Ok(())
+    }
+
+    fn send_group_message(self: &Arc<Self>, group_id: &str, text: &str) -> Result<String, TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let text = Self::validate_text(text)?;
+        let (key, epoch) = {
+            let gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            let g = gs.get(group_id).filter(|g| !g.left && g.is_member(&self.id)).ok_or(TerraLinkError::GroupNotFound)?;
+            (g.key, g.epoch)
+        };
+        let message_id = Uuid::new_v4().to_string();
+        let ts = now_epoch();
+        let name = self.name();
+        let sig = self.crypto.identity.sign(&group_signing_input(group_id, &message_id, &name, &text, ts));
+        let plain = GroupMsg {
+            message_id: message_id.clone(),
+            sender_name: name.clone(),
+            text: text.clone(),
+            ts,
+            ed_pub: self.crypto.identity.ed_public.to_vec(),
+            sig: sig.to_vec(),
+        };
+        let bytes = rmp_serde::to_vec(&plain).map_err(|_| TerraLinkError::InvalidInput)?;
+        let (nonce, sealed) =
+            group_seal(&key, epoch, group_id, &self.id, &bytes).ok_or(TerraLinkError::NetworkFailure)?;
+        let msg = ChatMessage {
+            message_id: message_id.clone(),
+            sender_id: self.id.clone(),
+            sender_name: name,
+            recipient_id: None,
+            text,
+            timestamp_epoch: ts,
+            hops: 0,
+            is_outgoing: true,
+            status: DeliveryStatus::Sent,
+            call: None,
+            is_request: false,
+            group_id: Some(group_id.to_string()),
+        };
+        self.store.insert_message(&msg)?;
+        self.originate(None, Body::Group(GroupEnvelope { group_id: group_id.to_string(), epoch, nonce, sealed }));
+        self.handler.on_message_received(msg);
+        Ok(message_id)
+    }
+
+    /// A flooded group message: shown when this device is a member holding that epoch's key and
+    /// the sender is a member who signed it.
+    fn on_group_envelope(&self, src: String, hops: u8, env: GroupEnvelope) {
+        let now = now_epoch();
+        let key = {
+            let Ok(gs) = self.groups.lock() else { return };
+            let Some(g) = gs.get(&env.group_id) else { return };
+            if !g.is_member(&src) {
+                return;
+            }
+            match g.key_for(env.epoch, now) {
+                Some(k) => k,
+                None => return,
+            }
+        };
+        let Some(plain) = group_open(&key, env.epoch, &env.group_id, &src, &env.nonce, &env.sealed) else { return };
+        let Ok(m) = rmp_serde::from_slice::<GroupMsg>(&plain) else { return };
+        if m.text.is_empty() || m.text.len() > MAX_TEXT_BYTES || Uuid::parse_str(&m.message_id).is_err() {
+            return;
+        }
+        if !verify_group_msg(&src, &env.group_id, &m.ed_pub, &m.sig, &m.message_id, &m.sender_name, &m.text, m.ts) {
+            return;
+        }
+        if let Ok(k) = <[u8; 32]>::try_from(m.ed_pub.as_slice()) {
+            self.remember_key(&src, &k);
+        }
+        let msg = ChatMessage {
+            message_id: m.message_id,
+            sender_id: src,
+            sender_name: clean_name(&m.sender_name),
+            recipient_id: None,
+            text: m.text,
+            timestamp_epoch: m.ts,
+            hops,
+            is_outgoing: false,
+            status: DeliveryStatus::Delivered,
+            call: None,
+            is_request: false,
+            group_id: Some(env.group_id),
+        };
+        if self.store.insert_message(&msg).unwrap_or(false) {
+            self.handler.on_message_received(msg);
+        }
+    }
+
+    /// Membership and keys from another device, inside its Noise session.
+    fn on_group_control(self: &Arc<Self>, src: String, c: GroupControl) {
+        let now = now_epoch();
+        match c {
+            GroupControl::Update { group_id, name, admin, epoch, version, key, members } => {
+                let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) else { return };
+                if admin != src || group_id.len() != 32 || !group_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return;
+                }
+                if !members.iter().any(|m| m.id == self.id) {
+                    return;
+                }
+                let changed = {
+                    let Ok(mut gs) = self.groups.lock() else { return };
+                    match gs.get_mut(&group_id) {
+                        Some(g) => {
+                            let applied = g.apply_update(&src, &name, epoch, version, key, &members, now);
+                            applied.then(|| g.clone())
+                        }
+                        None => {
+                            // A new group: from a peer this user would hear from.
+                            if self.guard.is_blocked(&src) || (self.guard.trusted_only() && !self.guard.is_trusted(&src)) {
+                                return;
+                            }
+                            if gs.len() >= MAX_GROUPS {
+                                return;
+                            }
+                            let g = Group::from_update(&group_id, &src, &name, epoch, version, key, &members, now);
+                            gs.insert(group_id.clone(), g.clone());
+                            Some(g)
+                        }
+                    }
+                };
+                // A stale or repeated update is confirmed too: the earlier Ack may have been lost.
+                let current = self.groups.lock().ok().and_then(|gs| gs.get(&group_id).map(|g| g.version));
+                if let Some(g) = changed {
+                    self.store.save_group(&g);
+                    self.emit_group(self.group_info(&g));
+                }
+                if let Some(v) = current {
+                    self.spawn_secure(src, SecurePayload::Group(GroupControl::Ack { group_id, version: v }));
+                }
+            }
+            GroupControl::Ack { group_id, version } => {
+                let saved = {
+                    let Ok(mut gs) = self.groups.lock() else { return };
+                    let Some(g) = gs.get_mut(&group_id).filter(|g| g.admin == self.id) else { return };
+                    let v = g.version;
+                    let Some(m) = g.members.iter_mut().find(|m| m.id == src) else { return };
+                    m.acked = m.acked.max(version.min(v));
+                    g.clone()
+                };
+                self.store.save_group(&saved);
+            }
+            GroupControl::Leave { group_id } => {
+                let left = {
+                    let Ok(mut gs) = self.groups.lock() else { return };
+                    let Some(g) = gs.get_mut(&group_id).filter(|g| g.admin == self.id && !g.left) else { return };
+                    g.remove(&src, now).then(|| g.clone())
+                };
+                if let Some(g) = left {
+                    self.store.save_group(&g);
+                    self.push_group(&g);
+                    self.emit_group(self.group_info(&g));
+                }
+            }
+            GroupControl::Removed { group_id } => {
+                let removed = {
+                    let Ok(mut gs) = self.groups.lock() else { return };
+                    let Some(g) = gs.get_mut(&group_id).filter(|g| g.admin == src && !g.left) else { return };
+                    g.forget_keys();
+                    g.clone()
+                };
+                self.store.save_group(&removed);
+                self.handler.on_group_removed(group_id);
+            }
+        }
+    }
+
+    /// Admin: re-sends each group to reachable members that haven't confirmed it, at most every
+    /// GROUP_RESEND, so a member offline at the change still gets the key.
+    fn group_tick(self: &Arc<Self>) {
+        let pending: Vec<(Group, Vec<String>)> = match self.groups.lock() {
+            Ok(gs) => gs
+                .values()
+                .filter(|g| g.admin == self.id && !g.left)
+                .map(|g| (g.clone(), g.unacked(&self.id)))
+                .filter(|(_, u)| !u.is_empty())
+                .collect(),
+            Err(_) => return,
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for (g, unacked) in pending {
+            let due: Vec<String> = {
+                let r = match self.routes.lock() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                let Ok(mut sent) = self.group_sent.lock() else { return };
+                sent.retain(|_, t| t.elapsed() < GROUP_RESEND * 4);
+                unacked
+                    .into_iter()
+                    .filter(|m| r.contains(m) && r.app_of(m).is_some_and(understands_groups))
+                    .filter(|m| {
+                        let k = (g.id.clone(), m.clone());
+                        let due = sent.get(&k).is_none_or(|t| t.elapsed() >= GROUP_RESEND);
+                        if due {
+                            sent.insert(k, now);
+                        }
+                        due
+                    })
+                    .collect()
+            };
+            for m in due {
+                self.spawn_secure(m, SecurePayload::Group(g.update()));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Calls
     // ---------------------------------------------------------------------
+
+    /// How voice reaches `peer` now, with its IP for UDP voice; or why a call can't reach it.
+    fn call_target(&self, peer: &str) -> Result<(VoicePath, Option<IpAddr>), TerraLinkError> {
+        let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+        if let Some(p) = path_in(&r, peer) {
+            return Ok((p, r.ip_of(peer)));
+        }
+        Err(if !r.contains(peer) {
+            TerraLinkError::PeerNotFound
+        } else if matches!(r.direct_link(peer), Some(LinkTarget::Ble(_) | LinkTarget::Lora { .. })) || r.is_slow(peer) {
+            // LoRa, or a Bluetooth peer too old for calls over Bluetooth.
+            TerraLinkError::VoiceNeedsWifi
+        } else {
+            TerraLinkError::PeerNotDirect
+        })
+    }
+
+    /// A random session id that never looks like a relayed voice packet.
+    fn new_session_id() -> u32 {
+        loop {
+            let id = u32::from_be_bytes(random_bytes::<4>());
+            if (id >> 24) as u8 != RELAY_MAGIC {
+                return id;
+            }
+        }
+    }
+
+    /// The peer sends keepalives (0.7.0+).
+    fn sends_keepalive(&self, peer: &str) -> bool {
+        self.routes.lock().ok().and_then(|r| r.app_of(peer).map(understands_groups)).unwrap_or(false)
+    }
 
     fn start_call(self: &Arc<Self>, peer_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
         if self.is_stopped() {
@@ -2330,57 +2999,97 @@ impl Inner {
         if self.guard.is_blocked(peer_id) {
             return Err(TerraLinkError::PeerNotFound);
         }
-        let (path, peer_ip) = {
-            let r = self.routes.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
-            match path_in(&r, peer_id) {
-                Some(p) => (p, r.ip_of(peer_id)),
-                // LoRa, or a Bluetooth peer too old for calls over Bluetooth.
-                None if matches!(r.direct_link(peer_id), Some(LinkTarget::Ble(_) | LinkTarget::Lora { .. }))
-                    || r.is_slow(peer_id) =>
-                {
-                    return Err(TerraLinkError::VoiceNeedsWifi)
-                }
-                None if r.contains(peer_id) => return Err(TerraLinkError::PeerNotDirect),
-                None => return Err(TerraLinkError::PeerNotFound),
-            }
+        let target = self.call_target(peer_id)?;
+        self.place_call(None, vec![(peer_id.to_string(), target)], mode)
+    }
+
+    /// Calls the group's members that a call reaches now (up to `MAX_STREAMS`); this device hosts.
+    fn start_group_call(self: &Arc<Self>, group_id: &str, mode: CallMode) -> Result<(), TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let members: Vec<String> = {
+            let gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            let g = gs.get(group_id).filter(|g| !g.left && g.is_member(&self.id)).ok_or(TerraLinkError::GroupNotFound)?;
+            g.members.iter().filter(|m| m.id != self.id).map(|m| m.id.clone()).collect()
         };
-        let transport = self.transport_label(Some(path));
-        let session_id = u32::from_be_bytes(random_bytes::<4>());
-        let salt = random_bytes::<32>();
+        let mut targets = Vec::new();
+        let mut first_err = None;
+        for m in members {
+            if targets.len() >= MAX_STREAMS {
+                break;
+            }
+            if self.guard.is_blocked(&m) {
+                continue;
+            }
+            match self.call_target(&m) {
+                Ok(t) => targets.push((m, t)),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err(first_err.unwrap_or(TerraLinkError::PeerNotFound));
+        }
+        self.place_call(Some(group_id.to_string()), targets, mode)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn place_call(
+        self: &Arc<Self>,
+        group: Option<String>,
+        targets: Vec<(String, (VoicePath, Option<IpAddr>))>,
+        mode: CallMode,
+    ) -> Result<(), TerraLinkError> {
+        let host_id = match &group {
+            Some(_) => self.id.clone(),
+            None => targets[0].0.clone(),
+        };
+        let mut invites = Vec::new();
+        let mut legs = Vec::new();
+        for (i, (peer, (path, ip))) in targets.into_iter().enumerate() {
+            let sid = Self::new_session_id();
+            invites.push((peer.clone(), sid, random_bytes::<32>()));
+            let keepalive = self.sends_keepalive(&peer);
+            legs.push(Leg::new(peer, i as u8, Phase::RingingOut, sid, ip, Some(path), self.transport_label(Some(path)), keepalive));
+        }
         {
             let mut c = self.call.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             if c.is_some() {
                 return Err(TerraLinkError::CallInProgress);
             }
             *c = Some(CallSession {
-                peer_id: peer_id.to_string(),
-                outgoing: true,
+                call_id: u64::from_be_bytes(random_bytes::<8>()),
                 mode,
-                phase: Phase::RingingOut,
-                session_id,
-                peer_ip,
-                path: Some(path),
-                transport,
-                cipher: None,
-                created: Instant::now(),
+                outgoing: true,
+                group_id: group.clone(),
+                host: group.is_some(),
+                host_id: host_id.clone(),
+                roster: Vec::new(),
                 connected_at: None,
                 tx_task: None,
-                remote_ringing: false,
+                legs,
+                ringing_shown: false,
             });
         }
-        self.handler
-            .on_call_state_changed(peer_id.to_string(), CallState::RingingOutgoing, mode);
+        self.handler.on_call_state_changed(host_id, CallState::RingingOutgoing, mode, group.clone());
+        for (peer, sid, salt) in invites {
+            self.spawn_invite(peer, sid, salt, mode, group.clone());
+        }
+        Ok(())
+    }
 
+    fn spawn_invite(self: &Arc<Self>, peer: String, session_id: u32, salt: [u8; 32], mode: CallMode, group: Option<String>) {
         let me = self.clone();
-        let peer = peer_id.to_string();
         self.rt.spawn(async move {
             let ok = me.ensure_session(&peer).await.is_ok();
             let hh = me.crypto.handshake_hash(&peer);
             let proceed = match me.call.lock() {
-                Ok(mut c) => match c.as_mut() {
-                    Some(s) if s.session_id == session_id && s.phase == Phase::RingingOut => {
+                Ok(mut c) => match c.as_mut().and_then(|s| s.leg_mut(&peer, session_id)) {
+                    Some(l) if l.phase == Phase::RingingOut => {
                         if let (true, Some(hh)) = (ok, hh) {
-                            s.cipher = Some(Arc::new(VoiceCipher::derive(&hh, &salt, &me.id, &peer)));
+                            l.cipher = Some(Arc::new(VoiceCipher::derive(&hh, &salt, &me.id, &peer)));
                             true
                         } else {
                             false
@@ -2390,13 +3099,13 @@ impl Inner {
                 },
                 Err(_) => return,
             };
-            let invite = SecurePayload::Signal(CallSignal::Invite {
-                session_id,
-                salt: salt.to_vec(),
-                ptt: mode == CallMode::PushToTalk,
+            let ptt = mode == CallMode::PushToTalk;
+            let invite = SecurePayload::Signal(match &group {
+                Some(g) => CallSignal::GroupInvite { session_id, salt: salt.to_vec(), ptt, group_id: g.clone() },
+                None => CallSignal::Invite { session_id, salt: salt.to_vec(), ptt },
             });
             if !proceed || me.send_secure(&peer, &invite).await.is_err() {
-                me.finish_call(Some(session_id), CallState::Ended, EndCause::Failed);
+                me.end_leg(&peer, session_id, CallState::Ended, EndCause::Failed);
                 return;
             }
             // Builds before 0.5.2 never say they ring: the invite reaching them is the best sign.
@@ -2405,150 +3114,181 @@ impl Inner {
                 me.remote_ringing(&peer, session_id);
             }
         });
-        Ok(())
     }
 
     fn accept_call(self: &Arc<Self>) -> Result<(), TerraLinkError> {
-        let (peer, sid, mode) = {
+        let (host, sid, mode, group) = {
             let mut c = self.call.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             match c.as_mut() {
-                Some(s) if s.phase == Phase::RingingIn => {
-                    s.phase = Phase::Connected;
-                    s.connected_at = Some(Instant::now());
-                    (s.peer_id.clone(), s.session_id, s.mode)
+                Some(s) if s.legs.len() == 1 && s.legs[0].phase == Phase::RingingIn => {
+                    let now = Instant::now();
+                    s.connected_at = Some(now);
+                    let l = &mut s.legs[0];
+                    l.phase = Phase::Connected;
+                    l.last_rx = Some(now);
+                    (l.peer_id.clone(), l.session_id, s.mode, s.group_id.clone())
                 }
                 _ => return Err(TerraLinkError::NoActiveCall),
             }
         };
-        self.start_media(sid);
-        self.handler
-            .on_call_state_changed(peer.clone(), CallState::Connected, mode);
+        self.start_media();
+        self.handler.on_call_state_changed(host.clone(), CallState::Connected, mode, group);
         // An answered call is wanted: the caller may redial right away.
-        self.guard.call_answered(&peer);
-        self.spawn_secure(peer, SecurePayload::Signal(CallSignal::Accept { session_id: sid }));
+        self.guard.call_answered(&host);
+        self.spawn_secure(host, SecurePayload::Signal(CallSignal::Accept { session_id: sid }));
         Ok(())
     }
 
     fn reject_call(self: &Arc<Self>) {
         let target = self.call.lock().ok().and_then(|c| {
             c.as_ref()
-                .filter(|s| s.phase == Phase::RingingIn)
-                .map(|s| (s.peer_id.clone(), s.session_id))
+                .filter(|s| s.legs.len() == 1 && s.legs[0].phase == Phase::RingingIn)
+                .map(|s| (s.legs[0].peer_id.clone(), s.legs[0].session_id))
         });
         if let Some((peer, sid)) = target {
             self.spawn_secure(peer, SecurePayload::Signal(CallSignal::Reject { session_id: sid }));
-            self.finish_call(Some(sid), CallState::Ended, EndCause::Local);
+            self.finish_call(CallState::Ended, EndCause::Local);
         }
     }
 
     fn end_call(self: &Arc<Self>) {
-        let target = self
-            .call
-            .lock()
-            .ok()
-            .and_then(|c| c.as_ref().map(|s| (s.peer_id.clone(), s.session_id, s.phase == Phase::RingingIn)));
-        if let Some((peer, sid, ringing_in)) = target {
-            if ringing_in {
-                // Hanging up an unanswered incoming call is a decline.
-                return self.reject_call();
-            }
-            if !self.is_stopped() {
+        let target = self.call.lock().ok().and_then(|c| {
+            c.as_ref().map(|s| {
+                let ringing_in = s.legs.len() == 1 && s.legs[0].phase == Phase::RingingIn;
+                (ringing_in, s.legs.iter().map(|l| (l.peer_id.clone(), l.session_id)).collect::<Vec<_>>())
+            })
+        });
+        let Some((ringing_in, legs)) = target else { return };
+        if ringing_in {
+            // Hanging up an unanswered incoming call is a decline.
+            return self.reject_call();
+        }
+        if !self.is_stopped() {
+            for (peer, sid) in legs {
                 self.spawn_secure(peer, SecurePayload::Signal(CallSignal::End { session_id: sid }));
             }
-            self.finish_call(Some(sid), CallState::Ended, EndCause::Local);
         }
+        self.finish_call(CallState::Ended, EndCause::Local);
     }
 
     fn set_ptt(self: &Arc<Self>, active: bool) {
-        let target = self.call.lock().ok().and_then(|c| {
-            c.as_ref()
-                .filter(|s| s.phase == Phase::Connected && s.mode == CallMode::PushToTalk)
-                .map(|s| (s.peer_id.clone(), s.session_id))
-        });
-        if let Some((peer, sid)) = target {
-            if self.ptt_tx.swap(active, Ordering::Relaxed) != active {
-                let sig = if active {
-                    CallSignal::PttStart { session_id: sid }
-                } else {
-                    CallSignal::PttStop { session_id: sid }
-                };
-                self.spawn_secure(peer, SecurePayload::Signal(sig));
-            }
+        let targets: Vec<(String, u32)> = self
+            .call
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.as_ref()
+                    .filter(|s| s.mode == CallMode::PushToTalk)
+                    .map(|s| s.connected().map(|l| (l.peer_id.clone(), l.session_id)).collect())
+            })
+            .unwrap_or_default();
+        if targets.is_empty() || self.ptt_tx.swap(active, Ordering::Relaxed) == active {
+            return;
+        }
+        for (peer, sid) in targets {
+            let sig = if active {
+                CallSignal::PttStart { session_id: sid }
+            } else {
+                CallSignal::PttStop { session_id: sid }
+            };
+            self.spawn_secure(peer, SecurePayload::Signal(sig));
         }
     }
 
-    /// Ends the active call (if it matches `sid`), notifies the UI and writes a call-history entry.
-    fn finish_call(&self, sid: Option<u32>, state: CallState, cause: EndCause) {
-        let taken = match self.call.lock() {
-            Ok(mut c) => {
-                if c.as_ref().is_some_and(|s| sid.is_none_or(|x| x == s.session_id)) {
-                    c.take()
-                } else {
-                    None
-                }
+    /// Ends one leg of the call. When it was the last, the call ends with `state` and `cause`;
+    /// otherwise (a group call's host) the others carry on.
+    fn end_leg(self: &Arc<Self>, peer: &str, sid: u32, state: CallState, cause: EndCause) {
+        let (last, roster_changed) = {
+            let Ok(mut c) = self.call.lock() else { return };
+            let Some(s) = c.as_mut() else { return };
+            let Some(i) = s.legs.iter().position(|l| l.peer_id == peer && l.session_id == sid) else { return };
+            if s.legs.len() == 1 {
+                (true, false)
+            } else {
+                let l = s.legs.remove(i);
+                (false, l.phase == Phase::Connected)
             }
-            Err(_) => None,
         };
-        if let Some(s) = taken {
-            if let Some(t) = s.tx_task {
-                t.abort();
-            }
-            if let Some(VoicePath::Ble(link)) = s.path {
+        if last {
+            self.finish_call(state, cause);
+        } else if roster_changed {
+            self.send_roster();
+        }
+    }
+
+    /// Host of a group call: tells the members (and this device's UI) who is in the call.
+    fn send_roster(self: &Arc<Self>) {
+        let snapshot = self.call.lock().ok().and_then(|c| {
+            c.as_ref().filter(|s| s.host).map(|s| {
+                (s.participants(&self.id), s.connected().map(|l| (l.peer_id.clone(), l.session_id)).collect::<Vec<_>>())
+            })
+        });
+        let Some((members, targets)) = snapshot else { return };
+        for (peer, sid) in targets {
+            self.spawn_secure(peer, SecurePayload::Signal(CallSignal::Roster { session_id: sid, members: members.clone() }));
+        }
+        self.handler.on_call_participants(members);
+    }
+
+    /// Ends the call, notifies the UI and writes a call-history entry.
+    fn finish_call(&self, state: CallState, cause: EndCause) {
+        let Some(s) = self.call.lock().ok().and_then(|mut c| c.take()) else { return };
+        if let Some(t) = s.tx_task {
+            t.abort();
+        }
+        for l in &s.legs {
+            if let Some(link) = l.path.and_then(VoicePath::ble_link) {
                 self.links.set_ble_realtime(link, false);
             }
-            self.audio.deactivate();
-            self.ptt_tx.store(false, Ordering::Relaxed);
-            let (outcome, secs) = match s.connected_at {
-                Some(t) => (CallOutcome::Completed, t.elapsed().as_secs().min(u32::MAX as u64) as u32),
-                None if s.outgoing => (
-                    match cause {
-                        EndCause::Remote if state == CallState::Rejected => CallOutcome::Declined,
-                        EndCause::Local => CallOutcome::Cancelled,
-                        EndCause::Remote | EndCause::Timeout => CallOutcome::NoAnswer,
-                        EndCause::Lost | EndCause::Failed => CallOutcome::Failed,
-                    },
-                    0,
-                ),
-                None => (
-                    if cause == EndCause::Local { CallOutcome::Declined } else { CallOutcome::Missed },
-                    0,
-                ),
-            };
-            // The history entry first: whoever hears the call end can already read it.
-            self.record_call(&s.peer_id, s.outgoing, s.mode, outcome, secs);
-            self.handler.on_call_state_changed(s.peer_id.clone(), state, s.mode);
         }
+        self.audio.deactivate();
+        self.ptt_tx.store(false, Ordering::Relaxed);
+        let (outcome, secs) = match s.connected_at {
+            Some(t) => (CallOutcome::Completed, t.elapsed().as_secs().min(u32::MAX as u64) as u32),
+            None if s.outgoing => (
+                match cause {
+                    EndCause::Remote if state == CallState::Rejected => CallOutcome::Declined,
+                    EndCause::Local => CallOutcome::Cancelled,
+                    EndCause::Remote | EndCause::Timeout => CallOutcome::NoAnswer,
+                    EndCause::Lost | EndCause::Failed => CallOutcome::Failed,
+                },
+                0,
+            ),
+            None => (if cause == EndCause::Local { CallOutcome::Declined } else { CallOutcome::Missed }, 0),
+        };
+        // The history entry first: whoever hears the call end can already read it.
+        self.record_call(&s.host_id, s.outgoing, s.mode, outcome, secs, s.group_id.as_deref());
+        self.handler.on_call_state_changed(s.host_id.clone(), state, s.mode, s.group_id.clone());
     }
 
-    /// Stores a local call-history entry in the peer's conversation and shows it in the UI.
-    fn record_call(&self, peer: &str, outgoing: bool, mode: CallMode, outcome: CallOutcome, secs: u32) {
-        let kind = match mode {
-            CallMode::FullDuplex => "voice call",
-            CallMode::PushToTalk => "walkie-talkie call",
+    /// Stores a local call-history entry in the peer's (or group's) conversation and shows it.
+    /// `peer` is the other device, or the host of a group call.
+    fn record_call(&self, peer: &str, outgoing: bool, mode: CallMode, outcome: CallOutcome, secs: u32, group: Option<&str>) {
+        let ptt = mode == CallMode::PushToTalk;
+        let (label, kind) = match (group.is_some(), ptt) {
+            (false, false) => ("Voice call", "voice call"),
+            (false, true) => ("Walkie-talkie call", "walkie-talkie call"),
+            (true, false) => ("Group call", "group call"),
+            (true, true) => ("Group walkie-talkie", "group walkie-talkie call"),
         };
         let text = match outcome {
-            CallOutcome::Completed => {
-                let label = if mode == CallMode::PushToTalk { "Walkie-talkie call" } else { "Voice call" };
-                format!("{label} · {:02}:{:02}", secs / 60, secs % 60)
-            }
+            CallOutcome::Completed => format!("{label} · {:02}:{:02}", secs / 60, secs % 60),
             CallOutcome::Declined if outgoing => format!("Declined {kind}"),
             CallOutcome::Declined => format!("You declined a {kind}"),
             CallOutcome::Missed => format!("Missed {kind}"),
             CallOutcome::Cancelled => format!("Cancelled {kind}"),
             CallOutcome::NoAnswer => format!("No answer · {kind}"),
-            CallOutcome::Failed => format!("{} failed", if mode == CallMode::PushToTalk { "Walkie-talkie call" } else { "Voice call" }),
+            CallOutcome::Failed => format!("{label} failed"),
         };
-        let peer_name = self
-            .routes
-            .lock()
-            .ok()
-            .and_then(|r| r.info(peer).map(|p| p.display_name))
-            .unwrap_or_else(|| format!("Peer {}", &peer[..peer.len().min(6)]));
+        let peer_name = self.peer_name(peer);
         let msg = ChatMessage {
             message_id: Uuid::new_v4().to_string(),
             sender_id: if outgoing { self.id.clone() } else { peer.to_string() },
             sender_name: if outgoing { self.name() } else { peer_name },
-            recipient_id: Some(if outgoing { peer.to_string() } else { self.id.clone() }),
+            recipient_id: match group {
+                Some(_) => None,
+                None => Some(if outgoing { peer.to_string() } else { self.id.clone() }),
+            },
             text,
             timestamp_epoch: now_epoch(),
             hops: 1,
@@ -2556,148 +3296,227 @@ impl Inner {
             status: DeliveryStatus::Delivered,
             call: Some(CallRecord { mode, outcome, duration_secs: secs }),
             is_request: false,
+            group_id: group.map(str::to_string),
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             self.handler.on_message_received(msg);
         }
     }
 
+    /// A peer's name: as it is reached now, else as remembered, else a short id.
+    fn peer_name(&self, peer: &str) -> String {
+        if let Some(name) = self.routes.lock().ok().and_then(|r| r.info(peer).map(|p| p.display_name)) {
+            return name;
+        }
+        if let Some(k) = self.store.known_peer(peer) {
+            return k.display_name;
+        }
+        format!("Peer {}", &peer[..peer.len().min(6)])
+    }
+
     fn on_call_signal(self: &Arc<Self>, src: String, sig: CallSignal) {
         match sig {
-            CallSignal::Invite { session_id, salt, ptt } => {
-                // Trusted-only mode refuses strangers; repeated invites are declined, not ignored,
-                // so the caller sees "declined" instead of ringing into the void.
-                let stranger = self.guard.trusted_only() && !self.guard.is_trusted(&src);
-                if stranger || !self.guard.allow_call_invite(&src, self.now_ms()) {
-                    self.spawn_secure(src, SecurePayload::Signal(CallSignal::Reject { session_id }));
-                    return;
-                }
-                let mode = if ptt { CallMode::PushToTalk } else { CallMode::FullDuplex };
-                // Callable over IP, or over a Bluetooth link when the caller supports that.
-                let (path, peer_ip) =
-                    self.routes.lock().map(|r| (path_in(&r, &src), r.ip_of(&src))).unwrap_or((None, None));
-                let transport = self.transport_label(path);
-                let hh = self.crypto.handshake_hash(&src);
-                let salt: Option<[u8; 32]> = salt.as_slice().try_into().ok();
-                let accepted = match (self.call.lock(), path, hh, salt) {
-                    (Ok(mut c), Some(path), Some(hh), Some(salt)) if c.is_none() => {
-                        *c = Some(CallSession {
-                            peer_id: src.clone(),
-                            outgoing: false,
-                            mode,
-                            phase: Phase::RingingIn,
-                            session_id,
-                            peer_ip,
-                            path: Some(path),
-                            transport,
-                            cipher: Some(Arc::new(VoiceCipher::derive(&hh, &salt, &self.id, &src))),
-                            created: Instant::now(),
-                            connected_at: None,
-                            tx_task: None,
-                            remote_ringing: false,
-                        });
-                        true
-                    }
-                    _ => false,
-                };
-                if accepted {
-                    // Tells the caller to play its ringback tone.
-                    self.spawn_secure(src.clone(), SecurePayload::Signal(CallSignal::Ringing { session_id }));
-                    self.handler
-                        .on_call_state_changed(src, CallState::RingingIncoming, mode);
-                } else {
-                    // Busy (or not callable): decline automatically but keep a "missed call" entry.
-                    self.spawn_secure(src.clone(), SecurePayload::Signal(CallSignal::Reject { session_id }));
-                    self.record_call(&src, false, mode, CallOutcome::Missed, 0);
-                }
+            CallSignal::Invite { session_id, salt, ptt } => self.on_invite(src, session_id, &salt, ptt, None),
+            CallSignal::GroupInvite { session_id, salt, ptt, group_id } => {
+                self.on_invite(src, session_id, &salt, ptt, Some(group_id))
             }
             CallSignal::Accept { session_id } => {
-                let mode = match self.call.lock() {
+                let joined = match self.call.lock() {
                     Ok(mut c) => match c.as_mut() {
-                        Some(s)
-                            if s.peer_id == src
-                                && s.session_id == session_id
-                                && s.phase == Phase::RingingOut
-                                && s.cipher.is_some() =>
-                        {
-                            s.phase = Phase::Connected;
-                            s.connected_at = Some(Instant::now());
-                            Some(s.mode)
+                        Some(s) => {
+                            let first = s.connected_at.is_none();
+                            match s.leg_mut(&src, session_id) {
+                                Some(l) if l.phase == Phase::RingingOut && l.cipher.is_some() => {
+                                    let now = Instant::now();
+                                    l.phase = Phase::Connected;
+                                    l.last_rx = Some(now);
+                                    let slot = l.slot;
+                                    if first {
+                                        s.connected_at = Some(now);
+                                    }
+                                    Some((first, slot, s.mode, s.host_id.clone(), s.group_id.clone(), s.host))
+                                }
+                                _ => None,
+                            }
                         }
-                        _ => None,
+                        None => None,
                     },
                     Err(_) => None,
                 };
-                if let Some(mode) = mode {
-                    self.start_media(session_id);
-                    self.handler.on_call_state_changed(src, CallState::Connected, mode);
+                if let Some((first, slot, mode, host_id, group, host)) = joined {
+                    if first {
+                        self.start_media();
+                        self.handler.on_call_state_changed(host_id, CallState::Connected, mode, group);
+                    } else {
+                        self.audio.stats.reset_stream(slot as usize);
+                    }
+                    if host {
+                        self.send_roster();
+                    }
                 }
             }
             CallSignal::Ringing { session_id } => self.remote_ringing(&src, session_id),
-            CallSignal::Reject { session_id } => {
-                if self.call_matches(&src, session_id) {
-                    self.finish_call(Some(session_id), CallState::Rejected, EndCause::Remote);
-                }
-            }
-            CallSignal::End { session_id } => {
-                if self.call_matches(&src, session_id) {
-                    self.finish_call(Some(session_id), CallState::Ended, EndCause::Remote);
-                }
-            }
+            CallSignal::Reject { session_id } => self.end_leg(&src, session_id, CallState::Rejected, EndCause::Remote),
+            CallSignal::End { session_id } => self.end_leg(&src, session_id, CallState::Ended, EndCause::Remote),
             CallSignal::PttStart { session_id } | CallSignal::PttStop { session_id } => {
                 let talking = matches!(sig, CallSignal::PttStart { .. });
-                if self.call_matches(&src, session_id) {
-                    self.handler.on_remote_ptt(src, talking);
+                // The host passes it on, so every member sees who talks.
+                let relay = self.call.lock().ok().and_then(|mut c| {
+                    let s = c.as_mut()?;
+                    s.leg_mut(&src, session_id)?;
+                    Some(if s.host {
+                        s.connected().filter(|l| l.peer_id != src).map(|l| (l.peer_id.clone(), l.session_id)).collect()
+                    } else {
+                        Vec::new()
+                    })
+                });
+                let Some(relay) = relay else { return };
+                for (peer, sid) in relay {
+                    self.spawn_secure(
+                        peer,
+                        SecurePayload::Signal(CallSignal::Talking { session_id: sid, peer_id: src.clone(), talking }),
+                    );
+                }
+                self.handler.on_remote_ptt(src, talking);
+            }
+            CallSignal::Roster { session_id, members } => {
+                let members: Vec<String> =
+                    members.into_iter().filter(|m| valid_peer_id(m)).take(MAX_STREAMS + 1).collect();
+                let ok = self.call.lock().ok().is_some_and(|mut c| match c.as_mut() {
+                    Some(s) if !s.host && s.group_id.is_some() && s.legs.iter().any(|l| l.peer_id == src && l.session_id == session_id) => {
+                        s.roster = members.clone();
+                        true
+                    }
+                    _ => false,
+                });
+                if ok {
+                    self.handler.on_call_participants(members);
+                }
+            }
+            CallSignal::Talking { session_id, peer_id, talking } => {
+                let ok = valid_peer_id(&peer_id)
+                    && self.call.lock().ok().is_some_and(|mut c| {
+                        c.as_mut().is_some_and(|s| !s.host && s.leg_mut(&src, session_id).is_some())
+                    });
+                if ok {
+                    self.handler.on_remote_ptt(peer_id, talking);
                 }
             }
         }
     }
 
-    /// The callee of our outgoing call is ringing: tells the UI once, while still unanswered.
+    /// An invitation to a call (`group` set for a group call hosted by `src`).
+    fn on_invite(self: &Arc<Self>, src: String, session_id: u32, salt: &[u8], ptt: bool, group: Option<String>) {
+        let mode = if ptt { CallMode::PushToTalk } else { CallMode::FullDuplex };
+        // A group call comes from a fellow member of a group this device is in; being in the
+        // group is consent, so trusted-only mode doesn't apply to it.
+        if let Some(g) = &group {
+            let member = self.groups.lock().ok().is_some_and(|gs| {
+                gs.get(g).is_some_and(|x| !x.left && x.is_member(&src) && x.is_member(&self.id))
+            });
+            if !member {
+                self.spawn_secure(src, SecurePayload::Signal(CallSignal::Reject { session_id }));
+                return;
+            }
+        }
+        // Trusted-only mode refuses strangers; repeated invites are declined, not ignored, so the
+        // caller sees "declined" instead of ringing into the void.
+        let stranger = group.is_none() && self.guard.trusted_only() && !self.guard.is_trusted(&src);
+        if stranger || !self.guard.allow_call_invite(&src, self.now_ms()) {
+            self.spawn_secure(src, SecurePayload::Signal(CallSignal::Reject { session_id }));
+            return;
+        }
+        let (path, peer_ip) = self.routes.lock().map(|r| (path_in(&r, &src), r.ip_of(&src))).unwrap_or((None, None));
+        let transport = self.transport_label(path);
+        let keepalive = self.sends_keepalive(&src);
+        let hh = self.crypto.handshake_hash(&src);
+        let salt: Option<[u8; 32]> = salt.try_into().ok();
+        let accepted = match (self.call.lock(), path, hh, salt) {
+            (Ok(mut c), Some(path), Some(hh), Some(salt)) if c.is_none() => {
+                let mut leg = Leg::new(src.clone(), 0, Phase::RingingIn, session_id, peer_ip, Some(path), transport, keepalive);
+                leg.cipher = Some(Arc::new(VoiceCipher::derive(&hh, &salt, &self.id, &src)));
+                *c = Some(CallSession {
+                    call_id: u64::from_be_bytes(random_bytes::<8>()),
+                    mode,
+                    outgoing: false,
+                    group_id: group.clone(),
+                    host: false,
+                    host_id: src.clone(),
+                    roster: Vec::new(),
+                    connected_at: None,
+                    tx_task: None,
+                    legs: vec![leg],
+                    ringing_shown: false,
+                });
+                true
+            }
+            _ => false,
+        };
+        if accepted {
+            // Tells the caller to play its ringback tone.
+            self.spawn_secure(src.clone(), SecurePayload::Signal(CallSignal::Ringing { session_id }));
+            self.handler.on_call_state_changed(src, CallState::RingingIncoming, mode, group);
+        } else {
+            // Busy (or not callable): decline automatically but keep a "missed call" entry.
+            self.spawn_secure(src.clone(), SecurePayload::Signal(CallSignal::Reject { session_id }));
+            self.record_call(&src, false, mode, CallOutcome::Missed, 0, group.as_deref());
+        }
+    }
+
+    /// A callee of our outgoing call is ringing: tells the UI once, while still unanswered.
     fn remote_ringing(&self, peer: &str, sid: u32) {
-        let mode = match self.call.lock() {
+        let show = match self.call.lock() {
             Ok(mut c) => match c.as_mut() {
-                Some(s)
-                    if s.peer_id == peer && s.session_id == sid && s.phase == Phase::RingingOut && !s.remote_ringing =>
-                {
-                    s.remote_ringing = true;
-                    Some(s.mode)
+                Some(s) => {
+                    let unanswered = s.connected_at.is_none();
+                    match s.leg_mut(peer, sid) {
+                        Some(l) if l.phase == Phase::RingingOut && !l.remote_ringing => {
+                            l.remote_ringing = true;
+                            if unanswered && !s.ringing_shown {
+                                s.ringing_shown = true;
+                                Some((s.host_id.clone(), s.mode, s.group_id.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
                 }
-                _ => None,
+                None => None,
             },
             Err(_) => None,
         };
-        if let Some(mode) = mode {
-            self.handler.on_call_state_changed(peer.to_string(), CallState::RingingRemote, mode);
+        if let Some((host, mode, group)) = show {
+            self.handler.on_call_state_changed(host, CallState::RingingRemote, mode, group);
         }
     }
 
-    fn call_matches(&self, peer: &str, sid: u32) -> bool {
-        self.call
-            .lock()
-            .map(|c| c.as_ref().map(|s| s.peer_id == peer && s.session_id == sid).unwrap_or(false))
-            .unwrap_or(false)
-    }
-
-    fn start_media(self: &Arc<Self>, sid: u32) {
+    fn start_media(self: &Arc<Self>) {
         let udp = self.udp.get().cloned();
-        if !self.audio.activate() {
+        let Some((streams, host, ptt_mode, call_id)) = self
+            .call
+            .lock()
+            .ok()
+            .and_then(|c| c.as_ref().map(|s| (s.legs.len(), s.host, s.mode == CallMode::PushToTalk, s.call_id)))
+        else {
+            return;
+        };
+        if !self.audio.activate_streams(streams, host) {
             return;
         }
-        let mut c = match self.call.lock() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let Some(s) = c.as_mut().filter(|s| s.session_id == sid) else { return };
-        let Some(cipher) = s.cipher.clone() else { return };
-        let ptt_mode = s.mode == CallMode::PushToTalk;
         self.ptt_tx.store(false, Ordering::Relaxed);
         self.muted.store(false, Ordering::Relaxed);
         let me = self.clone();
-        let peer = s.peer_id.clone();
-        s.tx_task = Some(self.rt.spawn(async move {
-            voice_tx_loop(me, udp, cipher, sid, peer, ptt_mode).await;
-        }));
+        let task = self.rt.spawn(async move {
+            voice_tx_loop(me, udp, call_id, ptt_mode, host).await;
+        });
+        match self.call.lock() {
+            Ok(mut c) => match c.as_mut().filter(|s| s.call_id == call_id) {
+                Some(s) => s.tx_task = Some(task),
+                None => task.abort(),
+            },
+            Err(_) => task.abort(),
+        }
     }
 
     /// How voice reaches `peer` now.
@@ -2705,41 +3524,94 @@ impl Inner {
         self.routes.lock().ok().and_then(|r| path_in(&r, peer))
     }
 
-    fn transport_label(&self, path: Option<VoicePath>) -> &'static str {
+    fn transport_label(&self, path: Option<VoicePath>) -> String {
         match path {
-            Some(VoicePath::Ble(link)) if self.links.ble_slow(link) => "Bluetooth Long Range",
-            Some(VoicePath::Ble(_)) => "Bluetooth",
-            Some(VoicePath::Udp(_)) => "Wi-Fi",
-            None => "Reconnecting",
+            Some(VoicePath::Ble(link)) if self.links.ble_slow(link) => "Bluetooth Long Range".into(),
+            Some(VoicePath::Ble(_)) => "Bluetooth".into(),
+            Some(VoicePath::Udp(_)) => "Wi-Fi".into(),
+            Some(VoicePath::RelayUdp(_, hops)) => format!("Wi-Fi · {hops} hops"),
+            Some(VoicePath::RelayBle(_, hops)) => format!("Bluetooth · {hops} hops"),
+            None => "Reconnecting".into(),
         }
     }
 
-    /// One received voice packet (header, sealed Opus frame, tag): played if it belongs to the
-    /// connected call and arrived from its peer.
-    fn on_voice(&self, from: VoiceFrom, buf: &mut [u8]) {
+    /// One received voice packet (header, sealed Opus frame, tag): played if it belongs to a
+    /// connected leg of the call and came from its peer. True when it did.
+    fn on_voice(&self, from: VoiceFrom, buf: &mut [u8]) -> bool {
         let n = buf.len();
         if n <= VOICE_HEADER + TAG_LEN || n > VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN {
-            return;
+            return false;
         }
         let mut header = [0u8; VOICE_HEADER];
         header.copy_from_slice(&buf[..VOICE_HEADER]);
         let sid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         let seq = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-        let cipher = self.call.lock().ok().and_then(|c| {
-            c.as_ref()
-                .filter(|s| {
-                    s.phase == Phase::Connected
-                        && s.session_id == sid
+        let leg = self.call.lock().ok().and_then(|c| {
+            c.as_ref()?
+                .legs
+                .iter()
+                .find(|l| {
+                    l.phase == Phase::Connected
+                        && l.session_id == sid
                         && match from {
-                            VoiceFrom::Udp(ip) => s.peer_ip == Some(ip),
-                            VoiceFrom::Link(p) => s.peer_id == p,
+                            VoiceFrom::Udp(ip) => l.peer_ip == Some(ip),
+                            VoiceFrom::Link(p) | VoiceFrom::Relay(p) => l.peer_id == p,
                         }
                 })
-                .and_then(|s| s.cipher.clone())
+                .and_then(|l| Some((l.cipher.clone()?, l.slot)))
         });
-        let Some(cipher) = cipher else { return };
+        let Some((cipher, slot)) = leg else { return false };
         if let Some(len) = cipher.open(&header, seq, &mut buf[VOICE_HEADER..]) {
-            self.audio.push_packet(seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
+            if len > 0 {
+                self.audio.push_stream_packet(slot, seq, &buf[VOICE_HEADER..VOICE_HEADER + len]);
+            }
+            if let Ok(mut c) = self.call.lock() {
+                if let Some(l) = c.as_mut().and_then(|s| s.legs.iter_mut().find(|l| l.session_id == sid)) {
+                    l.last_rx = Some(Instant::now());
+                }
+            }
+        }
+        true
+    }
+
+    /// A relayed voice packet: ours to play, or to pass on towards its destination.
+    fn on_relay(&self, buf: &[u8]) {
+        let Some(rv) = RelayedVoice::parse(buf) else { return };
+        if rv.dst == self.id {
+            let mut pkt = [0u8; VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN];
+            let n = rv.packet.len();
+            if n <= pkt.len() {
+                pkt[..n].copy_from_slice(rv.packet);
+                self.on_voice(VoiceFrom::Relay(&rv.src), &mut pkt[..n]);
+            }
+            return;
+        }
+        if rv.ttl == 0
+            || rv.src == self.id
+            || self.guard.is_blocked(&rv.src)
+            || !self.guard.allow_voice_relay(&rv.src, self.now_ms())
+        {
+            return;
+        }
+        let hop = self.routes.lock().ok().and_then(|r| {
+            r.next_hop(&rv.dst)
+                .filter(|(id, _)| r.app_of(id).is_some_and(understands_groups) && !r.is_slow(&rv.dst))
+                .map(|(_, l)| l)
+        });
+        let mut out = buf.to_vec();
+        out[1] = rv.ttl - 1;
+        match hop {
+            Some(LinkTarget::Tcp(a)) => {
+                if let Some(u) = self.udp.get() {
+                    let _ = u.try_send_to(&out, a);
+                }
+            }
+            Some(LinkTarget::Ble(link)) => {
+                if let Some(frame) = transport::encode_wire(&Wire::VoiceRelay(vec![serde_bytes::ByteBuf::from(out)])) {
+                    self.links.send_ble_voice(link, &frame);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2754,8 +3626,17 @@ impl Inner {
         let duration = s.connected_at.map(|t| t.elapsed()).unwrap_or_default();
         let secs = duration.as_secs_f32();
         let rx_bytes = st.rx_bytes.load(Ordering::Relaxed) as f32;
+        // What carries the connected legs (or, while ringing, every leg).
+        let legs: Vec<&Leg> =
+            if s.connected().next().is_some() { s.connected().collect() } else { s.legs.iter().collect() };
+        let mut transports: Vec<&str> = Vec::new();
+        for l in legs {
+            if !transports.contains(&l.transport.as_str()) {
+                transports.push(&l.transport);
+            }
+        }
         Some(CallStats {
-            peer_id: s.peer_id.clone(),
+            peer_id: s.host_id.clone(),
             mode: s.mode,
             duration_secs: duration.as_secs() as u32,
             packet_loss_pct: st.loss_pct(),
@@ -2763,9 +3644,11 @@ impl Inner {
             buffer_ms: st.buffer_frames.load(Ordering::Relaxed) * 20,
             packets_sent: st.tx_packets.load(Ordering::Relaxed),
             packets_received: st.rx_packets.load(Ordering::Relaxed),
-            transmitting: s.phase == Phase::Connected && self.transmitting(s.mode == CallMode::PushToTalk),
+            transmitting: s.connected_at.is_some() && self.transmitting(s.mode == CallMode::PushToTalk),
             muted: self.muted.load(Ordering::Relaxed),
-            transport: s.transport.to_string(),
+            transport: transports.join(", "),
+            group_id: s.group_id.clone(),
+            participants: s.participants(&self.id),
         })
     }
 }
@@ -2812,7 +3695,7 @@ async fn conn_reader(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr) {
             Wire::Hello(h) => inner.on_neighbor_seen(h.peer_id, h.name, &h.meta, &h.status, addr.ip(), h.port),
             Wire::Bye { peer_id } if peer_id == peer => inner.on_bye(&peer, Some(addr.ip()), None),
             // Voice over IP travels as UDP.
-            Wire::Bye { .. } | Wire::Voice(_) => {}
+            Wire::Bye { .. } | Wire::Voice(_) | Wire::VoiceRelay(_) => {}
         }
     }
 }
@@ -2867,6 +3750,16 @@ async fn ble_reader(inner: Arc<Inner>, link: u32, mut rx: mpsc::Receiver<Vec<u8>
                     }
                     for mut pkt in packets.into_iter().take(MAX_VOICE_PER_FRAME) {
                         inner.on_voice(VoiceFrom::Link(&p), &mut pkt);
+                    }
+                }
+                Ok(Some(Wire::VoiceRelay(packets))) => {
+                    // Voice passing through: its own allowance per source, checked in on_relay.
+                    let Some(p) = peer.clone() else { break 'link };
+                    if let Ok(mut r) = inner.routes.lock() {
+                        r.touch_direct(&p, false, Instant::now());
+                    }
+                    for pkt in packets.into_iter().take(MAX_VOICE_PER_FRAME) {
+                        inner.on_relay(&pkt);
                     }
                 }
                 Ok(Some(Wire::Env(env))) => {
@@ -2935,147 +3828,294 @@ async fn maintenance_loop(inner: Arc<Inner>) {
 }
 
 /// How voice reaches `peer` in `r`: UDP while IP is how we reach it, else its Bluetooth link
-/// when the peer can take voice there (0.6.0+). None for LoRa, relays and older Bluetooth peers.
+/// when the peer can take voice there (0.6.0+), else through relays (up to 3 hops over Wi-Fi
+/// and Bluetooth, every device on 0.7.0+). None for LoRa, slow routes and older devices.
 fn path_in(r: &RoutingTable, peer: &str) -> Option<VoicePath> {
-    match r.direct_link(peer)? {
-        LinkTarget::Tcp(a) => Some(VoicePath::Udp(a)),
-        LinkTarget::Ble(link) if r.app_of(peer).is_some_and(crate::mesh::understands_ble_voice) => {
+    match r.direct_link(peer) {
+        Some(LinkTarget::Tcp(a)) => Some(VoicePath::Udp(a)),
+        Some(LinkTarget::Ble(link)) if r.app_of(peer).is_some_and(crate::mesh::understands_ble_voice) => {
             Some(VoicePath::Ble(link))
         }
-        _ => None,
+        Some(_) => None,
+        None if r.relay_call(peer) == RelayCall::Ok => {
+            let hops = r.hops_of(peer).unwrap_or(2);
+            match r.next_hop(peer)? {
+                (_, LinkTarget::Tcp(a)) => Some(VoicePath::RelayUdp(a, hops)),
+                (_, LinkTarget::Ble(link)) => Some(VoicePath::RelayBle(link, hops)),
+                _ => None,
+            }
+        }
+        None => None,
+    }
+}
+
+/// A connected leg as the transmitter sees it: peer, session id, audio slot, cipher, when it was
+/// last heard, and whether it sends keepalives.
+type LegSnapshot = (String, u32, usize, Arc<VoiceCipher>, Option<Instant>, bool);
+
+/// The sending side of one leg.
+struct LegTx {
+    peer: String,
+    sid: u32,
+    slot: usize,
+    cipher: Arc<VoiceCipher>,
+    enc: VoiceEncoder,
+    seq: u32,
+    path: Option<VoicePath>,
+    bitrate: i32,
+    last_drop: Option<Instant>,
+    batch: Vec<serde_bytes::ByteBuf>,
+    lost_since: Option<Instant>,
+    last_sent: Instant,
+    keepalive: bool,
+    /// Sent a frame this tick (a pause flushes a half-full batch).
+    sent_now: bool,
+}
+
+impl LegTx {
+    fn slow(&self, inner: &Inner) -> bool {
+        match self.path.and_then(VoicePath::ble_link) {
+            Some(link) => inner.links.ble_slow(link) || self.last_drop.is_some_and(|t| t.elapsed() < SLOW_HOLD),
+            None => false,
+        }
+    }
+
+    /// Encodes, seals and sends one frame of `pcm` on this leg's path.
+    fn send(&mut self, inner: &Inner, udp: &Option<Arc<UdpSocket>>, pcm: &[i16; FRAME_SAMPLES], buf: &mut [u8]) {
+        let Some(path) = self.path else { return };
+        let off = if path.relayed() { RELAY_HEADER } else { 0 };
+        let body = off + VOICE_HEADER;
+        let Some(n) = self.enc.encode(pcm, &mut buf[body..body + MAX_OPUS_BYTES]) else { return };
+        let mut header = [0u8; VOICE_HEADER];
+        header[..4].copy_from_slice(&self.sid.to_be_bytes());
+        header[4..8].copy_from_slice(&self.seq.to_be_bytes());
+        header[8..].copy_from_slice(&self.seq.wrapping_mul(FRAME_SAMPLES as u32).to_be_bytes());
+        let Some(sealed) = self.cipher.seal(&header, self.seq, &mut buf[body..], n) else { return };
+        buf[off..body].copy_from_slice(&header);
+        if off > 0 {
+            let Some(h) = RelayedVoice::header(MAX_VOICE_HOPS, &self.peer, &inner.id) else { return };
+            buf[..RELAY_HEADER].copy_from_slice(&h);
+        }
+        let packet = &buf[..body + sealed];
+        self.seq = self.seq.wrapping_add(1);
+        self.last_sent = Instant::now();
+        self.sent_now = true;
+        match path {
+            VoicePath::Udp(addr) | VoicePath::RelayUdp(addr, _) => {
+                if let Some(u) = udp {
+                    if u.try_send_to(packet, addr).is_ok() {
+                        inner.audio.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            VoicePath::Ble(link) | VoicePath::RelayBle(link, _) => {
+                let slow = self.slow(inner);
+                self.batch.push(serde_bytes::ByteBuf::from(packet.to_vec()));
+                if self.batch.len() >= if slow { 2 } else { 1 }
+                    && !send_voice_frame(inner, link, path.relayed(), &mut self.batch)
+                {
+                    self.last_drop = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    /// A pause (talk button released, mic muted) sends what is left of a pair at once.
+    fn flush(&mut self, inner: &Inner) {
+        if self.batch.is_empty() {
+            return;
+        }
+        match self.path {
+            Some(p @ (VoicePath::Ble(link) | VoicePath::RelayBle(link, _))) => {
+                send_voice_frame(inner, link, p.relayed(), &mut self.batch);
+            }
+            _ => self.batch.clear(),
+        }
     }
 }
 
 /// 20 ms voice transmitter. Only runs while a call is connected.
 ///
-/// Voice follows the route, looked up every 200 ms: UDP while IP reaches the peer, else its
-/// Bluetooth link, so a call carries on when Wi-Fi comes or goes. Over Bluetooth it uses a lower
-/// bitrate, and on a slow link (Long Range, or a voice queue that overflowed) a lower one still
-/// with two packets per frame. With no path at all for CALL_PATH_GRACE the call ends.
-async fn voice_tx_loop(
-    inner: Arc<Inner>,
-    udp: Option<Arc<UdpSocket>>,
-    cipher: Arc<VoiceCipher>,
-    sid: u32,
-    peer: String,
-    ptt_mode: bool,
-) {
-    let Some(mut enc) = VoiceEncoder::new() else {
-        eprintln!("[terralink] opus encoder unavailable");
-        return;
-    };
+/// Voice follows the route of each leg, looked up every 200 ms: UDP while IP reaches the peer,
+/// else its Bluetooth link, else relays, so a call carries on as routes change. Over Bluetooth
+/// and relays it uses a lower bitrate, and on a slow link (Long Range, or a voice queue that
+/// overflowed) a lower one still with two packets per frame. A leg with no path, or (0.7.0+
+/// peers) with nothing heard, for CALL_PATH_GRACE ends.
+///
+/// The host of a group call sends each member its own mix: its microphone plus every other
+/// member's voice.
+async fn voice_tx_loop(inner: Arc<Inner>, udp: Option<Arc<UdpSocket>>, call_id: u64, ptt_mode: bool, host: bool) {
     let mut ticker = interval(Duration::from_millis(20));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut seq: u32 = 0;
-    let mut pcm = [0i16; FRAME_SAMPLES];
-    let mut pkt = [0u8; VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN];
     let mut ticks: u32 = 0;
-    let mut path: Option<VoicePath> = None;
-    let mut lost_since: Option<Instant> = None;
-    let mut last_drop: Option<Instant> = None;
-    let mut bitrate = OPUS_BITRATE;
-    let mut batch: Vec<serde_bytes::ByteBuf> = Vec::new();
+    let mut legs: Vec<LegTx> = Vec::new();
+    let mut realtime: HashSet<u32> = HashSet::new();
+    let mut mic = [0i16; FRAME_SAMPLES];
+    let silence = [0i16; FRAME_SAMPLES];
+    let mut decoded = [[0i16; FRAME_SAMPLES]; MAX_STREAMS];
+    let mut live = [false; MAX_STREAMS];
+    let mut buf = [0u8; RELAY_HEADER + VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN];
     loop {
         ticker.tick().await;
         if ticks.is_multiple_of(PATH_CHECK_TICKS) {
-            let now_path = inner.voice_path(&peer);
-            if now_path != path {
-                if let Some(VoicePath::Ble(old)) = path {
-                    inner.links.set_ble_realtime(old, false);
-                }
-                if let Some(VoicePath::Ble(new)) = now_path {
-                    inner.links.set_ble_realtime(new, true);
-                }
-                batch.clear();
-                path = now_path;
-            }
-            let peer_ip = inner.routes.lock().ok().and_then(|r| r.ip_of(&peer));
-            let transport = inner.transport_label(path);
-            match inner.call.lock() {
-                Ok(mut c) => match c.as_mut().filter(|s| s.session_id == sid) {
-                    Some(s) => {
-                        s.path = path;
-                        s.transport = transport;
-                        if peer_ip.is_some() {
-                            s.peer_ip = peer_ip;
-                        }
-                    }
+            let snapshot: Vec<LegSnapshot> = match inner.call.lock() {
+                Ok(c) => match c.as_ref().filter(|s| s.call_id == call_id) {
+                    Some(s) => s
+                        .connected()
+                        .filter_map(|l| {
+                            Some((l.peer_id.clone(), l.session_id, l.slot as usize, l.cipher.clone()?, l.last_rx, l.keepalive))
+                        })
+                        .collect(),
                     None => return,
                 },
                 Err(_) => return,
+            };
+            legs.retain(|t| snapshot.iter().any(|x| x.1 == t.sid));
+            for (peer, sid, slot, cipher, _, keepalive) in &snapshot {
+                if legs.iter().any(|t| t.sid == *sid) {
+                    continue;
+                }
+                let Some(enc) = VoiceEncoder::new() else {
+                    eprintln!("[terralink] opus encoder unavailable");
+                    continue;
+                };
+                legs.push(LegTx {
+                    peer: peer.clone(),
+                    sid: *sid,
+                    slot: *slot,
+                    cipher: cipher.clone(),
+                    enc,
+                    seq: 0,
+                    path: None,
+                    bitrate: OPUS_BITRATE,
+                    last_drop: None,
+                    batch: Vec::new(),
+                    lost_since: None,
+                    last_sent: Instant::now(),
+                    keepalive: *keepalive,
+                    sent_now: false,
+                });
             }
-            if path.is_some() {
-                lost_since = None;
-            } else if lost_since.get_or_insert_with(Instant::now).elapsed() >= CALL_PATH_GRACE {
+            let mut ended = Vec::new();
+            let mut want_rt = HashSet::new();
+            for t in legs.iter_mut() {
+                let now_path = inner.voice_path(&t.peer);
+                if now_path != t.path {
+                    t.batch.clear();
+                    t.path = now_path;
+                }
+                if let Some(link) = t.path.and_then(VoicePath::ble_link) {
+                    want_rt.insert(link);
+                }
+                let peer_ip = inner.routes.lock().ok().and_then(|r| r.ip_of(&t.peer));
+                let transport = inner.transport_label(t.path);
+                if let Ok(mut c) = inner.call.lock() {
+                    if let Some(l) = c.as_mut().filter(|s| s.call_id == call_id).and_then(|s| s.leg_mut(&t.peer, t.sid)) {
+                        l.path = t.path;
+                        l.transport = transport;
+                        if peer_ip.is_some() {
+                            l.peer_ip = peer_ip;
+                        }
+                    }
+                }
+                let heard = snapshot.iter().find(|x| x.1 == t.sid).and_then(|x| x.4);
+                let silent = t.keepalive && heard.is_some_and(|h| h.elapsed() >= CALL_PATH_GRACE);
+                if t.path.is_some() {
+                    t.lost_since = None;
+                }
+                let no_path = t.path.is_none() && t.lost_since.get_or_insert_with(Instant::now).elapsed() >= CALL_PATH_GRACE;
+                if no_path || silent {
+                    ended.push((t.peer.clone(), t.sid));
+                }
+            }
+            for link in want_rt.difference(&realtime) {
+                inner.links.set_ble_realtime(*link, true);
+            }
+            for link in realtime.difference(&want_rt) {
+                inner.links.set_ble_realtime(*link, false);
+            }
+            realtime = want_rt;
+            for (peer, sid) in ended {
+                legs.retain(|t| t.sid != sid);
                 inner.spawn_secure(peer.clone(), SecurePayload::Signal(CallSignal::End { session_id: sid }));
-                inner.finish_call(Some(sid), CallState::Ended, EndCause::Lost);
+                inner.end_leg(&peer, sid, CallState::Ended, EndCause::Lost);
+            }
+            let alive = inner.call.lock().ok().is_some_and(|c| c.as_ref().is_some_and(|s| s.call_id == call_id));
+            if !alive {
+                for link in &realtime {
+                    inner.links.set_ble_realtime(*link, false);
+                }
                 return;
             }
         }
         ticks = ticks.wrapping_add(1);
-        let slow = match path {
-            Some(VoicePath::Ble(link)) => {
-                inner.links.ble_slow(link) || last_drop.is_some_and(|t| t.elapsed() < SLOW_HOLD)
-            }
-            _ => false,
-        };
-        let want = match path {
-            Some(VoicePath::Ble(_)) if slow => BLE_SLOW_BITRATE,
-            Some(VoicePath::Ble(_)) => BLE_BITRATE,
-            _ => OPUS_BITRATE,
-        };
-        if want != bitrate && enc.set_bitrate(want) {
-            bitrate = want;
-        }
-        while inner.audio.pop_capture_frame(&mut pcm) {
-            if !inner.transmitting(ptt_mode) {
-                continue;
-            }
-            let Some(n) = enc.encode(&pcm, &mut pkt[VOICE_HEADER..VOICE_HEADER + MAX_OPUS_BYTES]) else {
-                continue;
+        for t in legs.iter_mut() {
+            t.sent_now = false;
+            let slow = t.slow(&inner);
+            let want = match t.path {
+                Some(VoicePath::Ble(_) | VoicePath::RelayBle(..)) if slow => BLE_SLOW_BITRATE,
+                Some(VoicePath::Ble(_) | VoicePath::RelayBle(..) | VoicePath::RelayUdp(..)) => BLE_BITRATE,
+                _ => OPUS_BITRATE,
             };
-            let mut header = [0u8; VOICE_HEADER];
-            header[..4].copy_from_slice(&sid.to_be_bytes());
-            header[4..8].copy_from_slice(&seq.to_be_bytes());
-            header[8..].copy_from_slice(&seq.wrapping_mul(FRAME_SAMPLES as u32).to_be_bytes());
-            let Some(sealed) = cipher.seal(&header, seq, &mut pkt[VOICE_HEADER..], n) else { continue };
-            pkt[..VOICE_HEADER].copy_from_slice(&header);
-            let packet = &pkt[..VOICE_HEADER + sealed];
-            seq = seq.wrapping_add(1);
-            match path {
-                Some(VoicePath::Udp(addr)) => {
-                    if let Some(u) = &udp {
-                        if u.send_to(packet, addr).await.is_ok() {
-                            inner.audio.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+            if want != t.bitrate && t.enc.set_bitrate(want) {
+                t.bitrate = want;
+            }
+        }
+        let slots: Vec<usize> = legs.iter().map(|t| t.slot).collect();
+        loop {
+            let have_mic = inner.audio.pop_capture_frame(&mut mic);
+            let mut have_decoded = false;
+            if host {
+                for &slot in &slots {
+                    live[slot] = false;
+                    if inner.audio.pop_decoded(slot, &mut decoded[slot]) {
+                        have_decoded = true;
+                        live[slot] = decoded[slot].iter().any(|s| *s != 0);
+                    }
+                }
+            }
+            if !have_mic && !have_decoded {
+                break;
+            }
+            let talking = have_mic && inner.transmitting(ptt_mode);
+            for t in legs.iter_mut() {
+                let mut pcm = if talking { mic } else { silence };
+                let mut voice = talking;
+                if host {
+                    for &o in slots.iter().filter(|o| **o != t.slot) {
+                        if live[o] {
+                            mix_into(&mut pcm, &decoded[o]);
+                            voice = true;
                         }
                     }
                 }
-                Some(VoicePath::Ble(link)) => {
-                    batch.push(serde_bytes::ByteBuf::from(packet.to_vec()));
-                    if batch.len() >= if slow { 2 } else { 1 } && !send_voice_frame(&inner, link, &mut batch) {
-                        last_drop = Some(Instant::now());
-                    }
+                if voice {
+                    t.send(&inner, &udp, &pcm, &mut buf);
                 }
-                None => {}
             }
         }
-        // A pause (talk button released, mic muted) sends what is left of a pair at once.
-        if !batch.is_empty() && !inner.transmitting(ptt_mode) {
-            match path {
-                Some(VoicePath::Ble(link)) => {
-                    send_voice_frame(&inner, link, &mut batch);
+        let paused = !inner.transmitting(ptt_mode);
+        for t in legs.iter_mut() {
+            if !t.sent_now {
+                if paused {
+                    t.flush(&inner);
                 }
-                _ => batch.clear(),
+                if t.keepalive && t.last_sent.elapsed() >= KEEPALIVE {
+                    t.send(&inner, &udp, &silence, &mut buf);
+                    t.flush(&inner);
+                }
             }
         }
     }
 }
 
-/// Sends the batched voice packets as one `Wire::Voice` frame on a Bluetooth link. False when the
-/// platform's voice queue was full.
-fn send_voice_frame(inner: &Inner, link: u32, batch: &mut Vec<serde_bytes::ByteBuf>) -> bool {
+/// Sends the batched voice packets as one frame on a Bluetooth link: `Wire::Voice`, or
+/// `Wire::VoiceRelay` when they are relayed. False when the platform's voice queue was full.
+fn send_voice_frame(inner: &Inner, link: u32, relayed: bool, batch: &mut Vec<serde_bytes::ByteBuf>) -> bool {
     let count = batch.len() as u64;
-    let Some(frame) = transport::encode_wire(&Wire::Voice(std::mem::take(batch))) else { return false };
+    let packets = std::mem::take(batch);
+    let wire = if relayed { Wire::VoiceRelay(packets) } else { Wire::Voice(packets) };
+    let Some(frame) = transport::encode_wire(&wire) else { return false };
     let ok = inner.links.send_ble_voice(link, &frame);
     if ok {
         inner.audio.stats.tx_packets.fetch_add(count, Ordering::Relaxed);
@@ -3083,7 +4123,8 @@ fn send_voice_frame(inner: &Inner, link: u32, batch: &mut Vec<serde_bytes::ByteB
     ok
 }
 
-/// Receives voice packets over UDP. Sleeps in the kernel when idle (no timers).
+/// Receives voice packets over UDP: for this device's call, or relayed ones to play or pass on.
+/// Sleeps in the kernel when idle (no timers).
 async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
     let mut buf = [0u8; 1500];
     loop {
@@ -3094,7 +4135,16 @@ async fn voice_rx_loop(inner: Arc<Inner>, udp: Arc<UdpSocket>) {
                 continue;
             }
         };
-        inner.on_voice(VoiceFrom::Udp(src.ip()), &mut buf[..n]);
+        // A direct packet is tried first: a session id of an older peer may start with the magic.
+        let first = buf[0];
+        let mut copy = [0u8; RELAY_HEADER + VOICE_HEADER + MAX_OPUS_BYTES + TAG_LEN];
+        let keep = n <= copy.len() && first == RELAY_MAGIC;
+        if keep {
+            copy[..n].copy_from_slice(&buf[..n]);
+        }
+        if !inner.on_voice(VoiceFrom::Udp(src.ip()), &mut buf[..n]) && keep {
+            inner.on_relay(&copy[..n]);
+        }
     }
 }
 

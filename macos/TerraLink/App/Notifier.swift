@@ -32,28 +32,33 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - Posting
 
-    func showMessage(_ m: ChatMessage, channelKey: String) {
+    /// `groupName` is set for a group message: it becomes the title, and the sender leads the body.
+    func showMessage(_ m: ChatMessage, channelKey: String, groupName: String?) {
         let content = UNMutableNotificationContent()
-        let emergency = m.recipientId == nil
-        content.title = emergency ? "Emergency · \(m.senderName)" : m.senderName
+        // Group messages have no recipient either, so they are told apart by their group.
+        let emergency = groupName == nil && m.recipientId == nil
+        content.title = groupName ?? (emergency ? "Emergency · \(m.senderName)" : m.senderName)
         if let call = m.call {
-            content.body = "Missed \(call.mode == .pushToTalk ? "walkie-talkie" : "voice") call"
+            let kind = call.mode == .pushToTalk ? "walkie-talkie" : "voice"
+            content.body = groupName != nil ? "Missed group \(kind) call from \(m.senderName)" : "Missed \(kind) call"
         } else {
             // The location line shows as "📍 Location"; the message itself keeps the coordinates.
-            content.body = locationPreview(text: m.text)
+            let text = locationPreview(text: m.text)
+            content.body = groupName != nil ? "\(m.senderName): \(text)" : text
         }
         content.sound = .default
         content.threadIdentifier = channelKey
         content.userInfo = [ID.channelKey: channelKey]
-        // Replying is only possible in direct conversations.
+        // Replying is possible in direct and group conversations.
         if !emergency && m.call == nil { content.categoryIdentifier = ID.messageCategory }
         center.add(UNNotificationRequest(identifier: m.messageId, content: content, trigger: nil))
     }
 
     /// Shows the floating incoming-call panel (system notifications cannot have red/green buttons).
-    func showIncomingCall(from name: String, mode: CallMode) {
+    /// For a group call `name` is "<group> · <host>".
+    func showIncomingCall(from name: String, mode: CallMode, group: Bool) {
         callPanel.show(
-            name: name, mode: mode,
+            name: name, mode: mode, group: group,
             onDecline: { [weak self] in
                 self?.callPanel.hide()
                 self?.model?.declineIncoming()
@@ -139,7 +144,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         default:
             NSApp.activate(ignoringOtherApps: true)
             if let channel {
-                model.selection = channel == Channel.emergency.key ? .emergency : .peer(channel)
+                model.selection = Channel(key: channel)
             }
         }
     }

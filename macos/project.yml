@@ -34,8 +34,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: my.rfhn.app.terralink
         PRODUCT_NAME: TerraLink
-        MARKETING_VERSION: "0.6.0"
-        CURRENT_PROJECT_VERSION: "17"
+        MARKETING_VERSION: "0.7.0"
+        CURRENT_PROJECT_VERSION: "18"
         INFOPLIST_FILE: TerraLink/Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_ENTITLEMENTS: TerraLink/Resources/TerraLink.entitlements

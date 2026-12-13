@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    CallMode, CallState, ChatMessage, DeliveryStatus, Node, NodeConfig, NodeEventHandler, PeerInfo, SoundMode,
+    CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, Node, NodeConfig, NodeEventHandler, PeerInfo, SoundMode,
     FRAME_SAMPLES, SAMPLE_RATE,
 };
 
@@ -90,8 +90,22 @@ impl NodeEventHandler for CliHandler {
         println!("\n[status] {} {mark} {:?}", short(&id), status);
         prompt();
     }
-    fn on_call_state_changed(&self, peer: String, state: CallState, mode: CallMode) {
-        println!("\n[CALL] {} -> {:?} ({:?})", short(&peer), state, mode);
+    fn on_call_participants(&self, participants: Vec<String>) {
+        let names: Vec<&str> = participants.iter().map(|p| short(p)).collect();
+        println!("\n[CALL] in the call: {}", names.join(", "));
+        prompt();
+    }
+    fn on_group_updated(&self, group: GroupInfo) {
+        println!("\n[group] {} ({}) · {} members", group.name, short(&group.group_id), group.members.len());
+        prompt();
+    }
+    fn on_group_removed(&self, group_id: String) {
+        println!("\n[group] left {}", short(&group_id));
+        prompt();
+    }
+    fn on_call_state_changed(&self, peer: String, state: CallState, mode: CallMode, group_id: Option<String>) {
+        let group = group_id.map(|g| format!(" group {}", short(&g))).unwrap_or_default();
+        println!("\n[CALL] {} -> {:?} ({:?}){group}", short(&peer), state, mode);
         match state {
             CallState::Connected => self.in_call.store(true, Ordering::SeqCst),
             CallState::Ended | CallState::Rejected => self.in_call.store(false, Ordering::SeqCst),

@@ -25,14 +25,20 @@ struct CallView: View {
             Circle()
                 .fill(tint.opacity(0.16))
                 .frame(width: 88, height: 88)
-                .overlay(
-                    Image(systemName: isPtt ? "dot.radiowaves.left.and.right" : "phone.fill")
-                        .font(.system(size: 36))
-                        .foregroundColor(tint)
-                )
+                .overlay {
+                    if call.groupId != nil {
+                        GroupFigure(color: tint).frame(width: 88, height: 88)
+                    } else {
+                        PersonFigure(color: tint).frame(width: 88, height: 88)
+                    }
+                }
             VStack(spacing: 4) {
-                Text(model.peerName(call.peerId)).font(.title2.bold())
+                Text(title(call)).font(.title2.bold()).lineLimit(1)
                 Text(stateText(call)).foregroundColor(.secondary)
+            }
+
+            if call.groupId != nil && !participants.isEmpty {
+                participantList
             }
 
             if call.state == .connected {
@@ -77,13 +83,67 @@ struct CallView: View {
     }
 
     private var pttHint: String {
-        if model.remoteTalking { return "\(model.peerName(model.call?.peerId ?? "")) is talking…" }
+        // Several can hold the button at once in a group; name the first who started.
+        if let id = talkers.first { return "\(model.peerName(id)) is talking…" }
         if model.pttActive { return "Transmitting…" }
         return "Hold the button below or the Space bar to talk"
     }
 
+    /// Others talking now, in participant order (a 1:1 call has only the other device).
+    private var talkers: [String] {
+        let order = participants
+        return model.talking.sorted { (order.firstIndex(of: $0) ?? .max, $0) < (order.firstIndex(of: $1) ?? .max, $1) }
+    }
+
+    /// Who is in the group call: from the core's callback, else from the latest stats.
+    private var participants: [String] {
+        model.callParticipants.isEmpty ? (model.stats?.participants ?? []) : model.callParticipants
+    }
+
+    /// The group's name for a group call ("<group> · <host>" while it rings here), else the peer's.
+    private func title(_ call: ActiveCall) -> String {
+        guard let gid = call.groupId else { return model.peerName(call.peerId) }
+        return call.state == .ringingIncoming ? model.callerTitle(call) : model.groupName(gid)
+    }
+
+    /// The group call's participants, the host first, with who is talking.
+    private var participantList: some View {
+        let me = model.identity?.peerId
+        let host = participants.first
+        return VStack(spacing: 0) {
+            ForEach(participants, id: \.self) { id in
+                let speaking = id == me ? model.pttActive : model.talking.contains(id)
+                HStack(spacing: 8) {
+                    Image(systemName: speaking ? "waveform" : "person.fill")
+                        .foregroundColor(speaking ? .green : .secondary)
+                        .frame(width: 18)
+                    Text(model.personName(id)).fontWeight(speaking ? .semibold : .regular).lineLimit(1)
+                    if id == host {
+                        Text("Host")
+                            .modifier(BadgeText())
+                            .background(Color.secondary.opacity(0.18))
+                            .foregroundColor(.secondary)
+                            .clipShape(Capsule())
+                    }
+                    Spacer()
+                    if speaking {
+                        Text("Talking").font(.caption).foregroundColor(.green)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.vertical, 4)
+        .background(Color.secondary.opacity(0.1))
+        .cornerRadius(8)
+    }
+
     private func stateText(_ call: ActiveCall) -> String {
-        let kind = call.mode == .pushToTalk ? "Walkie-talkie" : "Voice call"
+        let kind = call.groupId != nil
+            ? (call.mode == .pushToTalk ? "Group walkie-talkie" : "Group call")
+            : (call.mode == .pushToTalk ? "Walkie-talkie" : "Voice call")
         switch call.state {
         case .ringingIncoming: return "Incoming \(kind.lowercased())…"
         case .ringingOutgoing: return "Connecting… (\(kind.lowercased()))"

@@ -55,7 +55,7 @@ fn status_from_i64(v: i64) -> DeliveryStatus {
 }
 
 const SELECT_COLS: &str = "message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, \
-     is_outgoing, status, call_mode, call_outcome, call_secs, is_request";
+     is_outgoing, status, call_mode, call_outcome, call_secs, is_request, group_id";
 
 fn mode_to_i64(m: CallMode) -> i64 {
     match m {
@@ -225,6 +225,41 @@ impl MessageStore {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN retried_at INTEGER NOT NULL DEFAULT 0;")
                 .map_err(err)?;
         }
+        // v9 migration (0.7.0): group chats. A group message has no recipient and a group id.
+        let has_group: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'group_id'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_group {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN group_id TEXT;").map_err(err)?;
+        }
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_messages_group_time
+                ON messages (group_id, timestamp_epoch DESC) WHERE group_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS groups (
+                group_id   TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                admin      TEXT NOT NULL,
+                epoch      INTEGER NOT NULL,
+                version    INTEGER NOT NULL DEFAULT 1,
+                key        BLOB NOT NULL,
+                prev_epoch INTEGER,
+                prev_key   BLOB,
+                rotated_at INTEGER NOT NULL DEFAULT 0,
+                created    INTEGER NOT NULL,
+                left_group INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS group_members (
+                group_id    TEXT NOT NULL,
+                peer_id     TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                acked_epoch INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (group_id, peer_id)
+            );
+            ",
+        )
+        .map_err(err)?;
         // v6 migration: last known battery and ring status of each known peer.
         let has_battery: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'battery'")
@@ -254,8 +289,8 @@ impl MessageStore {
             .execute(
                 "INSERT OR IGNORE INTO messages
                  (message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, is_outgoing, status,
-                  call_mode, call_outcome, call_secs, is_request, seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  call_mode, call_outcome, call_secs, is_request, seen, group_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     msg.message_id,
                     msg.sender_id,
@@ -271,6 +306,7 @@ impl MessageStore {
                     msg.call.map(|c| c.duration_secs as i64),
                     msg.is_request as i64,
                     !counts_as_unread(msg) as i64,
+                    msg.group_id,
                 ],
             )
             .map_err(|_| TerraLinkError::StorageFailure)?;
@@ -665,13 +701,18 @@ impl MessageStore {
     pub fn unread_counts(&self) -> Vec<crate::UnreadCount> {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT CASE WHEN recipient_id IS NULL THEN NULL ELSE sender_id END AS channel, COUNT(*)
-             FROM messages WHERE is_outgoing = 0 AND seen = 0 GROUP BY channel",
+            "SELECT CASE WHEN group_id IS NOT NULL OR recipient_id IS NULL THEN NULL ELSE sender_id END AS peer,
+                    group_id, COUNT(*)
+             FROM messages WHERE is_outgoing = 0 AND seen = 0 GROUP BY peer, group_id",
         ) else {
             return Vec::new();
         };
         stmt.query_map([], |r| {
-            Ok(crate::UnreadCount { peer_id: r.get(0)?, count: r.get::<_, i64>(1)?.max(0) as u32 })
+            Ok(crate::UnreadCount {
+                peer_id: r.get(0)?,
+                count: r.get::<_, i64>(2)?.max(0) as u32,
+                group_id: r.get(1)?,
+            })
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
@@ -689,11 +730,131 @@ impl MessageStore {
                 params![p, receipts],
             ),
             None => conn.execute(
-                "UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 0 AND recipient_id IS NULL",
+                "UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 0 AND recipient_id IS NULL AND group_id IS NULL",
                 [],
             ),
         };
         n.map(|n| n > 0).unwrap_or(false)
+    }
+
+    /// Marks a group's incoming messages seen. True when any were unseen.
+    pub fn mark_group_seen(&self, group_id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 0 AND group_id = ?1",
+            params![group_id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// A group's messages, oldest first: the last `limit`, or the `limit` before `before_id`.
+    pub fn group_history(&self, group_id: &str, before_id: Option<&str>, limit: u32) -> Vec<ChatMessage> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let limit = limit.clamp(1, 2000);
+        let cond = if before_id.is_some() {
+            "AND (timestamp_epoch, rowid) < (SELECT timestamp_epoch, rowid FROM messages WHERE message_id = ?3)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM messages WHERE group_id = ?1 {cond}
+             ORDER BY timestamp_epoch DESC, rowid DESC LIMIT ?2"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else { return Vec::new() };
+        let rows = match before_id {
+            Some(b) => stmt.query_map(params![group_id, limit, b], row_to_message),
+            None => stmt.query_map(params![group_id, limit], row_to_message),
+        };
+        let mut out: Vec<ChatMessage> = rows.map(|r| r.flatten().collect()).unwrap_or_default();
+        out.reverse();
+        out
+    }
+
+    // ---- groups -------------------------------------------------------------
+
+    /// Saves a group and its members (replacing what was stored).
+    pub fn save_group(&self, g: &crate::groups::Group) -> bool {
+        let Ok(mut conn) = self.conn.lock() else { return false };
+        let Ok(tx) = conn.transaction() else { return false };
+        let ok = tx
+            .execute(
+                "INSERT INTO groups (group_id, name, admin, epoch, key, prev_epoch, prev_key, rotated_at, created, left_group, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(group_id) DO UPDATE SET name = ?2, admin = ?3, epoch = ?4, key = ?5, prev_epoch = ?6,
+                   prev_key = ?7, rotated_at = ?8, left_group = ?10, version = ?11",
+                params![
+                    g.id,
+                    g.name,
+                    g.admin,
+                    g.epoch as i64,
+                    &g.key[..],
+                    g.prev.map(|p| p.0 as i64),
+                    g.prev.as_ref().map(|p| p.1.to_vec()),
+                    g.rotated_at as i64,
+                    g.created as i64,
+                    g.left as i64,
+                    g.version as i64,
+                ],
+            )
+            .is_ok()
+            && tx.execute("DELETE FROM group_members WHERE group_id = ?1", params![g.id]).is_ok()
+            && g.members.iter().all(|m| {
+                tx.execute(
+                    "INSERT INTO group_members (group_id, peer_id, name, acked_epoch) VALUES (?1, ?2, ?3, ?4)",
+                    params![g.id, m.id, m.name, m.acked as i64],
+                )
+                .is_ok()
+            });
+        ok && tx.commit().is_ok()
+    }
+
+    /// Every group this device is or was in.
+    pub fn load_groups(&self) -> Vec<crate::groups::Group> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT group_id, name, admin, epoch, key, prev_epoch, prev_key, rotated_at, created, left_group, version FROM groups",
+        ) else {
+            return Vec::new();
+        };
+        let mut groups: Vec<crate::groups::Group> = stmt
+            .query_map([], |r| {
+                let key: Vec<u8> = r.get(4)?;
+                let prev_key: Option<Vec<u8>> = r.get(6)?;
+                let prev = match (r.get::<_, Option<i64>>(5)?, prev_key.and_then(|k| <[u8; 32]>::try_from(k).ok())) {
+                    (Some(e), Some(k)) => Some((e as u32, k)),
+                    _ => None,
+                };
+                Ok(crate::groups::Group {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    admin: r.get(2)?,
+                    epoch: r.get::<_, i64>(3)? as u32,
+                    version: r.get::<_, i64>(10)? as u32,
+                    key: <[u8; 32]>::try_from(key).unwrap_or([0; 32]),
+                    prev,
+                    rotated_at: r.get::<_, i64>(7)? as u64,
+                    created: r.get::<_, i64>(8)? as u64,
+                    left: r.get::<_, i64>(9)? != 0,
+                    members: Vec::new(),
+                })
+            })
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        let Ok(mut mstmt) =
+            conn.prepare("SELECT peer_id, name, acked_epoch FROM group_members WHERE group_id = ?1 ORDER BY rowid")
+        else {
+            return groups;
+        };
+        for g in groups.iter_mut() {
+            g.members = mstmt
+                .query_map(params![g.id], |r| {
+                    Ok(crate::groups::Member { id: r.get(0)?, name: r.get(1)?, acked: r.get::<_, i64>(2)? as u32 })
+                })
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+        groups
     }
 
     /// Direct messages from `peer` that were seen and whose read receipt is still to be sent.
@@ -796,7 +957,7 @@ impl MessageStore {
                 "((recipient_id = :peer AND is_outgoing = 1)
                   OR (sender_id = :peer AND recipient_id IS NOT NULL AND is_outgoing = 0))"
             }
-            None => "recipient_id IS NULL",
+            None => "recipient_id IS NULL AND group_id IS NULL",
         };
         let sql = format!("SELECT {SELECT_COLS} FROM messages WHERE {channel} AND {cond} ORDER BY {order} LIMIT :limit");
         let Ok(mut stmt) = conn.prepare(&sql) else { return Vec::new() };
@@ -836,7 +997,7 @@ impl MessageStore {
             ),
             None => collect(
                 conn.prepare(&format!(
-                    "SELECT {SELECT_COLS} FROM messages WHERE recipient_id IS NULL
+                    "SELECT {SELECT_COLS} FROM messages WHERE recipient_id IS NULL AND group_id IS NULL
                      ORDER BY timestamp_epoch DESC, rowid DESC LIMIT ?1"
                 )),
                 &[&limit],
@@ -874,6 +1035,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
             _ => None,
         },
         is_request: row.get::<_, i64>(12)? != 0,
+        group_id: row.get(13)?,
     })
 }
 
@@ -894,6 +1056,7 @@ mod tests {
             status,
             call: None,
             is_request: false,
+            group_id: None,
         }
     }
 
@@ -968,7 +1131,36 @@ mod tests {
             status: DeliveryStatus::Delivered,
             call: None,
             is_request: false,
+            group_id: None,
         }
+    }
+
+    #[test]
+    fn groups_are_saved_and_their_messages_kept_apart() {
+        let s = MessageStore::in_memory();
+        let bob = "b".repeat(32);
+        let mut g = crate::groups::Group::create("Team", &"a".repeat(32), "Me", &[(bob.clone(), "Bob".into())], 100);
+        g.rotate(200);
+        assert!(s.save_group(&g));
+        let loaded = s.load_groups();
+        assert_eq!(loaded.len(), 1);
+        let l = &loaded[0];
+        assert_eq!((l.id.as_str(), l.name.as_str(), l.epoch, l.version), (g.id.as_str(), "Team", g.epoch, g.version));
+        assert_eq!((l.key, l.prev, l.members.len()), (g.key, g.prev, 2));
+
+        let mut in_group = incoming("g1", "bob", false, 10, "hi team");
+        in_group.group_id = Some(g.id.clone());
+        s.insert_message(&in_group).unwrap();
+        s.insert_message(&incoming("e1", "bob", false, 11, "emergency")).unwrap();
+        let history = s.group_history(&g.id, None, 50);
+        assert_eq!(history.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["g1"]);
+        assert_eq!(history[0].group_id.as_deref(), Some(g.id.as_str()));
+        let counts = s.unread_counts();
+        assert!(counts.iter().any(|c| c.group_id.as_deref() == Some(g.id.as_str()) && c.count == 1));
+        assert!(counts.iter().any(|c| c.group_id.is_none() && c.peer_id.is_none() && c.count == 1));
+        s.mark_group_seen(&g.id);
+        assert!(!s.unread_counts().iter().any(|c| c.group_id.is_some()));
+        assert!(s.unread_counts().iter().any(|c| c.peer_id.is_none() && c.count == 1));
     }
 
     #[test]
@@ -984,7 +1176,7 @@ mod tests {
         s.insert_message(&incoming("b1", "eve", false, 5, "EMERGENCY")).unwrap();
         let mut counts = s.unread_counts();
         counts.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-        let unread = |peer: Option<&str>, count| crate::UnreadCount { peer_id: peer.map(Into::into), count };
+        let unread = |peer: Option<&str>, count| crate::UnreadCount { peer_id: peer.map(Into::into), count, group_id: None };
         assert_eq!(counts, vec![unread(None, 1), unread(Some("bob"), 2)]);
 
         // Seen with receipts on: the message (not the call record) waits for its receipt.

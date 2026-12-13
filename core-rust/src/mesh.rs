@@ -74,6 +74,78 @@ pub enum Wire {
     /// the 12-byte header, the sealed Opus frame and its tag. One per frame normally, two on a
     /// slow link. Sent only to builds from 0.6.0 (`understands_ble_voice`).
     Voice(Vec<serde_bytes::ByteBuf>),
+    /// Voice packets on their way to a peer further away (see `RelayedVoice`): relays pass them
+    /// on without opening them. Sent only to builds from 0.7.0 (`understands_groups`).
+    VoiceRelay(Vec<serde_bytes::ByteBuf>),
+}
+
+/// Whether a call to a peer reached through relays can work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RelayCall {
+    /// Up to `MAX_VOICE_HOPS` away over Wi-Fi and Bluetooth, every device on 0.7.0+.
+    Ok,
+    /// More than `MAX_VOICE_HOPS` hops away.
+    TooFar,
+    /// The peer, or a relay on the way, runs a build before 0.7.0.
+    NeedsUpdate,
+    /// Not relayed, or the route crosses LoRa.
+    #[default]
+    No,
+}
+
+/// A relayed voice packet: `[RELAY_MAGIC][ttl][dst 16 bytes][src 16 bytes]` and then the
+/// ordinary voice packet, still sealed end to end. Over IP it travels as one UDP datagram.
+pub const RELAY_MAGIC: u8 = 0xF7;
+pub const RELAY_HEADER: usize = 2 + 16 + 16;
+/// Calls reach peers at most this many hops away.
+pub const MAX_VOICE_HOPS: u8 = 3;
+
+/// The parts of a relayed voice packet.
+pub struct RelayedVoice<'a> {
+    pub ttl: u8,
+    pub dst: String,
+    pub src: String,
+    pub packet: &'a [u8],
+}
+
+impl<'a> RelayedVoice<'a> {
+    pub fn parse(buf: &'a [u8]) -> Option<Self> {
+        if buf.len() <= RELAY_HEADER || buf[0] != RELAY_MAGIC {
+            return None;
+        }
+        Some(Self {
+            ttl: buf[1],
+            dst: hex16(&buf[2..18]),
+            src: hex16(&buf[18..34]),
+            packet: &buf[RELAY_HEADER..],
+        })
+    }
+
+    /// The relay header for a packet from `src` to `dst` (both valid PeerIDs).
+    pub fn header(ttl: u8, dst: &str, src: &str) -> Option<[u8; RELAY_HEADER]> {
+        let mut h = [0u8; RELAY_HEADER];
+        h[0] = RELAY_MAGIC;
+        h[1] = ttl;
+        h[2..18].copy_from_slice(&unhex16(dst)?);
+        h[18..34].copy_from_slice(&unhex16(src)?);
+        Some(h)
+    }
+}
+
+fn hex16(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The 16 bytes of a PeerID or group id (32 lowercase hex digits).
+pub fn unhex16(s: &str) -> Option<[u8; 16]> {
+    if !valid_peer_id(s) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -199,6 +271,63 @@ pub enum Body {
         #[serde(default)]
         status: Option<PeerStatus>,
     },
+    /// A group message, sealed with the group's key and flooded like a broadcast (0.7.0+;
+    /// never sent to older neighbours, which would close the link).
+    Group(GroupEnvelope),
+}
+
+/// `Body::Group`: only members holding the key for `epoch` can open `sealed`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GroupEnvelope {
+    pub group_id: String,
+    pub epoch: u32,
+    #[serde(with = "serde_bytes")]
+    pub nonce: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub sealed: Vec<u8>,
+}
+
+/// What a `GroupEnvelope` carries: a message signed by its sender's identity key.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GroupMsg {
+    pub message_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub ts: u64,
+    #[serde(with = "serde_bytes")]
+    pub ed_pub: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub sig: Vec<u8>,
+}
+
+/// A group member as the admin lists it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberWire {
+    pub id: String,
+    pub name: String,
+}
+
+/// Group membership and keys, sent pairwise inside Noise sessions (`SecurePayload::Group`).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum GroupControl {
+    /// From the admin: the group as it is now, with the key for `epoch`.
+    Update {
+        group_id: String,
+        name: String,
+        admin: String,
+        epoch: u32,
+        /// Goes up with every change; members confirm it with `Ack`.
+        version: u32,
+        #[serde(with = "serde_bytes")]
+        key: Vec<u8>,
+        members: Vec<GroupMemberWire>,
+    },
+    /// A member has the group as of `version`.
+    Ack { group_id: String, version: u32 },
+    /// A member leaves (sent to the admin).
+    Leave { group_id: String },
+    /// The admin removed this member, or deleted the group.
+    Removed { group_id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -311,6 +440,14 @@ pub fn understands_ble_voice(app: &str) -> bool {
     app_at_least(app, V0_6_0)
 }
 
+/// From 0.7.0: group chats (`Body::Group`, `SecurePayload::Group`), group calls, and calls
+/// relayed over several hops (`Wire::VoiceRelay`).
+const V0_7_0: (u32, u32, u32) = (0, 7, 0);
+
+pub fn understands_groups(app: &str) -> bool {
+    app_at_least(app, V0_7_0)
+}
+
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BatchedChat {
@@ -345,6 +482,8 @@ pub enum SecurePayload {
     Read {
         message_ids: Vec<String>,
     },
+    /// Group membership and keys (0.7.0+).
+    Group(GroupControl),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -362,6 +501,18 @@ pub enum CallSignal {
     PttStop { session_id: u32 },
     /// The callee is ringing (sent from 0.5.2). Older builds can't decode it and drop it.
     Ringing { session_id: u32 },
+    /// An invitation to the host's call with `group_id` (0.7.0+): like `Invite` otherwise.
+    GroupInvite {
+        session_id: u32,
+        #[serde(with = "serde_bytes")]
+        salt: Vec<u8>,
+        ptt: bool,
+        group_id: String,
+    },
+    /// From the host of a group call: who is in it now, host first.
+    Roster { session_id: u32, members: Vec<String> },
+    /// From the host of a group call: `peer_id` started or stopped talking (walkie-talkie).
+    Talking { session_id: u32, peer_id: String, talking: bool },
 }
 
 pub fn valid_peer_id(id: &str) -> bool {
@@ -692,6 +843,44 @@ impl RoutingTable {
         self.peers.get(id).and_then(|e| e.ble)
     }
 
+    /// Hops to `id` (1 = direct neighbour).
+    pub fn hops_of(&self, id: &str) -> Option<u8> {
+        self.peers.get(id).map(|e| e.hops)
+    }
+
+    /// Whether a call to routed peer `id` can be relayed (see `RelayCall`).
+    pub fn relay_call(&self, id: &str) -> RelayCall {
+        let now = Instant::now();
+        let Some(e) = self.peers.get(id) else { return RelayCall::No };
+        let Some(via) = e.via.as_deref() else { return RelayCall::No };
+        if self.slow_entry(e, now) {
+            return RelayCall::No;
+        }
+        if e.hops > MAX_VOICE_HOPS {
+            return RelayCall::TooFar;
+        }
+        let Some(hop) = self.peers.get(via) else { return RelayCall::No };
+        if !matches!(self.link_of(hop, now), Some(LinkTarget::Tcp(_) | LinkTarget::Ble(_))) {
+            return RelayCall::No;
+        }
+        if !understands_groups(&e.meta.app) || !understands_groups(&hop.meta.app) {
+            return RelayCall::NeedsUpdate;
+        }
+        // Every relay we know of on the way must pass voice on too.
+        let mut cur = e.parent.clone();
+        for _ in 0..MAX_HOPS {
+            let Some(p) = cur.as_deref().filter(|p| !p.is_empty()).and_then(|p| self.peers.get(p)) else { break };
+            if !understands_groups(&p.meta.app) {
+                return RelayCall::NeedsUpdate;
+            }
+            if p.via.is_none() {
+                break;
+            }
+            cur = p.parent.clone();
+        }
+        RelayCall::Ok
+    }
+
     /// True when the platform should open a Bluetooth link to the device whose advert carries
     /// `prefix`: no direct neighbour with that id prefix has working IP or a Bluetooth link.
     pub fn ble_wanted(&self, prefix: &str) -> bool {
@@ -754,7 +943,7 @@ impl RoutingTable {
             signal_bars,
             status: Default::default(),
         };
-        info.status = crate::labels::peer_status(&info);
+        info.status = crate::labels::peer_status_with(&info, self.relay_call(id));
         Some(info)
     }
 

@@ -1,7 +1,7 @@
 // A stand-in for the Rust shell when the UI runs in a browser: sample peers, messages and calls,
 // enough to preview every screen. Not part of the Windows app's behaviour.
 
-import type { CallMode, KnownPeer, LoraState, Message, PeerInfo, PeerStatus, PinnedSite, Release } from './types'
+import type { CallMode, GroupInfo, KnownPeer, LoraState, Message, PeerInfo, PeerStatus, PinnedSite, Release } from './types'
 import { EMERGENCY } from './types'
 
 type Handler = (payload: any) => void
@@ -61,8 +61,8 @@ const peers: PeerInfo[] = [
   peer({
     peerId: 'd9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4', displayName: 'Siti', hopCount: 2, linkKind: 'relayed', signalBars: 2,
     status: status({
-      route: 'mesh', isDirect: false, canCall: false, callHint: 'Calls need a direct link', subtitle: '2 hops via Aina’s Pixel',
-      chatDetail: '2 hops away', routeLabel: '2 hops via Aina’s Pixel', routeQuality: 'Fair · 2 hops', distanceLabel: '2 hops · out of direct range',
+      route: 'mesh', isDirect: false, canCall: true, callHint: 'Call', subtitle: '2 hops via Aina’s Pixel',
+      chatDetail: '2 hops away', routeLabel: 'Via mesh · 2 hops · calls work', routeQuality: 'Fair · 2 hops', distanceLabel: '2 hops · out of direct range',
       signalLabel: 'Relayed',
     }),
   }),
@@ -76,6 +76,18 @@ const peers: PeerInfo[] = [
 ]
 
 const known: KnownPeer[] = [
+  {
+    peerId: peers[0].peerId, displayName: peers[0].displayName, lastIp: '192.168.1.23', lastPort: 45001,
+    firstSeenEpoch: now() - 86400 * 3, lastSeenEpoch: now(), connectionCount: 5, isTrusted: true,
+    isBlocked: false, hasRequest: false, batteryPercent: 62, batteryCharging: false, soundMode: 'sound',
+    volumePercent: 70, lastSeenLabel: 'just now',
+  },
+  {
+    peerId: peers[2].peerId, displayName: 'Siti', lastIp: '', lastPort: 0,
+    firstSeenEpoch: now() - 86400, lastSeenEpoch: now(), connectionCount: 2, isTrusted: true,
+    isBlocked: false, hasRequest: false, batteryPercent: 255, batteryCharging: false, soundMode: 'sound',
+    volumePercent: 70, lastSeenLabel: 'just now',
+  },
   {
     peerId: 'f0e1d2c3b4a5968778695a4b3c2d1e0f', displayName: 'Zul', lastIp: '192.168.1.40', lastPort: 45001,
     firstSeenEpoch: now() - 86400 * 9, lastSeenEpoch: now() - 3 * 3600, connectionCount: 6, isTrusted: true,
@@ -93,8 +105,8 @@ const known: KnownPeer[] = [
 function msg(m: Partial<Message>): Message {
   return {
     messageId: crypto.randomUUID(), senderId: me.peerId, senderName: me.displayName, recipientId: null, text: '',
-    timestampEpoch: now(), hops: 0, isOutgoing: true, status: 'sent', call: null, isRequest: false, body: '',
-    location: null, ...m,
+    timestampEpoch: now(), hops: 0, isOutgoing: true, status: 'sent', call: null, isRequest: false, groupId: null,
+    body: '', location: null, ...m,
   }
 }
 
@@ -116,7 +128,37 @@ const history: Record<string, Message[]> = {
     msg({ recipientId: aina.peerId, timestampEpoch: now() - 60, body: 'Is the road by the river open?', status: 'sent' }),
   ],
 }
-history[EMERGENCY].concat(history[aina.peerId]).forEach((m) => (m.text = m.body))
+
+// Two groups: one this PC made (admin), one Aina made.
+const member = (p: { peerId: string; displayName: string }, reachable = true) =>
+  ({ peerId: p.peerId, displayName: p.displayName, isMe: p.peerId === me.peerId, isReachable: reachable, canCall: reachable })
+const groups: GroupInfo[] = [
+  {
+    groupId: '7c1e5a90d2b84f63a0e9c4d71b2f8e05', name: 'Relief team', adminId: me.peerId, isAdmin: true,
+    members: [member(me), member(aina), member(peers[2]), member(known[2], false)], left: false, canCall: true,
+  },
+  {
+    groupId: '2b9d0e7f4a6c41d8b3e5f1a2c9d07e46', name: 'Kampung watch', adminId: aina.peerId, isAdmin: false,
+    members: [member(aina), member(me), member(peers[2])], left: false, canCall: true,
+  },
+]
+const relief = groups[0].groupId
+const watch = groups[1].groupId
+history[relief] = [
+  msg({ groupId: relief, timestampEpoch: now() - 3000, body: 'Team: meet at the school hall at 5.' }),
+  msg({ groupId: relief, senderId: aina.peerId, senderName: aina.displayName, isOutgoing: false, hops: 1, timestampEpoch: now() - 2700, body: 'Bringing the generator fuel.' }),
+  msg({ groupId: relief, timestampEpoch: now() - 2400, call: { mode: 'pushToTalk', outcome: 'completed', durationSecs: 96 } }),
+  msg({ groupId: relief, senderId: peers[2].peerId, senderName: 'Siti', isOutgoing: false, hops: 2, timestampEpoch: now() - 300, body: 'Road by the river is closed, take the hill road.' }),
+]
+history[watch] = [
+  msg({ groupId: watch, senderId: aina.peerId, senderName: aina.displayName, isOutgoing: false, hops: 1, timestampEpoch: now() - 7200, body: 'Night patrol starts at 10.' }),
+]
+Object.values(history).flat().forEach((m) => (m.text = m.body))
+const group = (id: string) => groups.find((g) => g.groupId === id)
+const updated = (g: GroupInfo) => {
+  setTimeout(() => emit('group', g), 20)
+  return g
+}
 
 // Phase 2 sample state: one pinned site, a LoRa radio to find, and a newer release.
 const pinned: PinnedSite[] = [
@@ -148,7 +190,8 @@ function diagnostics() {
 }
 
 const key = (id: string | null) => id ?? EMERGENCY
-let call: { peerId: string; mode: CallMode; since: number } | null = null
+let call: { peerId: string; mode: CallMode; since: number; groupId: string | null } | null = null
+let participants: string[] = []
 
 export function invoke(cmd: string, a: any): unknown {
   switch (cmd) {
@@ -169,7 +212,10 @@ export function invoke(cmd: string, a: any): unknown {
     case 'accent_color':
       return null
     case 'unread_counts':
-      return [{ peerId: null, count: 2 }, { peerId: peers[1].peerId, count: 3 }, { peerId: known[1].peerId, count: 1 }]
+      return [
+        { peerId: null, count: 2, groupId: null }, { peerId: peers[1].peerId, count: 3, groupId: null },
+        { peerId: known[3].peerId, count: 1, groupId: null }, { peerId: null, count: 1, groupId: relief },
+      ]
     case 'history':
       return history[key(a.peerId)] ?? []
     case 'history_before':
@@ -187,6 +233,75 @@ export function invoke(cmd: string, a: any): unknown {
         setTimeout(() => emit('status', { messageId: m.messageId, status: 'delivered' }), 1500)
       }
       return m.messageId
+    }
+    case 'list_groups':
+      return groups
+    case 'get_group':
+      return group(a.groupId) ?? null
+    case 'create_group': {
+      const g: GroupInfo = {
+        groupId: crypto.randomUUID().replaceAll('-', ''), name: a.name, adminId: me.peerId, isAdmin: true,
+        members: [member(me), ...a.memberIds.map((id: string) => member({ peerId: id, displayName: known.find((k) => k.peerId === id)?.displayName ?? id }))],
+        left: false, canCall: true,
+      }
+      groups.unshift(g)
+      return updated(g)
+    }
+    case 'add_group_members': {
+      const g = group(a.groupId)!
+      for (const id of a.memberIds) g.members.push(member({ peerId: id, displayName: known.find((k) => k.peerId === id)?.displayName ?? id }))
+      return updated(g)
+    }
+    case 'remove_group_member': {
+      const g = group(a.groupId)!
+      g.members = g.members.filter((m) => m.peerId !== a.peerId)
+      return updated(g)
+    }
+    case 'rename_group': {
+      const g = group(a.groupId)!
+      g.name = a.name
+      return updated(g)
+    }
+    case 'leave_group': {
+      const g = group(a.groupId)!
+      if (!g.isAdmin) g.members = g.members.filter((m) => !m.isMe)
+      g.left = true
+      g.canCall = false
+      setTimeout(() => emit('group-removed', g.groupId), 20)
+      return null
+    }
+    case 'send_group_message': {
+      const m = msg({ groupId: a.groupId, body: a.text.trim(), text: a.text.trim() })
+      ;(history[a.groupId] ??= []).push(m)
+      setTimeout(() => emit('message', m), 50)
+      return m.messageId
+    }
+    case 'group_history':
+      return (history[a.groupId] ?? []).slice(-a.limit)
+    case 'group_history_before':
+      return []
+    case 'mark_group_read':
+      return null
+    case 'start_group_call': {
+      const g = group(a.groupId)!
+      call = { peerId: me.peerId, mode: a.mode, since: now(), groupId: g.groupId }
+      const ev = (state: string) => emit('call', { peerId: me.peerId, state, mode: a.mode, groupId: g.groupId })
+      ev('ringingOutgoing')
+      setTimeout(() => ev('ringingRemote'), 600)
+      setTimeout(() => {
+        participants = [me.peerId, aina.peerId]
+        emit('call-participants', participants)
+        ev('connected')
+      }, 2000)
+      setTimeout(() => {
+        participants = [me.peerId, aina.peerId, peers[2].peerId]
+        emit('call-participants', participants)
+      }, 3500)
+      if (a.mode === 'pushToTalk') {
+        setTimeout(() => emit('ptt', { peerId: aina.peerId, talking: true }), 5000)
+        setTimeout(() => emit('ptt', { peerId: aina.peerId, talking: false }), 8000)
+      }
+      return null
     }
     case 'peer_details':
       return {
@@ -208,18 +323,32 @@ export function invoke(cmd: string, a: any): unknown {
     case 'set_read_receipts':
       return a.enabled
     case 'start_call':
-      call = { peerId: a.peerId, mode: a.mode, since: now() }
-      emit('call', { peerId: a.peerId, state: 'ringingOutgoing', mode: a.mode })
-      setTimeout(() => emit('call', { peerId: a.peerId, state: 'ringingRemote', mode: a.mode }), 600)
-      setTimeout(() => emit('call', { peerId: a.peerId, state: 'connected', mode: a.mode }), 2500)
+      call = { peerId: a.peerId, mode: a.mode, since: now(), groupId: null }
+      emit('call', { peerId: a.peerId, state: 'ringingOutgoing', mode: a.mode, groupId: null })
+      setTimeout(() => emit('call', { peerId: a.peerId, state: 'ringingRemote', mode: a.mode, groupId: null }), 600)
+      setTimeout(() => emit('call', { peerId: a.peerId, state: 'connected', mode: a.mode, groupId: null }), 2500)
+      return null
+    case 'accept_call':
+      if (call) {
+        if (call.groupId) {
+          participants = [call.peerId, me.peerId, peers[2].peerId]
+          emit('call-participants', participants)
+        }
+        emit('call', { peerId: call.peerId, state: 'connected', mode: call.mode, groupId: call.groupId })
+      }
       return null
     case 'end_call':
     case 'reject_call':
-      if (call) emit('call', { peerId: call.peerId, state: 'ended', mode: call.mode })
+      if (call) emit('call', { peerId: call.peerId, state: 'ended', mode: call.mode, groupId: call.groupId })
       call = null
+      participants = []
       return null
     case 'call_stats':
-      return call && { peerId: call.peerId, mode: call.mode, durationSecs: now() - call.since, packetLossPct: 0.4, bitrateKbps: 18.6, bufferMs: 60, packetsSent: 900, packetsReceived: 897, transmitting: false, muted: false, transport: 'Wi-Fi' }
+      return call && {
+        peerId: call.peerId, mode: call.mode, durationSecs: now() - call.since, packetLossPct: 0.4, bitrateKbps: 18.6,
+        bufferMs: 60, packetsSent: 900, packetsReceived: 897, transmitting: false, muted: false,
+        transport: call.peerId === peers[2].peerId ? 'Wi-Fi · 2 hops' : 'Wi-Fi', groupId: call.groupId, participants,
+      }
     case 'diagnostics':
       return diagnostics()
     case 'radio_status':
@@ -287,10 +416,11 @@ export function invoke(cmd: string, a: any): unknown {
   }
 }
 
-/** For previews: `?incoming` rings a call from Aina. */
+/** For previews: `?incoming` rings a call from Aina; `?incoming=group` a group call she hosts. */
 if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('incoming')) {
+  const groupId = new URLSearchParams(location.search).get('incoming') === 'group' ? watch : null
   setTimeout(() => {
-    call = { peerId: aina.peerId, mode: 'fullDuplex', since: now() }
-    emit('call', { peerId: aina.peerId, state: 'ringingIncoming', mode: 'fullDuplex' })
+    call = { peerId: aina.peerId, mode: 'fullDuplex', since: now(), groupId }
+    emit('call', { peerId: aina.peerId, state: 'ringingIncoming', mode: 'fullDuplex', groupId })
   }, 300)
 }

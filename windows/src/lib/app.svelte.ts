@@ -3,17 +3,17 @@
 
 import { attention, call, on, windowFocused } from './api'
 import type {
-  ActiveCall, BluetoothState, CallMode, CallStats, Connectivity, Fix, KnownPeer, LocalIdentity, LoraState, Message,
-  PeerInfo, PinnedSite, RadioStatus, UnreadCount,
+  ActiveCall, BluetoothState, CallMode, CallStats, Connectivity, Fix, GroupInfo, KnownPeer, LocalIdentity, LoraState,
+  Message, PeerInfo, PinnedSite, RadioStatus, UnreadCount,
 } from './types'
-import { EMERGENCY } from './types'
+import { EMERGENCY, groupIdOf, groupKey } from './types'
 import { updater } from './updater.svelte'
 
 export type BeaconMode = 'emergency' | 'eco'
 export const beaconSeconds = (m: BeaconMode) => (m === 'emergency' ? 5 : 30)
 export const beaconLabel = (m: BeaconMode) => (m === 'emergency' ? 'Emergency (5 s)' : 'Eco (30 s)')
 
-/** What the content pane shows: a conversation (Emergency or a peer), the mesh map or Settings. */
+/** What the content pane shows: a conversation (Emergency, a peer or a group), the mesh map or Settings. */
 export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'settings' }
 
 const PAGE = 200
@@ -30,9 +30,16 @@ class App {
   messages = $state<Record<string, Message[]>>({})
   hasEarlier = $state<Record<string, boolean>>({})
   unread = $state<Record<string, number>>({})
+  /** Groups by id, including ones this PC left (their history stays readable). */
+  groups = $state<Record<string, GroupInfo>>({})
+  /** Each group's latest message, for the sidebar preview. */
+  groupPreviews = $state<Record<string, Message>>({})
   call = $state<ActiveCall | null>(null)
   stats = $state<CallStats | null>(null)
-  remoteTalking = $state(false)
+  /** Who is in the group call now, the host first (this PC included). */
+  participants = $state<string[]>([])
+  /** Who is talking in a walkie-talkie call (in a group, possibly more than one). */
+  talking = $state<string[]>([])
   pttActive = $state(false)
   muted = $state(false)
   connectivity = $state<Connectivity>({ mode: 'Offline', address: null })
@@ -43,6 +50,9 @@ class App {
   blockCandidate = $state<string | null>(null)
   /** Peer whose info dialog is open. */
   infoPeer = $state<string | null>(null)
+  /** Group whose info dialog is open. */
+  infoGroup = $state<string | null>(null)
+  showNewGroup = $state(false)
   showAddPeer = $state(false)
   showDiagnostics = $state(false)
   showSetupCheck = $state(false)
@@ -66,6 +76,23 @@ class App {
     )
   }
 
+  get remoteTalking(): boolean {
+    return this.talking.length > 0
+  }
+
+  /** Groups with the most recent conversation first. */
+  get sortedGroups(): GroupInfo[] {
+    const last = (g: GroupInfo) => this.groupPreviews[g.groupId]?.timestampEpoch ?? 0
+    return Object.values(this.groups).sort((a, b) => last(b) - last(a) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+  }
+
+  /** Peers that can be added to a group: trusted and not blocked, by name. */
+  get trustedPeers(): KnownPeer[] {
+    return this.known
+      .filter((k) => k.isTrusted && !k.isBlocked)
+      .sort((a, b) => this.peerName(a.peerId).toLowerCase().localeCompare(this.peerName(b.peerId).toLowerCase()))
+  }
+
   /** Known devices that are not nearby right now. */
   get offlineKnown(): KnownPeer[] {
     return this.known.filter((k) => !this.peers[k.peerId])
@@ -83,6 +110,17 @@ class App {
     return `Peer ${id.slice(0, 6)}`
   }
 
+  /** "You", a group member's name, or the peer's name. */
+  memberName(id: string, groupId: string | null = null): string {
+    if (id === this.identity?.peerId) return 'You'
+    if (groupId) {
+      const m = this.groups[groupId]?.members.find((x) => x.peerId === id)
+      if (m?.displayName && !this.peers[id]) return m.displayName
+    }
+    return this.peerName(id)
+  }
+
+  /** The peer id behind a conversation key: null for the Emergency Channel (groups never get here). */
   private peerIdOf(key: string): string | null {
     return key === EMERGENCY ? null : key
   }
@@ -107,7 +145,10 @@ class App {
     await on('message', (m: Message) => this.messageReceived(m))
     await on('status', (s: { messageId: string; status: Message['status'] }) => this.messageStatus(s.messageId, s.status))
     await on('call', (c: ActiveCall) => this.callStateChanged(c))
-    await on('ptt', (talking: boolean) => (this.remoteTalking = talking))
+    await on('ptt', (p: { peerId: string; talking: boolean }) => this.remotePtt(p.peerId, p.talking))
+    await on('call-participants', (list: string[]) => (this.participants = list))
+    await on('group', (g: GroupInfo) => this.groupUpdated(g))
+    await on('group-removed', (id: string) => this.groupRemoved(id))
     await on('error', (e: string) => (this.lastError = e))
     await on('open-channel', (key: string) => this.open(key))
     await on('call-action', (a: string) => (a === 'answer' ? this.acceptIncoming() : a === 'decline' ? this.declineIncoming() : null))
@@ -140,6 +181,7 @@ class App {
         this.showSetupCheck = true
       }
       await this.refreshKnown()
+      await this.refreshGroups()
       await this.refreshUnread()
       await this.loadView()
       // "Last seen" labels age; refresh them now and then.
@@ -281,7 +323,10 @@ class App {
   private async loadView() {
     const key = this.selectedKey
     if (!this.running || !key) return
-    const list = await call<Message[]>('history', { peerId: this.peerIdOf(key), limit: PAGE })
+    const groupId = groupIdOf(key)
+    const list = groupId
+      ? await call<Message[]>('group_history', { groupId, limit: PAGE })
+      : await call<Message[]>('history', { peerId: this.peerIdOf(key), limit: PAGE })
     this.messages[key] = list
     this.hasEarlier[key] = list.length === PAGE
     this.markSeenIfVisible()
@@ -291,7 +336,10 @@ class App {
   async loadEarlier(key: string): Promise<string | null> {
     const first = this.messages[key]?.[0]?.messageId
     if (!first) return null
-    const older = await call<Message[]>('history_before', { peerId: this.peerIdOf(key), before: first, limit: PAGE })
+    const groupId = groupIdOf(key)
+    const older = groupId
+      ? await call<Message[]>('group_history_before', { groupId, before: first, limit: PAGE })
+      : await call<Message[]>('history_before', { peerId: this.peerIdOf(key), before: first, limit: PAGE })
     this.hasEarlier[key] = older.length === PAGE
     if (older.length) this.messages[key] = [...older, ...(this.messages[key] ?? [])]
     return first
@@ -312,8 +360,10 @@ class App {
   async send(text: string, location: Fix | null = null) {
     const key = this.selectedKey
     if (!key || (!text.trim() && !location)) return
+    const groupId = groupIdOf(key)
     try {
-      await call('send', { peerId: this.peerIdOf(key), text, location })
+      if (groupId) await call('send_group_message', { groupId, text })
+      else await call('send', { peerId: this.peerIdOf(key), text, location })
     } catch (e) {
       this.lastError = `Message not sent: ${e}`
     }
@@ -331,6 +381,10 @@ class App {
   private async refreshUnread() {
     const counts: Record<string, number> = {}
     for (const u of await call<UnreadCount[]>('unread_counts')) {
+      if (u.groupId) {
+        counts[groupKey(u.groupId)] = u.count
+        continue
+      }
       if (u.peerId && this.knownPeer(u.peerId)?.isBlocked) continue
       counts[u.peerId ?? EMERGENCY] = u.count
     }
@@ -338,7 +392,9 @@ class App {
   }
 
   private async markSeen(key: string) {
-    await call('mark_read', { peerId: this.peerIdOf(key) })
+    const groupId = groupIdOf(key)
+    if (groupId) await call('mark_group_read', { groupId })
+    else await call('mark_read', { peerId: this.peerIdOf(key) })
     await this.refreshUnread()
     call('clear_notifications', { channelKey: key })
   }
@@ -348,7 +404,9 @@ class App {
     if (key && this.running && (await windowFocused())) await this.markSeen(key)
   }
 
+  /** A group first: group messages have no recipient, like the Emergency Channel's. */
   private channelKeyOf(m: Message): string {
+    if (m.groupId) return groupKey(m.groupId)
     if (!m.recipientId) return EMERGENCY
     return m.isOutgoing ? m.recipientId : m.senderId
   }
@@ -357,6 +415,11 @@ class App {
     const key = this.channelKeyOf(m)
     const list = this.messages[key]
     if (list && !list.some((x) => x.messageId === m.messageId)) list.push(m)
+    if (m.groupId) {
+      this.groupPreviews[m.groupId] = m
+      // A message from a group this PC hasn't heard of yet (the invite is on its way).
+      if (!this.groups[m.groupId]) this.refreshGroup(m.groupId)
+    }
     // Message requests (strangers in Trusted Peers Only mode) arrive silently.
     if (m.isRequest) this.refreshKnown()
     // Call-history entries only alert for calls the user missed.
@@ -367,11 +430,12 @@ class App {
       return
     }
     await this.refreshUnread()
-    const emergency = !m.recipientId
-    const body = m.call ? `Missed ${m.call.mode === 'pushToTalk' ? 'walkie-talkie' : 'voice'} call` : m.text
+    const group = m.groupId ? this.groups[m.groupId] : undefined
+    const emergency = !m.groupId && !m.recipientId
+    const text = m.call ? `Missed ${m.groupId ? 'group ' : ''}${m.call.mode === 'pushToTalk' ? 'walkie-talkie' : 'voice'} call` : m.text
     call('notify_message', {
-      title: emergency ? `Emergency · ${m.senderName}` : m.senderName,
-      body,
+      title: m.groupId ? (group?.name ?? 'Group') : emergency ? `Emergency · ${m.senderName}` : m.senderName,
+      body: m.groupId ? `${m.senderName}: ${text}` : text,
       channelKey: key,
       emergency,
     })
@@ -385,6 +449,112 @@ class App {
         m.status = status
         return
       }
+    }
+  }
+
+  // ---- Groups ----
+
+  /** The group open in the content pane, if any. */
+  get selectedGroupId(): string | null {
+    const key = this.selectedKey
+    return key ? groupIdOf(key) : null
+  }
+
+  private async refreshGroups() {
+    const list = await call<GroupInfo[]>('list_groups')
+    this.groups = Object.fromEntries(list.map((g) => [g.groupId, g]))
+    await Promise.all(list.map((g) => this.refreshPreview(g.groupId)))
+  }
+
+  private async refreshPreview(groupId: string) {
+    const [last] = await call<Message[]>('group_history', { groupId, limit: 1 })
+    if (last) this.groupPreviews[groupId] = last
+  }
+
+  private async refreshGroup(groupId: string) {
+    const g = await call<GroupInfo | null>('get_group', { groupId })
+    if (g) this.groupUpdated(g)
+  }
+
+  private groupUpdated(g: GroupInfo) {
+    const isNew = !this.groups[g.groupId]
+    this.groups[g.groupId] = g
+    if (isNew) {
+      this.refreshPreview(g.groupId)
+      this.refreshUnread()
+    }
+  }
+
+  /** This PC left or was removed: the group stays, read-only (`left`). */
+  private async groupRemoved(groupId: string) {
+    const g = await call<GroupInfo | null>('get_group', { groupId })
+    if (g) {
+      this.groups[groupId] = g
+      return
+    }
+    delete this.groups[groupId]
+    delete this.groupPreviews[groupId]
+    if (this.infoGroup === groupId) this.infoGroup = null
+    if (this.selectedGroupId === groupId) this.open(EMERGENCY)
+  }
+
+  /** Creates a group with trusted peers and opens it; false (and an error shown) if it failed. */
+  async createGroup(name: string, memberIds: string[]): Promise<boolean> {
+    try {
+      const g = await call<GroupInfo>('create_group', { name, memberIds })
+      this.groupUpdated(g)
+      this.open(groupKey(g.groupId))
+      return true
+    } catch (e) {
+      this.lastError = `Couldn't create the group: ${e}`
+      return false
+    }
+  }
+
+  async addGroupMembers(groupId: string, memberIds: string[]): Promise<boolean> {
+    try {
+      this.groupUpdated(await call<GroupInfo>('add_group_members', { groupId, memberIds }))
+      return true
+    } catch (e) {
+      this.lastError = `Couldn't add members: ${e}`
+      return false
+    }
+  }
+
+  async removeGroupMember(groupId: string, peerId: string) {
+    try {
+      this.groupUpdated(await call<GroupInfo>('remove_group_member', { groupId, peerId }))
+    } catch (e) {
+      this.lastError = `Couldn't remove ${this.memberName(peerId, groupId)}: ${e}`
+    }
+  }
+
+  async renameGroup(groupId: string, name: string): Promise<boolean> {
+    try {
+      this.groupUpdated(await call<GroupInfo>('rename_group', { groupId, name }))
+      return true
+    } catch (e) {
+      this.lastError = `Couldn't rename the group: ${e}`
+      return false
+    }
+  }
+
+  async leaveGroup(groupId: string): Promise<boolean> {
+    try {
+      await call('leave_group', { groupId })
+      await this.groupRemoved(groupId)
+      return true
+    } catch (e) {
+      this.lastError = `Couldn't leave the group: ${e}`
+      return false
+    }
+  }
+
+  async placeGroupCall(groupId: string, mode: CallMode) {
+    try {
+      await call('start_group_call', { groupId, mode })
+    } catch (e) {
+      this.lastError = `Group call failed: ${e}`
     }
   }
 
@@ -425,6 +595,11 @@ class App {
     call('set_ptt', { active })
   }
 
+  private remotePtt(peerId: string, talking: boolean) {
+    const others = this.talking.filter((id) => id !== peerId)
+    this.talking = talking ? [...others, peerId] : others
+  }
+
   private callStateChanged(c: ActiveCall) {
     switch (c.state) {
       case 'ringingIncoming':
@@ -446,7 +621,8 @@ class App {
         this.statsTimer = null
         this.call = null
         this.stats = null
-        this.remoteTalking = false
+        this.participants = []
+        this.talking = []
         this.pttActive = false
         break
     }

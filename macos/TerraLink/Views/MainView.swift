@@ -4,10 +4,11 @@ import SwiftUI
 struct MainView: View {
     @EnvironmentObject private var model: AppModel
     @State private var showAddPeer = false
+    @State private var showNewGroup = false
 
     var body: some View {
         NavigationView {
-            RadarSidebar(showAddPeer: $showAddPeer)
+            RadarSidebar(showAddPeer: $showAddPeer, showNewGroup: $showNewGroup)
                 .frame(minWidth: 270)
             detail
         }
@@ -42,6 +43,8 @@ struct MainView: View {
         }
         .background(UpdateToolbarHost())
         .sheet(isPresented: $showAddPeer) { AddPeerSheet() }
+        // In a background so it doesn't clash with the sheet above (one .sheet per view on macOS 12).
+        .background(EmptyView().sheet(isPresented: $showNewGroup) { NewGroupSheet().environmentObject(model) })
         .modifier(BlockConfirmation())
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
     }
@@ -123,6 +126,7 @@ enum SidebarItem: Hashable {
 struct RadarSidebar: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showAddPeer: Bool
+    @Binding var showNewGroup: Bool
     @State private var showRename = false
     @State private var showAllKnown = false
 
@@ -160,6 +164,39 @@ struct RadarSidebar: View {
                 }
                 .padding(.vertical, 3)
                 .tag(SidebarItem.map)
+            }
+
+            Section {
+                ForEach(model.sortedGroups, id: \.groupId) { g in
+                    GroupRow(group: g)
+                        .tag(SidebarItem.channel(.group(g.groupId)))
+                }
+                if model.groups.isEmpty {
+                    Button {
+                        showNewGroup = true
+                    } label: {
+                        Label("New group", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                HStack {
+                    Text("Groups")
+                    Spacer()
+                    Button {
+                        showNewGroup = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                    // A section header reaches nearly to the sidebar's edge; rows stop short of it.
+                    // This lines the + up with the call buttons in the rows below.
+                    .padding(.trailing, 18)
+                    .help("New group")
+                    .accessibilityLabel("New group")
+                }
             }
 
             Section("Nearby (\(model.peers.count))") {

@@ -1,17 +1,18 @@
 <!-- The message box: grows to six lines, Enter sends, Shift+Enter adds a line. In the Emergency
-     Channel it has the "Share my location" pin. -->
+     Channel it has the "Share my location" pin. Disabled in a group this PC has left. -->
 <script lang="ts">
   import Icon from './Icon.svelte'
   import MapPin from './MapPin.svelte'
   let {
     text = $bindable(), placeholder, emergency, canSendEmpty = false, onsend, onlocation = undefined, locating = false,
+    disabled = false,
   }: {
     text: string; placeholder: string; emergency: boolean; canSendEmpty?: boolean; onsend: () => void
-    onlocation?: () => void; locating?: boolean
+    onlocation?: () => void; locating?: boolean; disabled?: boolean
   } = $props()
 
   let area: HTMLTextAreaElement | undefined = $state()
-  const canSend = $derived(canSendEmpty || text.trim().length > 0)
+  const canSend = $derived(!disabled && (canSendEmpty || text.trim().length > 0))
 
   $effect(() => {
     void text
@@ -32,13 +33,13 @@
   }
 </script>
 
-<div class="composer" class:emergency>
+<div class="composer" class:emergency class:disabled>
   {#if onlocation}
     <button class="subtle square pin" disabled={locating} title="Share my location" aria-label="Share my location" onclick={onlocation}>
       <MapPin size={22} fill={locating ? 'var(--text-disabled)' : 'var(--critical)'} pin={locating ? 'var(--text-2)' : '#fff'} />
     </button>
   {/if}
-  <textarea bind:this={area} bind:value={text} rows="1" maxlength="2000" {placeholder} onkeydown={key}></textarea>
+  <textarea bind:this={area} bind:value={text} rows="1" maxlength="2000" {placeholder} {disabled} onkeydown={key}></textarea>
   <button class="send" disabled={!canSend} title="Send (Enter) · new line (Shift+Enter)" aria-label="Send" onclick={onsend}>
     <Icon name="send" size={16} />
   </button>
@@ -75,6 +76,8 @@
     cursor: text;
   }
   textarea::placeholder { color: var(--text-2); }
+  textarea:disabled { cursor: default; }
+  .composer.disabled { opacity: 0.6; }
   .send {
     display: grid;
     place-items: center;

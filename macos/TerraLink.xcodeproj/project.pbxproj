@@ -18,6 +18,7 @@
 		42CF90092A76A9C33536A975 /* Updater.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E8BB4A32D02487A770B01E /* Updater.swift */; };
 		49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */; };
 		4E07FFC44414D95F7988973F /* Ringback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32319CC4842A5D7257DCA97B /* Ringback.swift */; };
+		4EBA2BEAE0B76BFD13CA4F49 /* GroupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD75CC3C64DFB04C5376F619 /* GroupViews.swift */; };
 		53DA69A3AA655AF91EA95A75 /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 120685FB0C66D825454CA20B /* IOKit.framework */; };
 		6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B77C24A9E07419B17F427520 /* MacAudioEngine.swift */; };
 		6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */; };
@@ -58,6 +59,7 @@
 		783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TerraLink-Bridging-Header.h"; sourceTree = "<group>"; };
 		7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateViews.swift; sourceTree = "<group>"; };
 		9BC499684D2C6BF39478E418 /* LocationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationProvider.swift; sourceTree = "<group>"; };
+		AD75CC3C64DFB04C5376F619 /* GroupViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupViews.swift; sourceTree = "<group>"; };
 		ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B0E8BB4A32D02487A770B01E /* Updater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Updater.swift; sourceTree = "<group>"; };
 		B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingCallPanel.swift; sourceTree = "<group>"; };
@@ -145,6 +147,7 @@
 				D2DFE05B115FBDE8857BB5B6 /* CallView.swift */,
 				6904CA75F1A1AAFBAFF84D47 /* ChatView.swift */,
 				BEA0F295449A2D66712DE666 /* DiagnosticsView.swift */,
+				AD75CC3C64DFB04C5376F619 /* GroupViews.swift */,
 				B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */,
 				6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */,
 				3A91661F942FF87AEFAA9C77 /* LongRangeSettings.swift */,
@@ -309,6 +312,7 @@
 				B942522D2B612ADA5A8A2C0D /* ChatView.swift in Sources */,
 				1CB1477EC796E249FF0F7E35 /* DeviceTelemetry.swift in Sources */,
 				3F5C20E11920D842E41006A7 /* DiagnosticsView.swift in Sources */,
+				4EBA2BEAE0B76BFD13CA4F49 /* GroupViews.swift in Sources */,
 				132D5E5DAC2B2609F781DAFE /* IncomingCallPanel.swift in Sources */,
 				A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */,
 				EFAAAA7949395775F8E8E753 /* LocationProvider.swift in Sources */,
@@ -462,7 +466,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -473,7 +477,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.6.0;
+				MARKETING_VERSION = 0.7.0;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;
 				PRODUCT_NAME = TerraLink;
@@ -491,7 +495,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -503,7 +507,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/TerraLink/Generated";
-				MARKETING_VERSION = 0.6.0;
+				MARKETING_VERSION = 0.7.0;
 				ONLY_ACTIVE_ARCH = NO;
 				OTHER_LDFLAGS = "-lterralink_core";
 				PRODUCT_BUNDLE_IDENTIFIER = my.rfhn.app.terralink;

@@ -96,7 +96,7 @@ class MainActivity : ComponentActivity() {
         }
         intent.getStringExtra(Notifications.EXTRA_CHANNEL)?.let { key ->
             intent.removeExtra(Notifications.EXTRA_CHANNEL)
-            screen = Screen.Chat(if (key == Channel.Emergency.key) Channel.Emergency else Channel.Peer(key))
+            screen = Screen.Chat(Channel.fromKey(key))
         }
     }
 

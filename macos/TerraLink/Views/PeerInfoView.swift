@@ -188,7 +188,7 @@ struct PeerInfoView: View {
 }
 
 /// Grouped, rounded card with a caption above and an optional footer (iOS Settings style).
-private struct InfoSection<Content: View>: View {
+struct InfoSection<Content: View>: View {
     let title: String
     var footer: String?
     @ViewBuilder let content: Content
@@ -201,7 +201,9 @@ private struct InfoSection<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased()).font(.caption).foregroundColor(.secondary).padding(.leading, 12)
+            if !title.isEmpty {
+                Text(title.uppercased()).font(.caption).foregroundColor(.secondary).padding(.leading, 12)
+            }
             VStack(spacing: 0) { content }
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))

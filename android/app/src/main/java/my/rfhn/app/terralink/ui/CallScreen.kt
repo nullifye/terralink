@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.SettingsVoice
@@ -41,6 +45,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +54,7 @@ import my.rfhn.app.terralink.core.ActiveCall
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.CallState
+import uniffi.terralink_core.GroupInfo
 
 @Composable
 fun CallScreen(call: ActiveCall) {
@@ -55,10 +62,26 @@ fun CallScreen(call: ActiveCall) {
     val muted by NodeRepository.muted.collectAsStateWithLifecycle()
     val speaker by NodeRepository.speaker.collectAsStateWithLifecycle()
     val ptt by NodeRepository.pttActive.collectAsStateWithLifecycle()
-    val remoteTalking by NodeRepository.remoteTalking.collectAsStateWithLifecycle()
-    val name = NodeRepository.peerName(call.peerId)
+    val talking by NodeRepository.talking.collectAsStateWithLifecycle()
+    val participants by NodeRepository.participants.collectAsStateWithLifecycle()
+    val groups by NodeRepository.groups.collectAsStateWithLifecycle()
+    val group = call.groupId
+    // Read here so a rename or a member's new name shows at once.
+    val groupInfo = group?.let { groups[it] }
+    val remoteTalking = talking.isNotEmpty()
+    // Who speaks: the latest of those talking (in a group walkie-talkie anyone can).
+    val talker = talking.lastOrNull()?.let { NodeRepository.memberName(it, group) }
+    // An incoming group call names the group, then its host; otherwise the group or the other device.
+    val name = if (group != null && call.state == CallState.RINGING_INCOMING) {
+        "${groupInfo?.name ?: NodeRepository.groupName(group)} · ${NodeRepository.peerName(call.peerId)}"
+    } else groupInfo?.name ?: NodeRepository.callTitle(call)
     val isPtt = call.mode == CallMode.PUSH_TO_TALK
-    val kind = if (isPtt) "Walkie-talkie" else "Voice call"
+    val kind = when {
+        group != null && isPtt -> "Group walkie-talkie"
+        group != null -> "Group call"
+        isPtt -> "Walkie-talkie"
+        else -> "Voice call"
+    }
     val secs = stats?.durationSecs?.toInt() ?: 0
 
     DisposableEffect(Unit) { onDispose { NodeRepository.setPtt(false) } }
@@ -73,13 +96,18 @@ fun CallScreen(call: ActiveCall) {
                 .background((if (remoteTalking) tl.green else tl.accent).copy(alpha = 0.16f)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                if (isPtt) Icons.Filled.Sensors else Icons.Filled.Call, null,
-                tint = if (remoteTalking) tl.green else tl.accent, modifier = Modifier.size(48.dp),
-            )
+            val tint = if (remoteTalking) tl.green else tl.accent
+            if (group != null) {
+                GroupFigure(tint, Modifier.size(104.dp))
+            } else {
+                PersonFigure(tint, Modifier.size(104.dp))
+            }
         }
         Spacer(Modifier.height(18.dp))
-        Text(name, color = tl.text, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Text(
+            name, color = tl.text, fontSize = 28.sp, fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
         Text(
             when (call.state) {
                 CallState.RINGING_INCOMING -> "Incoming ${kind.lowercase()}…"
@@ -114,7 +142,7 @@ fun CallScreen(call: ActiveCall) {
                     }
                     Text(
                         when {
-                            remoteTalking -> "$name is talking…"
+                            talker != null -> "$talker is talking…"
                             ptt -> "Transmitting…"
                             else -> "Hold the button below to talk"
                         },
@@ -122,6 +150,10 @@ fun CallScreen(call: ActiveCall) {
                     )
                 }
             }
+        }
+        if (group != null && participants.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Participants(participants, group, groupInfo, talking, transmitting = ptt)
         }
 
         Spacer(Modifier.weight(1f))
@@ -154,6 +186,48 @@ fun CallScreen(call: ActiveCall) {
 }
 
 private fun duration(s: Int) = "%02d:%02d".format(s / 60, s % 60)
+
+/** Who is in a group call (the host first), with a talking indicator per person. */
+@Composable
+private fun Participants(ids: List<String>, groupId: String, group: GroupInfo?, talking: Set<String>, transmitting: Boolean) {
+    val me = NodeRepository.identity.collectAsStateWithLifecycle().value?.peerId
+    Column(
+        Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(14.dp)).background(tl.card)
+            .verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+    ) {
+        Text(
+            "${ids.size} in the call".uppercase(), color = tl.secondary, fontSize = 11.sp, letterSpacing = 0.6.sp,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+        )
+        ids.forEachIndexed { i, id ->
+            val speaking = if (id == me) transmitting else id in talking
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    if (speaking) Icons.Filled.RecordVoiceOver else Icons.Filled.Person,
+                    if (speaking) "Talking" else null,
+                    tint = if (speaking) tl.green else tl.secondary, modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    group?.members?.firstOrNull { it.peerId == id && !it.isMe }?.displayName?.ifBlank { null }
+                        ?: NodeRepository.memberName(id, groupId),
+                    color = if (speaking) tl.green else tl.text, fontSize = 15.sp,
+                    fontWeight = if (speaking) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                )
+                if (i == 0) {
+                    Spacer(Modifier.width(6.dp))
+                    Capsule("Host", tl.accent, tl.accent.copy(alpha = 0.16f))
+                }
+                Spacer(Modifier.weight(1f))
+                if (speaking) Text("Talking", color = tl.green, fontSize = 12.sp)
+            }
+        }
+    }
+}
 
 @Composable
 private fun Stat(label: String, value: String) {

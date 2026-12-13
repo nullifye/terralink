@@ -36,7 +36,8 @@
     {#if showSender}<span class="body-strong">{m.isOutgoing ? 'You' : m.senderName}</span><span>·</span>{/if}
     <span>{formatTime(m.timestampEpoch)}</span>
     {#if !m.isOutgoing}<span>·</span><span>{m.hops <= 1 ? 'Direct' : `${m.hops} hops`}</span>{/if}
-    {#if m.isOutgoing}<StatusMark status={m.status} />{/if}
+    <!-- Group messages are flooded and never confirmed: "sent" only means sent to the mesh. -->
+    {#if m.isOutgoing && !m.groupId}<StatusMark status={m.status} />{/if}
   </div>
   <div class="bubble" class:lit={highlighted} role="article" oncontextmenu={context}>
     {#if m.body}

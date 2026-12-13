@@ -8,11 +8,26 @@ import SwiftUI
 enum Channel: Hashable {
     case emergency
     case peer(String)
+    case group(String)
+
+    private static let groupPrefix = "#group:"
 
     var key: String {
         switch self {
         case .emergency: return "#emergency"
         case .peer(let id): return id
+        case .group(let id): return Self.groupPrefix + id
+        }
+    }
+
+    /// The channel a `key` names (a notification's thread, for example).
+    init(key: String) {
+        if key == Channel.emergency.key {
+            self = .emergency
+        } else if key.hasPrefix(Self.groupPrefix) {
+            self = .group(String(key.dropFirst(Self.groupPrefix.count)))
+        } else {
+            self = .peer(key)
         }
     }
 }
@@ -27,9 +42,12 @@ enum BeaconMode: String, CaseIterable, Identifiable {
 }
 
 struct ActiveCall: Equatable {
+    /// The other device, or the host of a group call (this device's own id when it hosts).
     var peerId: String
     var state: CallState
     var mode: CallMode
+    /// Set for a group call.
+    var groupId: String?
 }
 
 /// Forwards core callbacks (delivered on the Rust network thread) to the main actor.
@@ -50,11 +68,21 @@ final class CoreEventBridge: NodeEventHandler {
     func onMessageStatus(messageId: String, status: DeliveryStatus) {
         DispatchQueue.main.async { self.model?.messageStatus(messageId, status) }
     }
-    func onCallStateChanged(peerId: String, state: CallState, mode: CallMode) {
-        DispatchQueue.main.async { self.model?.callStateChanged(peerId, state, mode) }
+    func onCallStateChanged(peerId: String, state: CallState, mode: CallMode, groupId: String?) {
+        DispatchQueue.main.async { self.model?.callStateChanged(peerId, state, mode, groupId) }
     }
+    /// In a group walkie-talkie call `peerId` is whoever is talking.
     func onRemotePtt(peerId: String, talking: Bool) {
-        DispatchQueue.main.async { self.model?.remoteTalking = talking }
+        DispatchQueue.main.async { self.model?.remotePtt(peerId, talking) }
+    }
+    func onCallParticipants(participants: [String]) {
+        DispatchQueue.main.async { self.model?.callParticipants = participants }
+    }
+    func onGroupUpdated(group: GroupInfo) {
+        DispatchQueue.main.async { self.model?.groupUpdated(group) }
+    }
+    func onGroupRemoved(groupId: String) {
+        DispatchQueue.main.async { self.model?.groupRemoved(groupId) }
     }
 }
 
@@ -80,7 +108,11 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var call: ActiveCall?
     @Published private(set) var stats: CallStats?
-    @Published fileprivate(set) var remoteTalking = false
+    /// Who is talking in a walkie-talkie call right now (any participant of a group call).
+    @Published private(set) var talking: Set<String> = []
+    var remoteTalking: Bool { !talking.isEmpty }
+    /// Everyone in the group call now, the host first, this device included.
+    @Published fileprivate(set) var callParticipants: [String] = []
     @Published private(set) var pttActive = false
     @Published var muted = false {
         didSet { setMicMuted(muted: muted) }
@@ -95,6 +127,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var bluetoothOn = false
     /// Every peer seen before (trusted first, then most recent), including blocked ones.
     @Published private(set) var known: [SavedPeerRecord] = []
+    /// Groups this device is (or was) in, by id. Left groups stay, read-only.
+    @Published private(set) var groups: [String: GroupInfo] = [:]
+    /// The newest message of each group, for the sidebar preview.
+    @Published private(set) var groupLast: [String: ChatMessage] = [:]
     /// Strangers' direct messages arrive as silent requests and their calls are declined.
     @Published private(set) var trustedOnly = false
     /// Senders are told when their direct messages are read.
@@ -140,7 +176,27 @@ final class AppModel: ObservableObject {
     func peerName(_ id: String) -> String {
         if let p = peers[id] { return p.displayName }
         if let k = knownPeer(id), !k.displayName.isEmpty { return k.displayName }
+        // A group member this device has never met directly.
+        for g in groups.values {
+            if let m = g.members.first(where: { $0.peerId == id }), !m.displayName.isEmpty { return m.displayName }
+        }
         return "Peer \(id.prefix(6))"
+    }
+
+    /// "You" for this device, otherwise the peer's name (call participants).
+    func personName(_ id: String) -> String {
+        id == identity?.peerId ? "You" : peerName(id)
+    }
+
+    /// Groups by name (current ones before left ones).
+    var sortedGroups: [GroupInfo] {
+        groups.values.sorted { ($0.left ? 1 : 0, $0.name.lowercased()) < ($1.left ? 1 : 0, $1.name.lowercased()) }
+    }
+
+    /// Trusted peers that can be added to a group (blocked ones excluded).
+    var groupCandidates: [SavedPeerRecord] {
+        known.filter { $0.isTrusted && !$0.isBlocked && $0.peerId != identity?.peerId }
+            .sorted { peerName($0.peerId).lowercased() < peerName($1.peerId).lowercased() }
     }
 
     func knownPeer(_ id: String) -> SavedPeerRecord? { known.first { $0.peerId == id } }
@@ -178,8 +234,16 @@ final class AppModel: ObservableObject {
     private func refreshUnread() {
         var counts: [String: Int] = [:]
         for u in getUnreadCounts() {
-            let key = u.peerId ?? Channel.emergency.key
-            if let id = u.peerId, knownPeer(id)?.isBlocked == true { continue }
+            // A group's count has `groupId` set and no `peerId`; neither set is the Emergency Channel.
+            let key: String
+            if let gid = u.groupId {
+                key = Channel.group(gid).key
+            } else if let id = u.peerId {
+                if knownPeer(id)?.isBlocked == true { continue }
+                key = id
+            } else {
+                key = Channel.emergency.key
+            }
             counts[key] = Int(u.count)
         }
         if counts != unread { unread = counts }
@@ -187,7 +251,11 @@ final class AppModel: ObservableObject {
 
     /// The user is looking at `channel`: its messages are read (and read receipts go out).
     private func markSeen(_ channel: Channel) {
-        markRead(peerId: peerId(of: channel))
+        if case .group(let id) = channel {
+            markGroupRead(groupId: id)
+        } else {
+            markRead(peerId: peerId(of: channel))
+        }
         refreshUnread()
         notifier.clear(channelKey: channel.key)
     }
@@ -197,18 +265,26 @@ final class AppModel: ObservableObject {
     @discardableResult
     func loadEarlier(_ channel: Channel) -> String? {
         guard let first = messages[channel.key]?.first?.messageId else { return nil }
-        let older = getMessageHistoryBefore(peerId: peerId(of: channel), beforeMessageId: first, limit: Self.page)
+        let older: [ChatMessage]
+        if case .group(let id) = channel {
+            older = getGroupHistoryBefore(groupId: id, beforeMessageId: first, limit: Self.page)
+        } else {
+            older = getMessageHistoryBefore(peerId: peerId(of: channel), beforeMessageId: first, limit: Self.page)
+        }
         hasEarlier[channel.key] = older.count == Int(Self.page)
         if !older.isEmpty { messages[channel.key] = older + (messages[channel.key] ?? []) }
         return first
     }
 
+    /// The core searches direct conversations and the Emergency Channel only.
     func search(_ channel: Channel, _ query: String) -> [ChatMessage] {
-        searchMessages(peerId: peerId(of: channel), query: query, limit: 200)
+        if case .group = channel { return [] }
+        return searchMessages(peerId: peerId(of: channel), query: query, limit: 200)
     }
 
     /// Shows a conversation from `messageId` on (a search result), with earlier pages on request.
     func jump(_ channel: Channel, to messageId: String) {
+        if case .group = channel { return }
         let list = getMessageHistoryFrom(peerId: peerId(of: channel), messageId: messageId, limit: 2000)
         guard !list.isEmpty else { return }
         messages[channel.key] = list
@@ -239,6 +315,92 @@ final class AppModel: ObservableObject {
             lastError = "Could not \(what): \(describe(error))"
         }
         refreshKnown()
+    }
+
+    // MARK: - Groups
+
+    /// Loads every group and its newest message (for the sidebar preview).
+    private func refreshGroups() {
+        var all: [String: GroupInfo] = [:]
+        var last: [String: ChatMessage] = [:]
+        for g in listGroups() {
+            all[g.groupId] = g
+            last[g.groupId] = getGroupHistory(groupId: g.groupId, limit: 1).last
+        }
+        groups = all
+        groupLast = last
+    }
+
+    /// Creates a group of trusted peers and opens it.
+    @discardableResult
+    func createGroup(name: String, members: [String]) -> Bool {
+        groupAction("create the group") {
+            let g = try TerraLink.createGroup(name: name, memberIds: members)
+            groups[g.groupId] = g
+            selection = .group(g.groupId)
+        }
+    }
+
+    @discardableResult
+    func addMembers(_ groupId: String, _ members: [String]) -> Bool {
+        groupAction("add members") {
+            let g = try addGroupMembers(groupId: groupId, memberIds: members)
+            groups[g.groupId] = g
+        }
+    }
+
+    @discardableResult
+    func removeMember(_ groupId: String, _ peerId: String) -> Bool {
+        groupAction("remove \(peerName(peerId))") {
+            let g = try removeGroupMember(groupId: groupId, peerId: peerId)
+            groups[g.groupId] = g
+        }
+    }
+
+    @discardableResult
+    func renameGroup(_ groupId: String, _ name: String) -> Bool {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { return false }
+        return groupAction("rename the group") {
+            let g = try TerraLink.renameGroup(groupId: groupId, name: n)
+            groups[g.groupId] = g
+        }
+    }
+
+    /// Leaves a group (the admin leaving ends it for everyone). Its history stays, read-only.
+    @discardableResult
+    func leaveGroup(_ groupId: String) -> Bool {
+        groupAction("leave the group") {
+            try TerraLink.leaveGroup(groupId: groupId)
+            groupRemoved(groupId)
+        }
+    }
+
+    /// Runs a group change; the group errors explain themselves, others say what failed.
+    private func groupAction(_ what: String, _ action: () throws -> Void) -> Bool {
+        do {
+            try action()
+            return true
+        } catch {
+            switch error as? TerraLinkError {
+            case .NotGroupAdmin, .GroupNotFound, .GroupFull: lastError = describe(error)
+            default: lastError = "Could not \(what): \(describe(error))"
+            }
+            return false
+        }
+    }
+
+    fileprivate func groupUpdated(_ g: GroupInfo) {
+        if groups[g.groupId] != g { groups[g.groupId] = g }
+    }
+
+    /// This device left or was removed: keep the group, now marked left, for its history.
+    fileprivate func groupRemoved(_ groupId: String) {
+        if let g = getGroup(groupId: groupId) {
+            groups[groupId] = g
+        } else {
+            groups[groupId]?.left = true
+        }
     }
 
     // MARK: - Lifecycle
@@ -290,6 +452,7 @@ final class AppModel: ObservableObject {
                 showSetupCheck = true
             }
             refreshKnown()
+            refreshGroups()
             refreshUnread()
             selectionChanged()
             ble.onPeerAddress = { ip, port in
@@ -392,11 +555,11 @@ final class AppModel: ObservableObject {
 
     private func selectionChanged() {
         guard isRunning, let sel = selection else { return }
-        let peerId: String? = {
-            if case .peer(let id) = sel { return id }
-            return nil
-        }()
-        let list = getMessageHistory(peerId: peerId, limit: Self.page)
+        let list: [ChatMessage]
+        switch sel {
+        case .group(let id): list = getGroupHistory(groupId: id, limit: Self.page)
+        default: list = getMessageHistory(peerId: peerId(of: sel), limit: Self.page)
+        }
         messages[sel.key] = list
         hasEarlier[sel.key] = list.count == Int(Self.page)
         if windowOnScreen() { markSeen(sel) }
@@ -405,10 +568,15 @@ final class AppModel: ObservableObject {
     /// Inline reply from a notification banner.
     func reply(to channelKey: String, text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, channelKey != Channel.emergency.key else { return }
+        let channel = Channel(key: channelKey)
+        guard !t.isEmpty else { return }
         do {
-            _ = try sendDirectMessage(peerId: channelKey, text: t)
-            markSeen(.peer(channelKey))
+            switch channel {
+            case .emergency: return
+            case .peer(let id): _ = try sendDirectMessage(peerId: id, text: t)
+            case .group(let id): _ = try sendGroupMessage(groupId: id, text: t)
+            }
+            markSeen(channel)
         } catch {
             lastError = "Reply not sent: \(describe(error))"
         }
@@ -435,6 +603,7 @@ final class AppModel: ObservableObject {
             switch sel {
             case .emergency: _ = try sendBroadcastMessage(text: t)
             case .peer(let id): _ = try sendDirectMessage(peerId: id, text: t)
+            case .group(let id): _ = try sendGroupMessage(groupId: id, text: t)
             }
         } catch {
             lastError = "Message not sent: \(describe(error))"
@@ -496,9 +665,12 @@ final class AppModel: ObservableObject {
         if p != pinned { pinned = p }
     }
 
-    private func channelKey(_ m: ChatMessage) -> String {
-        guard let recipient = m.recipientId else { return Channel.emergency.key }
-        return m.isOutgoing ? recipient : m.senderId
+    /// The conversation a message belongs to. Group messages also have no recipient, so the
+    /// group is checked before the Emergency Channel.
+    private func channel(of m: ChatMessage) -> Channel {
+        if let gid = m.groupId { return .group(gid) }
+        guard let recipient = m.recipientId else { return .emergency }
+        return .peer(m.isOutgoing ? recipient : m.senderId)
     }
 
     fileprivate func peerUpserted(_ p: PeerInfo) {
@@ -513,7 +685,13 @@ final class AppModel: ObservableObject {
     }
 
     fileprivate func messageReceived(_ m: ChatMessage) {
-        let key = channelKey(m)
+        let channel = channel(of: m)
+        let key = channel.key
+        if let gid = m.groupId {
+            // Normally announced by `onGroupUpdated` first; fetch it if this message came sooner.
+            if groups[gid] == nil, let g = getGroup(groupId: gid) { groups[gid] = g }
+            groupLast[gid] = m
+        }
         if var list = messages[key] {
             if !list.contains(where: { $0.messageId == m.messageId }) {
                 list.append(m)
@@ -525,15 +703,15 @@ final class AppModel: ObservableObject {
         // Call-history entries only alert for calls the user missed.
         let alerts = !m.isOutgoing && !m.isRequest && (m.call == nil || m.call?.outcome == .missed)
         guard alerts else { return }
-        let channel: Channel = m.recipientId == nil ? .emergency : .peer(m.senderId)
         if isOnScreen(key) {
             markSeen(channel)
             return
         }
         refreshUnread()
-        notifier.showMessage(m, channelKey: key)
+        let groupName = m.groupId.map { groups[$0]?.name ?? "Group" }
+        notifier.showMessage(m, channelKey: key, groupName: groupName)
         if !NSApp.isActive {
-            NSApp.requestUserAttention(m.recipientId == nil ? .criticalRequest : .informationalRequest)
+            NSApp.requestUserAttention(channel == .emergency ? .criticalRequest : .informationalRequest)
         }
     }
 
@@ -550,7 +728,7 @@ final class AppModel: ObservableObject {
     /// Called when the user switches away: keep an unanswered call reachable via the floating panel.
     func appResignedActive() {
         if let c = call, c.state == .ringingIncoming {
-            notifier.showIncomingCall(from: peerName(c.peerId), mode: c.mode)
+            notifier.showIncomingCall(from: callerTitle(c), mode: c.mode, group: c.groupId != nil)
         }
     }
 
@@ -586,6 +764,28 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Calls the group's reachable members (up to 5); this device hosts and mixes the call.
+    func placeGroupCall(_ groupId: String, mode: CallMode) {
+        withMicrophone { [weak self] in
+            do {
+                try startGroupCall(groupId: groupId, mode: mode)
+            } catch {
+                self?.lastError = "Group call failed: \(describe(error))"
+            }
+        }
+    }
+
+    /// The group's name, for a group call.
+    func groupName(_ groupId: String) -> String {
+        groups[groupId]?.name ?? "Group"
+    }
+
+    /// Who is calling: "<group> · <host>" for a group call, otherwise the peer's name.
+    func callerTitle(_ c: ActiveCall) -> String {
+        if let gid = c.groupId { return "\(groupName(gid)) · \(peerName(c.peerId))" }
+        return peerName(c.peerId)
+    }
+
     func acceptIncoming() {
         withMicrophone { [weak self] in
             do {
@@ -605,16 +805,23 @@ final class AppModel: ObservableObject {
         setPttTransmitting(active: active)
     }
 
-    fileprivate func callStateChanged(_ peerId: String, _ state: CallState, _ mode: CallMode) {
+    fileprivate func remotePtt(_ peerId: String, _ talking: Bool) {
+        if talking { self.talking.insert(peerId) } else { self.talking.remove(peerId) }
+    }
+
+    fileprivate func callStateChanged(_ peerId: String, _ state: CallState, _ mode: CallMode, _ groupId: String?) {
+        // A group call from a group this device hasn't heard of yet: fetch it for its name.
+        if let gid = groupId, groups[gid] == nil, let g = getGroup(groupId: gid) { groups[gid] = g }
+        let active = ActiveCall(peerId: peerId, state: state, mode: mode, groupId: groupId)
         switch state {
         case .ringingIncoming, .ringingOutgoing, .ringingRemote:
-            call = ActiveCall(peerId: peerId, state: state, mode: mode)
+            call = active
             // The caller hears the other device ringing.
             if state == .ringingRemote { ringback.start() }
             if state == .ringingIncoming {
                 notifier.startRinging()
                 if !windowOnScreen() {
-                    notifier.showIncomingCall(from: peerName(peerId), mode: mode)
+                    notifier.showIncomingCall(from: callerTitle(active), mode: mode, group: groupId != nil)
                 }
                 NSApp.requestUserAttention(.criticalRequest)
             }
@@ -622,7 +829,7 @@ final class AppModel: ObservableObject {
             notifier.stopRinging()
             ringback.stop()
             notifier.cancelIncomingCall()
-            call = ActiveCall(peerId: peerId, state: state, mode: mode)
+            call = active
             muted = false
             pttActive = false
             do {
@@ -643,7 +850,8 @@ final class AppModel: ObservableObject {
             audio.stop()
             call = nil
             stats = nil
-            remoteTalking = false
+            talking = []
+            callParticipants = []
             pttActive = false
         }
     }
@@ -674,12 +882,15 @@ func describe(_ error: Error) -> String {
         case .AudioCodecFailure: return "audio codec failure"
         case .StorageFailure: return "storage failure"
         case .PeerNotFound: return "peer not reachable"
-        case .PeerNotDirect: return "voice calls need a direct (1-hop) link"
+        case .PeerNotDirect: return "calls reach up to 3 hops, and every device on the way needs TerraLink 0.7.0 or later"
         case .VoiceNeedsWifi: return "voice calls need Wi-Fi or Bluetooth (TerraLink 0.6.0 or later on both devices)"
         case .TooLongForLora: return "messages over LoRa must be 1,000 characters or shorter"
         case .CallInProgress: return "another call is in progress"
         case .NoActiveCall: return "no active call"
         case .InvalidInput: return "invalid input"
+        case .NotGroupAdmin: return "Only the group's creator can do that"
+        case .GroupNotFound: return "This group no longer exists here"
+        case .GroupFull: return "Groups hold up to 32 people"
         }
     }
     return error.localizedDescription

@@ -101,6 +101,8 @@ export interface Message {
   status: DeliveryStatus
   call: CallRecord | null
   isRequest: boolean
+  /** Set in a group chat (messages and call-history entries); `recipientId` is then null. */
+  groupId: string | null
   /** The text without its location line, and the location (split by the core). */
   body: string
   location: SharedLocation | null
@@ -113,8 +115,31 @@ export interface LocalIdentity {
 }
 
 export interface UnreadCount {
+  /** Null for the Emergency Channel, or for a group (`groupId` set). */
   peerId: string | null
   count: number
+  groupId: string | null
+}
+
+export interface GroupMember {
+  peerId: string
+  displayName: string
+  isMe: boolean
+  isReachable: boolean
+  canCall: boolean
+}
+
+export interface GroupInfo {
+  groupId: string
+  name: string
+  adminId: string
+  isAdmin: boolean
+  /** Everyone in the group (this PC included), the admin first. */
+  members: GroupMember[]
+  /** This PC left or was removed: the history stays, nothing new arrives. */
+  left: boolean
+  /** At least one other member can be called now. */
+  canCall: boolean
 }
 
 export interface PeerDetails {
@@ -143,8 +168,12 @@ export interface CallStats {
   packetsReceived: number
   transmitting: boolean
   muted: boolean
-  /** What carries the voice: "Wi-Fi", "Bluetooth", "Bluetooth Long Range" or "Reconnecting". */
+  /** What carries the voice: "Wi-Fi", "Bluetooth", "Wi-Fi · 2 hops" … or "Reconnecting". */
   transport: string
+  /** Set for a group call. */
+  groupId: string | null
+  /** Everyone in the call now (this PC included), the host first. */
+  participants: string[]
 }
 
 export interface Connectivity {
@@ -159,13 +188,19 @@ export interface Fix {
 }
 
 export interface ActiveCall {
+  /** The other device, or the host of a group call (this PC's own id when it hosts). */
   peerId: string
   state: CallState
   mode: CallMode
+  groupId: string | null
 }
 
-/** The Emergency Channel's key; a peer's conversation uses the peer id. */
+/** The Emergency Channel's key; a peer's conversation uses the peer id, a group `group:<id>`. */
 export const EMERGENCY = '#emergency'
+const GROUP = 'group:'
+export const groupKey = (groupId: string) => GROUP + groupId
+/** The group id of a conversation key, or null for the Emergency Channel and peers. */
+export const groupIdOf = (key: string) => (key.startsWith(GROUP) ? key.slice(GROUP.length) : null)
 
 // ---- Phase 2: diagnostics, long range, Bluetooth, setup check, updates ----
 

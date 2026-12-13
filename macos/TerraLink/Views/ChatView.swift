@@ -25,9 +25,20 @@ struct ChatView: View {
     }
 
     private var peerName: String {
-        if case .peer(let id) = channel { return model.peerName(id) }
-        return "Peer"
+        switch channel {
+        case .peer(let id): return model.peerName(id)
+        case .group(let id): return model.groupName(id)
+        case .emergency: return "Peer"
+        }
     }
+
+    private var group: GroupInfo? {
+        if case .group(let id) = channel { return model.groups[id] }
+        return nil
+    }
+
+    /// A group this device has left (or was removed from): history only.
+    private var readOnly: Bool { group?.left == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,7 +46,8 @@ struct ChatView: View {
             Divider()
             if let p = peer, p.slowRoute { LoraBanner() } else if let p = peer, p.status.route == .bluetooth { BluetoothBanner(canCall: p.status.canCall, hint: p.status.callHint) }
             if case .peer(let id) = channel { ChatTrustBanner(peerId: id) }
-            if searching {
+            if let g = group { GroupBanner(left: g.left) }
+            if searching && group == nil {
                 searchBar
                 Divider()
                 searchResults
@@ -47,18 +59,32 @@ struct ChatView: View {
                 LocationChip(share: share, onClear: clearShare)
             }
             Divider()
-            Composer(
-                text: $draft,
-                placeholder: channel == .emergency ? "Broadcast to everyone in range" : "Message",
-                tint: channel == .emergency ? .red : .accentColor,
-                onSend: send,
-                canSendEmpty: share.location != nil,
-                onLocation: channel == .emergency ? shareLocation : nil,
-                locationBusy: share == .locating
-            )
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(minHeight: bottomBarHeight)
+            if readOnly {
+                Text("You're no longer in this group")
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: bottomBarHeight)
+            } else {
+                Composer(
+                    text: $draft,
+                    placeholder: placeholder,
+                    tint: channel == .emergency ? .red : .accentColor,
+                    onSend: send,
+                    canSendEmpty: share.location != nil,
+                    onLocation: channel == .emergency ? shareLocation : nil,
+                    locationBusy: share == .locating
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(minHeight: bottomBarHeight)
+            }
+        }
+    }
+
+    private var placeholder: String {
+        switch channel {
+        case .emergency: return "Broadcast to everyone in range"
+        case .group(let id): return "Message \(model.groupName(id))"
+        case .peer: return "Message"
         }
     }
 
@@ -84,7 +110,8 @@ struct ChatView: View {
                                            highlighted: highlighted == msg.messageId)
                             } else {
                                 MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
-                                              highlighted: highlighted == msg.messageId)
+                                              highlighted: highlighted == msg.messageId,
+                                              showStatus: msg.groupId == nil)
                             }
                         }
                         .id(msg.messageId)
@@ -204,7 +231,8 @@ struct ChatView: View {
                     PeerInfoView(peerId: id).environmentObject(model)
                 }
                 Spacer()
-                if let p = peer, p.status.isDirect {
+                // Calls work up to 3 hops away; the core says when they can reach this peer.
+                if let p = peer {
                     let help = p.status.canCall ? "" : p.status.callHint
                     Button { model.placeCall(to: id, mode: .fullDuplex) } label: {
                         Label("Call", systemImage: "phone.fill")
@@ -217,16 +245,66 @@ struct ChatView: View {
                     .disabled(model.call != nil || !p.status.canCall)
                     .help(help)
                 }
+            case .group(let id):
+                groupHeader(id)
             }
-            Button { searching ? closeSearch() : (searching = true) } label: {
-                Image(systemName: "magnifyingglass")
+            // The core searches direct conversations and the Emergency Channel only.
+            if group == nil {
+                Button { searching ? closeSearch() : (searching = true) } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+                .keyboardShortcut("f", modifiers: .command)
+                .help("Search messages (⌘F)")
             }
-            .buttonStyle(.borderless)
-            .keyboardShortcut("f", modifiers: .command)
-            .help("Search messages (⌘F)")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
+    }
+
+    @ViewBuilder
+    private func groupHeader(_ id: String) -> some View {
+        let g = group
+        Button { showInfo = true } label: {
+            HStack(spacing: 10) {
+                GroupAvatar(font: .title2, color: g?.left == true ? .secondary : .accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.groupName(id)).font(.headline).lineLimit(1)
+                    Text(groupSubtitle(g))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Group info")
+        .sheet(isPresented: $showInfo) {
+            GroupInfoView(groupId: id).environmentObject(model)
+        }
+        Spacer()
+        let callable = g.map { $0.canCall && !$0.left } ?? false
+        let help = callable ? "" : (g?.left == true ? "You're no longer in this group" : "No member can be reached for a call right now")
+        Button { model.placeGroupCall(id, mode: .fullDuplex) } label: {
+            Label("Call group", systemImage: "phone.fill")
+        }
+        .disabled(model.call != nil || !callable)
+        .help(help)
+        Button { model.placeGroupCall(id, mode: .pushToTalk) } label: {
+            Label("Group walkie-talkie", systemImage: "dot.radiowaves.left.and.right")
+        }
+        .disabled(model.call != nil || !callable)
+        .help(help)
+    }
+
+    /// "4 members · 2 in reach".
+    private func groupSubtitle(_ g: GroupInfo?) -> String {
+        guard let g else { return "" }
+        if g.left { return "You're no longer in this group" }
+        let count = g.members.count == 1 ? "1 member" : "\(g.members.count) members"
+        let reachable = g.members.filter { !$0.isMe && $0.isReachable }.count
+        return "\(count) · \(reachable) in reach"
     }
 
     private func send() {
@@ -405,6 +483,8 @@ struct MessageBubble: View {
     let message: ChatMessage
     let showSender: Bool
     var highlighted = false
+    /// Delivery marks; group messages have none (they are flooded without confirmations).
+    var showStatus = true
 
     static let timeFormat: DateFormatter = {
         let f = DateFormatter()
@@ -429,7 +509,7 @@ struct MessageBubble: View {
                     Text("·")
                     Text(message.hops <= 1 ? "Direct" : "\(message.hops) hops")
                 }
-                if message.isOutgoing {
+                if message.isOutgoing && showStatus {
                     StatusMark(status: message.status)
                 }
             }
@@ -750,6 +830,24 @@ struct LoraBanner: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(PeerTelemetry.loraColor.opacity(0.14))
+    }
+}
+
+/// Under a group chat's header: group messages aren't confirmed, or this device has left.
+struct GroupBanner: View {
+    let left: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: left ? "person.crop.circle.badge.xmark" : "info.circle").foregroundColor(.secondary)
+            Text(left ? "You're no longer in this group. Its history stays here, read-only."
+                      : "Group messages aren't confirmed; members out of range may miss them.")
+                .font(.callout)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08))
     }
 }
 

@@ -43,7 +43,12 @@
   import battery5 from '@fluentui/svg-icons/icons/battery_5_20_regular.svg?raw'
   import battery8 from '@fluentui/svg-icons/icons/battery_8_20_regular.svg?raw'
   import battery10 from '@fluentui/svg-icons/icons/battery_10_20_regular.svg?raw'
-  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10 }
+  import people from '@fluentui/svg-icons/icons/people_team_20_filled.svg?raw'
+  import peopleAdd from '@fluentui/svg-icons/icons/people_add_20_regular.svg?raw'
+  import personAdd from '@fluentui/svg-icons/icons/person_add_20_regular.svg?raw'
+  import personDelete from '@fluentui/svg-icons/icons/person_delete_20_regular.svg?raw'
+  import leave from '@fluentui/svg-icons/icons/arrow_exit_20_regular.svg?raw'
+  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave }
   export type IconName = keyof typeof icons
 </script>
 

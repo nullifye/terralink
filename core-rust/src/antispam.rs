@@ -41,7 +41,12 @@ pub const CALL_INVITE_GAP_MS: u64 = 15_000;
 pub const LINK: Rate = Rate { capacity: 300.0, per_sec: 60.0 };
 /// Voice frames of a call over one neighbour's Bluetooth link (50 a second, or 25 on a slow
 /// link), counted apart from `LINK` so a call never starves chat and call signals.
-pub const VOICE: Rate = Rate { capacity: 100.0, per_sec: 55.0 };
+/// A neighbour that relays calls for others carries a few streams, so this allows about two.
+pub const VOICE: Rate = Rate { capacity: 200.0, per_sec: 110.0 };
+/// Voice packets from one source that this node relays towards someone further away.
+pub const VOICE_RELAY: Rate = Rate { capacity: 120.0, per_sec: 60.0 };
+/// Group messages from one source (delivered and relayed): 20, then one a second.
+pub const GROUPS: Rate = Rate { capacity: 20.0, per_sec: 1.0 };
 /// Unicast envelopes from one source relayed through this node.
 pub const RELAY: Rate = Rate { capacity: 60.0, per_sec: 10.0 };
 
@@ -106,6 +111,8 @@ pub struct AntiSpamGuard {
     links: Mutex<LruCache<String, Bucket>>,
     voices: Mutex<LruCache<String, Bucket>>,
     relays: Mutex<LruCache<String, Bucket>>,
+    voice_relays: Mutex<LruCache<String, Bucket>>,
+    groups: Mutex<LruCache<String, Bucket>>,
 }
 
 fn lru<V>() -> Mutex<LruCache<String, V>> {
@@ -122,6 +129,8 @@ impl AntiSpamGuard {
             links: lru(),
             voices: lru(),
             relays: lru(),
+            voice_relays: lru(),
+            groups: lru(),
         }
     }
 
@@ -256,6 +265,16 @@ impl AntiSpamGuard {
     /// A unicast envelope from `src` that this node relays for someone else (mesh limit).
     pub fn allow_relay(&self, src: &str, now_ms: u64) -> bool {
         take(&self.relays, src, RELAY, now_ms)
+    }
+
+    /// A voice packet from `src` that this node relays for someone else's call.
+    pub fn allow_voice_relay(&self, src: &str, now_ms: u64) -> bool {
+        take(&self.voice_relays, src, VOICE_RELAY, now_ms)
+    }
+
+    /// A group message flood, keyed like broadcasts by (link, source). Trusted sources pass.
+    pub fn allow_group(&self, key: &str, src: &str, now_ms: u64) -> bool {
+        self.is_trusted(src) || take(&self.groups, key, GROUPS, now_ms)
     }
 }
 

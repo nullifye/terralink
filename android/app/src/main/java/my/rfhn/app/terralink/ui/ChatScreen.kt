@@ -88,6 +88,7 @@ import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallMissedOutgoing
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Warning
@@ -148,6 +149,19 @@ private fun BluetoothBanner(canCall: Boolean, callHint: String) {
     }
 }
 
+/** Shown at the top of every group chat: group messages are flooded, never confirmed. */
+@Composable
+private fun GroupBanner() {
+    Row(
+        Modifier.fillMaxWidth().background(tl.secondary.copy(alpha = 0.10f)).padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Groups, null, tint = tl.secondary, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("Group messages aren't confirmed; members out of range may miss them", color = tl.secondary, fontSize = 12.sp)
+    }
+}
+
 /** Shown in a chat whose route crosses a LoRa radio link. */
 @Composable
 private fun LoraBanner() {
@@ -170,6 +184,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
     val all by NodeRepository.messages.collectAsStateWithLifecycle()
     val peers by NodeRepository.peers.collectAsStateWithLifecycle()
     val call by NodeRepository.call.collectAsStateWithLifecycle()
+    val groups by NodeRepository.groups.collectAsStateWithLifecycle()
     val messages = all[channel.key].orEmpty()
     val earlier = NodeRepository.hasEarlier.collectAsStateWithLifecycle().value[channel.key] == true
     var draft by rememberSaveable(channel.key) { mutableStateOf("") }
@@ -250,10 +265,16 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
 
     val peerId = (channel as? Channel.Peer)?.peerId
     val peer = peerId?.let { peers[it] }
-    val direct = peer != null && peer.status.canCall
+    // Calls reach up to 3 hops now: the core's can_call alone decides.
+    val canCall = peer != null && peer.status.canCall
     val bluetooth = peer != null && peer.status.route == uniffi.terralink_core.RouteKind.BLUETOOTH
+    val groupId = (channel as? Channel.Group)?.groupId
+    val group = groupId?.let { groups[it] }
+    // Left or removed (or gone from this device): the history stays, read-only.
+    val groupLeft = groupId != null && (group == null || group.left)
     var showInfo by rememberSaveable(channel.key) { mutableStateOf(false) }
     if (showInfo && peerId != null) PeerInfoSheet(peerId) { showInfo = false }
+    if (showInfo && groupId != null) GroupInfoSheet(groupId) { showInfo = false }
 
     // "Share my location" (Emergency Channel): the fix waits in a chip above the field until Send.
     val ctx = LocalContext.current
@@ -304,11 +325,13 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                     },
                     title = {
                         Row(
-                            Modifier.then(if (peerId != null) Modifier.clickable { showInfo = true } else Modifier),
+                            Modifier.then(if (peerId != null || groupId != null) Modifier.clickable { showInfo = true } else Modifier),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (emergency) {
                                 Icon(Icons.Filled.Warning, null, tint = tl.red, modifier = Modifier.size(30.dp))
+                            } else if (groupId != null) {
+                                GroupAvatar(if (group?.left == true) tl.secondary else tl.accent, Modifier.size(34.dp))
                             } else {
                                 Icon(Icons.Filled.AccountCircle, null, tint = tl.accent, modifier = Modifier.size(34.dp))
                             }
@@ -316,7 +339,11 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                             Column {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        if (emergency) "Emergency Channel" else NodeRepository.peerName(peerId!!),
+                                        when {
+                                            emergency -> "Emergency Channel"
+                                            groupId != null -> group?.name?.ifBlank { null } ?: "Group"
+                                            else -> NodeRepository.peerName(peerId!!)
+                                        },
                                         fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = tl.text,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
                                     )
@@ -337,6 +364,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                     Text(
                                         when {
                                             emergency -> "Signed broadcast · relayed up to 5 hops"
+                                            groupId != null -> if (groupLeft) "You're no longer in this group" else memberCountLabel(group!!.members.size)
                                             peer == null -> "Out of range · messages are queued"
                                             else -> chatSubtitle(peer)
                                         },
@@ -347,10 +375,23 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         }
                     },
                     actions = {
-                        IconButton(onClick = { searching = true }) {
-                            Icon(Icons.Filled.Search, "Search messages", tint = tl.accent)
+                        // The core searches 1:1 chats and the Emergency Channel only.
+                        if (groupId == null) {
+                            IconButton(onClick = { searching = true }) {
+                                Icon(Icons.Filled.Search, "Search messages", tint = tl.accent)
+                            }
                         }
-                        if (direct) {
+                        if (groupId != null) {
+                            val enabled = group != null && group.canCall && !groupLeft && call == null
+                            val tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f)
+                            IconButton(onClick = { NodeRepository.placeGroupCall(groupId, CallMode.FULL_DUPLEX) }, enabled = enabled) {
+                                Icon(Icons.Filled.Call, "Call group", tint = tint)
+                            }
+                            IconButton(onClick = { NodeRepository.placeGroupCall(groupId, CallMode.PUSH_TO_TALK) }, enabled = enabled) {
+                                Icon(Icons.Filled.Sensors, "Group walkie-talkie", tint = tint)
+                            }
+                        }
+                        if (canCall) {
                             IconButton(onClick = { NodeRepository.placeCall(peerId!!, CallMode.FULL_DUPLEX) }, enabled = call == null) {
                                 Icon(Icons.Filled.Call, "Voice call", tint = if (call == null) tl.accent else tl.secondary)
                             }
@@ -363,6 +404,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                 HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
                 if (peer != null && peer.slowRoute) LoraBanner() else if (bluetooth) BluetoothBanner(peer!!.status.canCall, peer.status.callHint)
                 if (peerId != null) ChatTrustBanner(peerId)
+                if (groupId != null) GroupBanner()
             }
         },
         bottomBar = {
@@ -370,7 +412,12 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                 Column {
                     HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
                     if (emergency && share != Share.Idle) LocationChip(share, onClear = ::clearShare)
-                    Composer(
+                    if (groupLeft) {
+                        Text(
+                            "You're no longer in this group", color = tl.secondary, fontSize = 14.sp, textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
+                        )
+                    } else Composer(
                         text = draft,
                         onText = { draft = it.take(2000) },
                         placeholder = if (emergency) "Broadcast to everyone in range" else "Message",
@@ -404,12 +451,19 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Icon(
-                    if (emergency) Icons.Filled.Warning else Icons.Filled.Forum, null,
-                    tint = tl.secondary.copy(alpha = 0.5f), modifier = Modifier.size(48.dp),
+                    when {
+                        emergency -> Icons.Filled.Warning
+                        groupId != null -> Icons.Filled.Groups
+                        else -> Icons.Filled.Forum
+                    },
+                    null, tint = tl.secondary.copy(alpha = 0.5f), modifier = Modifier.size(48.dp),
                 )
                 Text(
-                    if (emergency) "No broadcasts yet. Messages here reach every TerraLink device in the mesh."
-                    else "No messages yet. Say hello!",
+                    when {
+                        emergency -> "No broadcasts yet. Messages here reach every TerraLink device in the mesh."
+                        groupId != null -> "No messages yet. Messages here reach every member in range."
+                        else -> "No messages yet. Say hello!"
+                    },
                     color = tl.secondary, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 12.dp),
                 )
             }
@@ -432,8 +486,15 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                 items(messages, key = { it.messageId }) { m ->
                     val record = m.call
                     val lit = highlighted == m.messageId
-                    if (record != null) CallNotice(m, record, peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer", lit)
-                    else MessageBubble(m, showSender = emergency || !m.isOutgoing, highlighted = lit)
+                    if (record != null) {
+                        // In a group the entry names the call's host.
+                        val who = if (groupId != null) m.senderName
+                        else peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer"
+                        CallNotice(m, record, who, group = groupId != null, highlighted = lit)
+                    } else {
+                        // Group messages go out to the mesh unconfirmed: no delivery marks.
+                        MessageBubble(m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null)
+                    }
                 }
             }
         }
@@ -542,7 +603,7 @@ private fun matchExcerpt(text: String, query: String, mark: Color): AnnotatedStr
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Boolean = false) {
+private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Boolean = false, ticks: Boolean = true) {
     val mine = m.isOutgoing
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -578,7 +639,8 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
                 if (i > 0) Text("·", color = tl.secondary, fontSize = 11.sp)
                 Text(s, color = tl.secondary, fontSize = 11.sp, fontWeight = if (i == 0 && showSender) FontWeight.SemiBold else FontWeight.Normal)
             }
-            if (mine) StatusMark(m.status)
+            // Without ticks only a failure shows.
+            if (mine && (ticks || m.status == DeliveryStatus.FAILED)) StatusMark(m.status)
         }
         // Long-press for the message menu (Retry for a failed message, Copy).
         Box {
@@ -643,23 +705,36 @@ private fun copyToClipboard(ctx: android.content.Context, text: String) {
 
 /** Centered system-style row for a call event (completed, declined, missed …). */
 @Composable
-private fun CallNotice(m: ChatMessage, c: CallRecord, peerName: String, highlighted: Boolean = false) {
+private fun CallNotice(m: ChatMessage, c: CallRecord, peerName: String, group: Boolean = false, highlighted: Boolean = false) {
     val ptt = c.mode == CallMode.PUSH_TO_TALK
-    val kind = if (ptt) "walkie-talkie call" else "voice call"
+    val kind = when {
+        group && ptt -> "group walkie-talkie"
+        group -> "group call"
+        ptt -> "walkie-talkie call"
+        else -> "voice call"
+    }
     val out = m.isOutgoing
     val (icon, text, alert) = when (c.outcome) {
         CallOutcome.COMPLETED -> Triple(
             if (ptt) Icons.Filled.Sensors else if (out) Icons.AutoMirrored.Filled.CallMade else Icons.AutoMirrored.Filled.CallReceived,
-            "${if (ptt) "Walkie-talkie" else "Voice call"} · ${formatDuration(c.durationSecs.toInt())}",
+            "${if (group || !ptt) kind.replaceFirstChar { it.uppercase() } else "Walkie-talkie"} · ${formatDuration(c.durationSecs.toInt())}",
             false,
         )
         CallOutcome.DECLINED -> Triple(
             Icons.Filled.CallEnd,
-            if (out) "$peerName declined your $kind" else "You declined a $kind",
+            when {
+                !out -> "You declined a $kind"
+                group -> "Your $kind was declined"
+                else -> "$peerName declined your $kind"
+            },
             out,
         )
-        CallOutcome.MISSED -> Triple(Icons.Filled.PhoneMissed, "Missed $kind", true)
-        CallOutcome.NO_ANSWER -> Triple(Icons.AutoMirrored.Filled.CallMissedOutgoing, "$peerName didn't answer", true)
+        CallOutcome.MISSED -> Triple(Icons.Filled.PhoneMissed, if (group) "Missed $kind from $peerName" else "Missed $kind", true)
+        CallOutcome.NO_ANSWER -> Triple(
+            Icons.AutoMirrored.Filled.CallMissedOutgoing,
+            if (group) "No one answered the $kind" else "$peerName didn't answer",
+            true,
+        )
         CallOutcome.CANCELLED -> Triple(Icons.Filled.CallEnd, "Cancelled $kind", false)
         CallOutcome.FAILED -> Triple(Icons.Filled.PhoneDisabled, "${kind.replaceFirstChar { it.uppercase() }} failed", true)
     }

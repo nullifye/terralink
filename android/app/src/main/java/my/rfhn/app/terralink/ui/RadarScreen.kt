@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Eco
+import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Smartphone
@@ -85,6 +87,7 @@ import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.net.P2pRole
 import uniffi.terralink_core.CallMode
+import uniffi.terralink_core.GroupInfo
 import uniffi.terralink_core.PeerInfo
 import uniffi.terralink_core.RouteKind
 
@@ -96,11 +99,19 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
     val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
     val identity by NodeRepository.identity.collectAsStateWithLifecycle()
     val call by NodeRepository.call.collectAsStateWithLifecycle()
+    val groups by NodeRepository.groups.collectAsStateWithLifecycle()
+    val messages by NodeRepository.messages.collectAsStateWithLifecycle()
     var showAdd by remember { mutableStateOf(false) }
+    var showNewGroup by remember { mutableStateOf(false) }
     val prefs = LocalContext.current.getSharedPreferences("terralink", Context.MODE_PRIVATE)
     var showMap by remember { mutableStateOf(prefs.getBoolean(MAP_PREF, false)) }
 
     val sorted = peers.values.sortedWith(compareBy<PeerInfo>({ it.hopCount.toInt() }, { it.displayName.lowercase() }))
+    // Most recent conversation first.
+    val groupList = groups.values.sortedWith(
+        compareByDescending<GroupInfo> { messages[Channel.Group(it.groupId).key]?.lastOrNull()?.timestampEpoch ?: 0uL }
+            .thenBy { it.name.lowercase() },
+    )
 
     Scaffold(
         containerColor = tl.bg,
@@ -147,6 +158,28 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
                 }
             }
             item {
+                SectionHeader("Groups")
+                GroupCard {
+                    groupList.forEach { g ->
+                        val channel = Channel.Group(g.groupId)
+                        ListRow(
+                            icon = Icons.Filled.Groups, tint = if (g.left) tl.secondary else tl.accent,
+                            title = g.name.ifBlank { "Group" },
+                            subtitle = groupPreview(g, messages[channel.key]?.lastOrNull()),
+                            onClick = { onOpen(channel) },
+                        ) {
+                            UnreadBadge(unread[channel.key] ?: 0)
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary)
+                        }
+                        RowDivider()
+                    }
+                    ListRow(
+                        icon = Icons.Filled.GroupAdd, tint = tl.accent, title = "New group", titleColor = tl.accent,
+                        onClick = { showNewGroup = true },
+                    )
+                }
+            }
+            item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { SectionHeader("Nearby (${peers.size})") }
                     NearbyViewToggle(showMap, Modifier.padding(end = 24.dp, top = 14.dp)) {
@@ -189,6 +222,15 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
     }
 
     if (showAdd) AddPeerDialog { showAdd = false }
+    if (showNewGroup) {
+        NewGroupSheet(
+            onDismiss = { showNewGroup = false },
+            onCreated = {
+                showNewGroup = false
+                onOpen(Channel.Group(it))
+            },
+        )
+    }
 }
 
 private const val MAP_PREF = "nearby_map"

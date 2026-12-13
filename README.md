@@ -1,6 +1,7 @@
 # Project TerraLink — Off-Grid P2P Emergency & Local Communication
 
-Zero-internet peer-to-peer text messaging, multi-hop mesh relay, and full-duplex / push-to-talk voice over local
+Zero-internet peer-to-peer text messaging, group chats, multi-hop mesh relay, and full-duplex / push-to-talk voice
+(1:1 and group, up to 3 hops) over local
 wireless networks (shared Wi-Fi/LAN, mobile hotspot, Android Wi-Fi Direct group), with Bluetooth LE links when there
 is no Wi-Fi and Meshtastic LoRa radios for kilometre range. See [PRD.md](PRD.md).
 
@@ -19,9 +20,10 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
 | Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
+| Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member leaves or is removed |
 | Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; voice as raw UDP over IP, or as link frames ahead of other traffic over Bluetooth |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
-| Voice | Opus 16 kHz / 20 ms with in-band FEC: 20 kbps over Wi-Fi, 16 kbps over Bluetooth, 10 kbps (two frames per packet) on Bluetooth Long Range or a congested link; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; lock-free SPSC rings, no allocation on the audio thread |
+| Voice | Opus 16 kHz / 20 ms with in-band FEC: 20 kbps over Wi-Fi, 16 kbps over Bluetooth or relays, 10 kbps (two frames per packet) on Bluetooth Long Range or a congested link; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; relayed packets carry a 34-byte routing header in front and stay end-to-end encrypted; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; up to 5 streams mixed for group calls; lock-free SPSC rings, no allocation on the audio thread |
 | Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered → Read, or Failed), unread counts that survive a restart, paged history and search |
 | Shared UI rules | `labels.rs` works out what both apps show about a peer (route kind, whether it can be called, distance, signal, route, battery, sound and beacon labels) and hands it over in `PeerInfo.status`, so Android, the Mac and Windows always agree |
 
@@ -192,13 +194,44 @@ publishes the release, and the apps find it on their next check.
 - **Unread counts** are stored with the messages, so they survive a restart. They show inside the chat bubble in the
   Nearby list. Missed calls count too; message requests and blocked peers never do.
 
+## Groups
+
+- **Create a group** from the chat list (*New group*): give it a name and pick members from your **trusted** peers. Up
+  to 32 people. The creator is the group's admin: only they add, remove and rename; anyone can leave. When the admin
+  leaves, the group ends for everyone.
+- **Keys:** each group has its own random key. The admin gives it to each member inside their end-to-end encrypted
+  session, and sends it again every 30 s to members who haven't confirmed it, so someone out of range at the time
+  gets it when they come back. Removing a member, or a member leaving, switches the group to a new key that the
+  departed member never gets; messages sent with the old key are still read for 10 minutes so none in flight are lost.
+- **Delivery:** group messages are flooded through the mesh like the Emergency Channel. There are no delivery marks and
+  no retries: members out of range when a message is sent miss it, which the chat says in a banner. Relays forward
+  them without being able to read them. Only devices on 0.7.0 or later relay group messages; older neighbours are
+  skipped, so they never see a frame they don't understand.
+- **Authenticity:** every group message is signed by its sender's identity key, and only current members' messages are
+  shown.
+- **Privacy:** relays see the group's random id, the key number and the sender's PeerID, but not the text or the
+  group's name and members.
+
 ## Calls
 
-- Full-duplex voice calls and push-to-talk walkie-talkie work over a direct Wi-Fi link (Wi-Fi, a hotspot or Wi-Fi
-  Direct) or a direct Bluetooth link. Over LoRa or a relay the call buttons are disabled, and their hint says why.
-- A call follows the link: when Wi-Fi arrives during a Bluetooth call the call moves to Wi-Fi, and back to Bluetooth
-  when Wi-Fi goes. The call screen shows what carries it (*Via Wi-Fi*, *Via Bluetooth*, *Via Bluetooth Long Range*).
-- A call whose peer has had no direct link for 10 s ends as *connection lost*.
+- Full-duplex voice calls and push-to-talk walkie-talkie work over Wi-Fi (Wi-Fi, a hotspot or Wi-Fi Direct) and
+  Bluetooth links, directly or **through up to 3 hops** (from 0.7.0). Over LoRa, or more than 3 hops away, the call
+  buttons are disabled, and their hint says why.
+- **Calls through relays:** voice packets get a small routing header and are passed on by the devices in between, which
+  can't decrypt them. Each relay adds about 5–10 ms over Wi-Fi and 30–50 ms over Bluetooth. Every device on the way
+  needs 0.7.0 or later; otherwise the hint reads *Calls through relays need TerraLink 0.7.0 or later on every device*.
+  Relaying a call costs the devices in between some battery and bandwidth, like relaying messages. Bluetooth Long
+  Range hops don't carry relayed calls.
+- A call follows the route: when Wi-Fi arrives during a Bluetooth call the call moves to Wi-Fi, and back to Bluetooth
+  when Wi-Fi goes, and a relayed call switches to a direct link when one appears. The call screen shows what carries
+  it (*Via Wi-Fi*, *Via Bluetooth*, *Via Bluetooth Long Range*, *Via Wi-Fi · 2 hops*).
+- A call whose peer has had no route for 10 s ends as *connection lost*. Devices on 0.7.0 send a small keepalive every
+  500 ms even when quiet, so a relay that disappears also ends the call within 10 s.
+- **Group calls** (call or walkie-talkie, from a group chat): the caller hosts. It rings up to 5 members it can reach
+  and sends each one a mix of everyone else's voice, so members only need a route to the host, not to each other. A
+  member who hangs up leaves the call; when the host hangs up it ends for everyone. The call screen lists who is in
+  the call and, on walkie-talkie, who is talking. Voice between two members passes through the host's mix, which adds
+  roughly 60–100 ms compared with a 1:1 call.
 - The caller sees *Connecting…* until the other device rings, then *Ringing…* with a ringback tone (425 Hz, 1 s on,
   4 s off) until the call is answered, declined or cancelled. Devices before 0.5.2 don't report ringing; the caller
   then treats the invite reaching them as ringing.
@@ -216,7 +249,7 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
   so delay stays low. Voice uses 16 kbps, and 10 kbps with two frames per packet when the link is on Long Range or
   can't keep up. While a call uses a link, Android asks for a fast connection interval; a Mac does too when the
   other device opened the link. Both devices need 0.6.0 or later; with an older one the hint reads *Bluetooth calls
-  need TerraLink 0.6.0 or later on both devices*. Calls don't cross Bluetooth relays.
+  need TerraLink 0.6.0 or later on both devices*. From 0.7.0, calls also cross Bluetooth relays (see Calls).
 - **Fallback only:** a Bluetooth link opens only when IP doesn't reach the peer, and closes as soon as Wi-Fi does.
   Up to 6 links at a time.
 - **No pairing:** links are BLE L2CAP channels (connection-oriented, unencrypted at the Bluetooth layer; the Noise
@@ -375,6 +408,8 @@ Tap a chat header (or click it on the Mac or Windows) to open the peer info scre
   | Direct messages per sender | burst of 10, then 1 every 2 s. A sender who empties the bucket is muted for 60 s, and dropped messages get no delivery receipt, so the sender's app retries later. |
   | Call invites per sender | 1 every 15 s. A redial right after a decline is declined automatically; an answered call resets this. |
   | Emergency broadcasts per sender | burst of 10, then 1 every 5 s (signature checked first) |
+  | Group messages per sender | burst of 20, then 1/s |
+  | Relayed voice per sender | burst of 120, then 60 packets/s |
   | Handshakes per sender | burst of 6, then 1 every 10 s |
   | Relayed envelopes per sender | burst of 60, then 10/s |
   | Frames per direct link | burst of 300, then 60/s |
@@ -408,7 +443,6 @@ SwiftUI), not the Rust core. The PRD's fallback (XML Views on Android) is the ne
   expose, and usually pairing. L2CAP channels connect straight from a BLE scan. Bluetooth calls ride the same links
   instead of a separate RFCOMM voice channel, and keep TerraLink's encryption rather than the PRD's plaintext JSON
   control messages and `0xAA55` framing. The PRD's heartbeat watchdog becomes the 10 s lost-link timer.
-- **Voice is direct-link only** (no multi-hop voice) and 1:1 (no group calls).
 - **LoRa runs on existing Meshtastic radios** rather than custom firmware: off-the-shelf boards, no flashing of our
   own code, and the radios' own relaying.
 - Android uses a Wi-Fi Direct **group** (legacy-client compatible) instead of `LocalOnlyHotspot`, so Macs can join.

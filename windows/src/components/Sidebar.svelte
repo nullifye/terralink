@@ -1,8 +1,8 @@
-<!-- The NavigationView-style pane: app title and network, global commands, then Pinned, Nearby
-     and Known Devices (as in the Mac's RadarSidebar), with you and Settings at the bottom. -->
+<!-- The NavigationView-style pane: app title and network, global commands, then Pinned, Groups,
+     Nearby and Known Devices (as in the Mac's RadarSidebar), with you and Settings at the bottom. -->
 <script lang="ts">
   import { app, beaconLabel, type BeaconMode } from '../lib/app.svelte'
-  import { EMERGENCY } from '../lib/types'
+  import { EMERGENCY, groupKey, type Message } from '../lib/types'
   import Dialog from './Dialog.svelte'
   import Icon from './Icon.svelte'
   import KnownRow from './KnownRow.svelte'
@@ -42,6 +42,13 @@
 
   async function saveName() {
     if (await app.rename(newName)) renaming = false
+  }
+
+  /** "Aina: On my way", "You: …", or a call entry, for a group row's second line. */
+  function preview(m: Message | undefined, memberCount: number): string {
+    if (!m) return `${memberCount} member${memberCount === 1 ? '' : 's'}`
+    if (m.call) return m.call.mode === 'pushToTalk' ? 'Group walkie-talkie' : 'Group call'
+    return `${m.isOutgoing ? 'You' : m.senderName}: ${m.body || (m.location ? 'Shared a location' : m.text)}`
   }
 
   function keyActivate(e: KeyboardEvent, key: string) {
@@ -103,6 +110,31 @@
         <div class="caption secondary">Who's reachable and how</div>
       </div>
     </div>
+
+    <div class="section caption body-strong with-action">
+      <span>Groups{app.sortedGroups.length ? ` (${app.sortedGroups.length})` : ''}</span>
+      <button class="subtle square small" title="New group" aria-label="New group" onclick={() => (app.showNewGroup = true)}>
+        <Icon name="peopleAdd" size={16} />
+      </button>
+    </div>
+    {#if app.sortedGroups.length === 0}
+      <div class="empty caption secondary">
+        Chat and call with several trusted peers at once.
+        <button class="link caption" onclick={() => (app.showNewGroup = true)}>New group</button>
+      </div>
+    {/if}
+    {#each app.sortedGroups as g (g.groupId)}
+      {@const key = groupKey(g.groupId)}
+      <div class="item" class:selected={selected(key)} role="button" tabindex="0"
+        onclick={() => app.open(key)} onkeydown={(e) => keyActivate(e, key)}>
+        <div class="row-icon" style="color:{g.left ? 'var(--text-3)' : 'var(--accent-text)'}"><Icon name="people" size={18} /></div>
+        <div class="text">
+          <div class="body-strong ellipsis">{g.name}</div>
+          <div class="caption secondary ellipsis">{g.left ? "You're no longer in this group" : preview(app.groupPreviews[g.groupId], g.members.length)}</div>
+        </div>
+        {#if app.unread[key]}<span class="info-badge">{app.unread[key]}</span>{/if}
+      </div>
+    {/each}
 
     <div class="section caption body-strong">Nearby ({app.sortedPeers.length})</div>
     {#if app.sortedPeers.length === 0}
@@ -278,6 +310,15 @@
     transform: translateY(-50%);
   }
   .row-icon { width: 20px; display: flex; justify-content: center; }
+  .with-action {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 8px;
+    padding-bottom: 0;
+    padding-right: 10px;
+  }
+  .small { min-height: 28px; width: 28px; color: var(--accent-text); }
   .text { flex: 1; min-width: 0; }
   .empty { padding: 4px 16px 8px; }
   .more { margin: 4px 16px; }

@@ -5,6 +5,11 @@
 //!  UDP RX task ──push_packet──▶ [SPSC packet ring] ──▶ jitter buffer ──Opus decode/FEC/PLC──▶ read_playback ──▶ speaker
 //! ```
 //!
+//! A call has up to `MAX_STREAMS` incoming streams, one per participant the device hears
+//! directly: each has its own jitter buffer and decoder, and the speaker plays their sum. The
+//! host of a group call also gets each decoded stream back (`pop_decoded`), to mix every
+//! member's audio for the others.
+//!
 //! All buffers are allocated once. The audio-thread entry points (`write_capture`,
 //! `read_playback`) only use `try_lock` (never blocking) and never allocate; Opus
 //! decoding happens at playout time so forward error correction and packet-loss
@@ -34,7 +39,11 @@ pub const BLE_BITRATE: i32 = 16_000;
 pub const BLE_SLOW_BITRATE: i32 = 10_000;
 const CAPTURE_RING_FRAMES: usize = 10;
 const MAX_CAPTURE_BACKLOG_FRAMES: usize = 5; // drop old mic audio beyond 100 ms
-const PACKET_RING: usize = 32;
+/// Incoming streams in one call: the host of a group call hears up to 5 members.
+pub const MAX_STREAMS: usize = 5;
+const PACKET_RING: usize = 32 * MAX_STREAMS;
+/// Decoded frames kept per stream for the host's mix (drops beyond 100 ms).
+const DECODED_RING_FRAMES: usize = 5;
 
 pub const JITTER_SLOTS: usize = 8;
 const PREBUFFER_FRAMES: usize = 2; // 40 ms target delay
@@ -43,19 +52,27 @@ const MAX_CONSECUTIVE_MISSES: u32 = 5; // then go silent and re-prebuffer
 
 #[derive(Clone, Copy)]
 pub struct VoicePacket {
+    /// Which incoming stream (call participant) it belongs to.
+    pub stream: u8,
     pub seq: u32,
     pub len: u16,
     pub data: [u8; MAX_OPUS_BYTES],
 }
 
 impl VoicePacket {
+    #[cfg(test)]
     pub fn new(seq: u32, payload: &[u8]) -> Option<Self> {
-        if payload.is_empty() || payload.len() > MAX_OPUS_BYTES {
+        Self::on_stream(0, seq, payload)
+    }
+
+    pub fn on_stream(stream: u8, seq: u32, payload: &[u8]) -> Option<Self> {
+        if payload.is_empty() || payload.len() > MAX_OPUS_BYTES || stream as usize >= MAX_STREAMS {
             return None;
         }
         let mut data = [0u8; MAX_OPUS_BYTES];
         data[..payload.len()].copy_from_slice(payload);
         Some(Self {
+            stream,
             seq,
             len: payload.len() as u16,
             data,
@@ -224,7 +241,8 @@ impl JitterBuffer {
     }
 }
 
-/// Lock-free call counters for the stats overlay.
+/// Lock-free call counters for the stats overlay. Loss is counted per incoming stream, from
+/// each sender's own sequence numbers; the worst stream is reported.
 #[derive(Default)]
 pub struct CallCounters {
     pub tx_packets: AtomicU64,
@@ -233,9 +251,35 @@ pub struct CallCounters {
     pub fec_frames: AtomicU64,
     pub plc_frames: AtomicU64,
     pub buffer_frames: AtomicU32,
+    streams: [StreamCounters; MAX_STREAMS],
+}
+
+#[derive(Default)]
+struct StreamCounters {
+    rx: AtomicU64,
     first_seq: AtomicU32,
     high_seq: AtomicU32,
     seq_init: AtomicBool,
+}
+
+impl StreamCounters {
+    fn reset(&self) {
+        self.rx.store(0, Ordering::Relaxed);
+        self.seq_init.store(false, Ordering::Relaxed);
+    }
+
+    fn loss_pct(&self) -> f32 {
+        if !self.seq_init.load(Ordering::Relaxed) {
+            return 0.0;
+        }
+        let expected = self
+            .high_seq
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.first_seq.load(Ordering::Relaxed)) as u64
+            + 1;
+        let rx = self.rx.load(Ordering::Relaxed).min(expected);
+        (expected - rx) as f32 * 100.0 / expected as f32
+    }
 }
 
 impl CallCounters {
@@ -250,43 +294,61 @@ impl CallCounters {
             c.store(0, Ordering::Relaxed);
         }
         self.buffer_frames.store(0, Ordering::Relaxed);
-        self.seq_init.store(false, Ordering::Relaxed);
+        for s in &self.streams {
+            s.reset();
+        }
+    }
+
+    /// Forgets a stream's loss history (its slot now carries another participant).
+    pub fn reset_stream(&self, stream: usize) {
+        if let Some(s) = self.streams.get(stream) {
+            s.reset();
+        }
     }
 
     pub fn on_rx(&self, seq: u32, payload_bytes: usize) {
-        if !self.seq_init.swap(true, Ordering::Relaxed) {
-            self.first_seq.store(seq, Ordering::Relaxed);
-            self.high_seq.store(seq, Ordering::Relaxed);
+        self.on_rx_stream(0, seq, payload_bytes);
+    }
+
+    pub fn on_rx_stream(&self, stream: usize, seq: u32, payload_bytes: usize) {
+        let Some(s) = self.streams.get(stream) else { return };
+        if !s.seq_init.swap(true, Ordering::Relaxed) {
+            s.first_seq.store(seq, Ordering::Relaxed);
+            s.high_seq.store(seq, Ordering::Relaxed);
         } else {
-            let high = self.high_seq.load(Ordering::Relaxed);
+            let high = s.high_seq.load(Ordering::Relaxed);
             if seq.wrapping_sub(high) < 0x8000_0000 {
-                self.high_seq.store(seq, Ordering::Relaxed);
+                s.high_seq.store(seq, Ordering::Relaxed);
             }
         }
+        s.rx.fetch_add(1, Ordering::Relaxed);
         self.rx_packets.fetch_add(1, Ordering::Relaxed);
         self.rx_bytes.fetch_add(payload_bytes as u64, Ordering::Relaxed);
     }
 
+    /// The worst stream's loss.
     pub fn loss_pct(&self) -> f32 {
-        if !self.seq_init.load(Ordering::Relaxed) {
-            return 0.0;
-        }
-        let expected = self
-            .high_seq
-            .load(Ordering::Relaxed)
-            .wrapping_sub(self.first_seq.load(Ordering::Relaxed)) as u64
-            + 1;
-        let rx = self.rx_packets.load(Ordering::Relaxed).min(expected);
-        (expected - rx) as f32 * 100.0 / expected as f32
+        self.streams.iter().map(StreamCounters::loss_pct).fold(0.0, f32::max)
     }
+}
+
+/// One incoming stream: its reorder buffer, decoder and current frame.
+struct StreamSlot {
+    jitter: JitterBuffer,
+    decoder: Option<Decoder>,
+    frame: [i16; FRAME_SAMPLES],
 }
 
 struct Playout {
     pkt_cons: HeapCons<VoicePacket>,
-    jitter: JitterBuffer,
-    decoder: Option<Decoder>,
+    streams: Vec<StreamSlot>,
+    /// Streams in use this call.
+    count: usize,
+    /// The sum of the streams for the speaker.
     frame: [i16; FRAME_SAMPLES],
     pos: usize,
+    /// Decoded frames per stream for the host's mix.
+    decoded_prod: Vec<HeapProd<i16>>,
 }
 
 pub struct AudioPipeline {
@@ -295,6 +357,9 @@ pub struct AudioPipeline {
     cap_cons: Mutex<HeapCons<i16>>,
     pkt_prod: Mutex<HeapProd<VoicePacket>>,
     playout: Mutex<Playout>,
+    decoded_cons: Vec<Mutex<HeapCons<i16>>>,
+    /// This device hosts a group call: keep decoded frames for `pop_decoded`.
+    mix_minus: AtomicBool,
     pub stats: CallCounters,
 }
 
@@ -304,10 +369,23 @@ impl Default for AudioPipeline {
     }
 }
 
+/// `a + b`, clipped to the i16 range.
+pub fn mix_into(acc: &mut [i16; FRAME_SAMPLES], add: &[i16; FRAME_SAMPLES]) {
+    for (a, b) in acc.iter_mut().zip(add) {
+        *a = a.saturating_add(*b);
+    }
+}
+
 impl AudioPipeline {
     pub fn new() -> Self {
         let (cap_prod, cap_cons) = HeapRb::<i16>::new(FRAME_SAMPLES * CAPTURE_RING_FRAMES).split();
         let (pkt_prod, pkt_cons) = HeapRb::<VoicePacket>::new(PACKET_RING).split();
+        let (decoded_prod, decoded_cons): (Vec<_>, Vec<_>) = (0..MAX_STREAMS)
+            .map(|_| {
+                let (p, c) = HeapRb::<i16>::new(FRAME_SAMPLES * DECODED_RING_FRAMES).split();
+                (p, Mutex::new(c))
+            })
+            .unzip();
         Self {
             active: AtomicBool::new(false),
             cap_prod: Mutex::new(cap_prod),
@@ -315,11 +393,16 @@ impl AudioPipeline {
             pkt_prod: Mutex::new(pkt_prod),
             playout: Mutex::new(Playout {
                 pkt_cons,
-                jitter: JitterBuffer::default(),
-                decoder: None,
+                streams: (0..MAX_STREAMS)
+                    .map(|_| StreamSlot { jitter: JitterBuffer::default(), decoder: None, frame: [0; FRAME_SAMPLES] })
+                    .collect(),
+                count: 0,
                 frame: [0; FRAME_SAMPLES],
                 pos: FRAME_SAMPLES,
+                decoded_prod,
             }),
+            decoded_cons,
+            mix_minus: AtomicBool::new(false),
             stats: CallCounters::default(),
         }
     }
@@ -328,33 +411,57 @@ impl AudioPipeline {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Prepares a fresh decoder & empty buffers for a new call (not real-time).
+    /// Prepares a fresh decoder & empty buffers for a 1:1 call (not real-time).
     pub fn activate(&self) -> bool {
-        let decoder = match Decoder::new(SampleRate::Hz16000, Channels::Mono) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
+        self.activate_streams(1, false)
+    }
+
+    /// Prepares `streams` decoders and empty buffers for a call (not real-time). `mix_minus`:
+    /// this device hosts a group call and mixes the streams for each member.
+    pub fn activate_streams(&self, streams: usize, mix_minus: bool) -> bool {
+        let streams = streams.clamp(1, MAX_STREAMS);
+        let mut decoders = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            match Decoder::new(SampleRate::Hz16000, Channels::Mono) {
+                Ok(d) => decoders.push(d),
+                Err(_) => return false,
+            }
+        }
         if let Ok(mut p) = self.playout.lock() {
             let n = p.pkt_cons.occupied_len();
             p.pkt_cons.skip(n);
-            p.jitter.reset();
-            p.decoder = Some(decoder);
+            for (slot, dec) in p.streams.iter_mut().zip(decoders.into_iter().map(Some).chain(std::iter::repeat_with(|| None))) {
+                slot.jitter.reset();
+                slot.decoder = dec;
+            }
+            p.count = streams;
             p.pos = FRAME_SAMPLES;
+        }
+        for c in &self.decoded_cons {
+            if let Ok(mut c) = c.lock() {
+                let n = c.occupied_len();
+                c.skip(n);
+            }
         }
         if let Ok(mut c) = self.cap_cons.lock() {
             let n = c.occupied_len();
             c.skip(n);
         }
         self.stats.reset();
+        self.mix_minus.store(mix_minus, Ordering::Release);
         self.active.store(true, Ordering::Release);
         true
     }
 
     pub fn deactivate(&self) {
         self.active.store(false, Ordering::Release);
+        self.mix_minus.store(false, Ordering::Release);
         if let Ok(mut p) = self.playout.lock() {
-            p.decoder = None;
-            p.jitter.reset();
+            for slot in p.streams.iter_mut() {
+                slot.decoder = None;
+                slot.jitter.reset();
+            }
+            p.count = 0;
         }
     }
 
@@ -379,28 +486,42 @@ impl AudioPipeline {
             return;
         };
         let p = &mut *guard;
-        let Some(dec) = p.decoder.as_mut() else {
+        if p.count == 0 {
             out.fill(0);
             return;
-        };
+        }
+        let mix_minus = self.mix_minus.load(Ordering::Relaxed);
         let mut filled = 0;
         while filled < out.len() {
             if p.pos >= FRAME_SAMPLES {
                 while let Some(pkt) = p.pkt_cons.try_pop() {
-                    p.jitter.insert(pkt);
-                }
-                match p.jitter.next(dec, &mut p.frame) {
-                    FrameKind::Fec => {
-                        self.stats.fec_frames.fetch_add(1, Ordering::Relaxed);
+                    if let Some(slot) = p.streams.get_mut(pkt.stream as usize) {
+                        slot.jitter.insert(pkt);
                     }
-                    FrameKind::Plc => {
-                        self.stats.plc_frames.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
                 }
-                self.stats
-                    .buffer_frames
-                    .store(p.jitter.depth_frames(), Ordering::Relaxed);
+                p.frame.fill(0);
+                let mut depth = 0;
+                for (i, slot) in p.streams.iter_mut().take(p.count).enumerate() {
+                    let Some(dec) = slot.decoder.as_mut() else { continue };
+                    match slot.jitter.next(dec, &mut slot.frame) {
+                        FrameKind::Fec => {
+                            self.stats.fec_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                        FrameKind::Plc => {
+                            self.stats.plc_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    depth = depth.max(slot.jitter.depth_frames());
+                    mix_into(&mut p.frame, &slot.frame);
+                    if mix_minus {
+                        let prod = &mut p.decoded_prod[i];
+                        if prod.vacant_len() >= FRAME_SAMPLES {
+                            prod.push_slice(&slot.frame);
+                        }
+                    }
+                }
+                self.stats.buffer_frames.store(depth, Ordering::Relaxed);
                 p.pos = 0;
             }
             let n = (FRAME_SAMPLES - p.pos).min(out.len() - filled);
@@ -424,15 +545,30 @@ impl AudioPipeline {
         c.pop_slice(out) == FRAME_SAMPLES
     }
 
+    /// Host of a group call: the next decoded 20 ms frame of `stream`, if one is waiting.
+    pub fn pop_decoded(&self, stream: usize, out: &mut [i16; FRAME_SAMPLES]) -> bool {
+        let Some(c) = self.decoded_cons.get(stream) else { return false };
+        let Ok(mut c) = c.lock() else { return false };
+        if c.occupied_len() < FRAME_SAMPLES {
+            return false;
+        }
+        c.pop_slice(out) == FRAME_SAMPLES
+    }
+
     pub fn push_packet(&self, seq: u32, opus: &[u8]) {
+        self.push_stream_packet(0, seq, opus);
+    }
+
+    /// A packet of incoming stream `stream` (the call participant in that slot).
+    pub fn push_stream_packet(&self, stream: u8, seq: u32, opus: &[u8]) {
         if !self.is_active() {
             return;
         }
-        if let Some(pkt) = VoicePacket::new(seq, opus) {
+        if let Some(pkt) = VoicePacket::on_stream(stream, seq, opus) {
             if let Ok(mut prod) = self.pkt_prod.lock() {
                 let _ = prod.try_push(pkt);
             }
-            self.stats.on_rx(seq, opus.len());
+            self.stats.on_rx_stream(stream as usize, seq, opus.len());
         }
     }
 }
@@ -514,6 +650,51 @@ mod tests {
         jb.insert(pkt(500));
         jb.insert(pkt(501));
         assert_eq!(play(&mut jb), (FrameKind::Normal, 500u32 as u8 as i16));
+    }
+
+    #[test]
+    fn mixing_clips_instead_of_wrapping() {
+        let mut a = [30_000i16; FRAME_SAMPLES];
+        mix_into(&mut a, &[10_000; FRAME_SAMPLES]);
+        assert_eq!(a[0], i16::MAX);
+        let mut b = [-30_000i16; FRAME_SAMPLES];
+        mix_into(&mut b, &[-10_000; FRAME_SAMPLES]);
+        assert_eq!(b[0], i16::MIN);
+    }
+
+    #[test]
+    fn several_streams_are_mixed_and_kept_apart_for_the_host() {
+        let pipe = AudioPipeline::new();
+        assert!(pipe.activate_streams(2, true));
+        let mut encs = [VoiceEncoder::new().unwrap(), VoiceEncoder::new().unwrap()];
+        let mut opus = [0u8; MAX_OPUS_BYTES];
+        let mut phase = 0f32;
+        let (mut heard, mut kept) = (0f64, [0f64; 2]);
+        for seq in 0..50u32 {
+            let mut pcm = [0i16; FRAME_SAMPLES];
+            for s in pcm.iter_mut() {
+                *s = (phase.sin() * 8_000.0) as i16;
+                phase += 2.0 * std::f32::consts::PI * 440.0 / SAMPLE_RATE as f32;
+            }
+            // Stream 0 talks; stream 1 sends silence.
+            let silent = [0i16; FRAME_SAMPLES];
+            for (i, frame) in [&pcm, &silent].into_iter().enumerate() {
+                let n = encs[i].encode(frame, &mut opus).unwrap();
+                pipe.push_stream_packet(i as u8, seq, &opus[..n]);
+            }
+            let mut out = [0i16; FRAME_SAMPLES];
+            pipe.read_playback(&mut out);
+            heard += out.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+            for (i, k) in kept.iter_mut().enumerate() {
+                let mut f = [0i16; FRAME_SAMPLES];
+                while pipe.pop_decoded(i, &mut f) {
+                    *k += f.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+                }
+            }
+        }
+        assert!(heard > 0.0, "the speaker plays the mix");
+        assert!(kept[0] > 1000.0 * kept[1].max(1.0), "each stream is kept on its own: {kept:?}");
+        assert!(pipe.stats.loss_pct() < 0.01);
     }
 
     #[test]

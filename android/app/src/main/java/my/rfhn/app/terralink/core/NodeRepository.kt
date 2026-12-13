@@ -25,6 +25,7 @@ import uniffi.terralink_core.CallState
 import uniffi.terralink_core.CallStats
 import uniffi.terralink_core.ChatMessage
 import uniffi.terralink_core.DeliveryStatus
+import uniffi.terralink_core.GroupInfo
 import uniffi.terralink_core.LocalIdentity
 import uniffi.terralink_core.NodeConfig
 import uniffi.terralink_core.NodeEventHandler
@@ -88,8 +89,17 @@ object NodeRepository {
     private val _stats = MutableStateFlow<CallStats?>(null)
     val stats: StateFlow<CallStats?> = _stats.asStateFlow()
 
-    private val _remoteTalking = MutableStateFlow(false)
-    val remoteTalking: StateFlow<Boolean> = _remoteTalking.asStateFlow()
+    /** Who is talking on the other end(s) of a walkie-talkie call, in the order they started. */
+    private val _talking = MutableStateFlow<Set<String>>(emptySet())
+    val talking: StateFlow<Set<String>> = _talking.asStateFlow()
+
+    /** Who is in the group call now: the host first, this device included. */
+    private val _participants = MutableStateFlow<List<String>>(emptyList())
+    val participants: StateFlow<List<String>> = _participants.asStateFlow()
+
+    /** Every group this device is or was in (a left group keeps its history, read-only). */
+    private val _groups = MutableStateFlow<Map<String, GroupInfo>>(emptyMap())
+    val groups: StateFlow<Map<String, GroupInfo>> = _groups.asStateFlow()
 
     private val _pttActive = MutableStateFlow(false)
     val pttActive: StateFlow<Boolean> = _pttActive.asStateFlow()
@@ -223,6 +233,7 @@ object NodeRepository {
         _readReceipts.value = uniffi.terralink_core.getReadReceipts()
         refreshKnown()
         loadChannel(Channel.Emergency)
+        refreshGroups()
         refreshUnread()
         netJob?.cancel()
         wifiDirect.refresh()
@@ -249,6 +260,8 @@ object NodeRepository {
         _running.value = false
         _peers.value = emptyMap()
         _call.value = null
+        _participants.value = emptyList()
+        _talking.value = emptySet()
     }
 
     /** From [NetworkWatch]: refresh once the burst of callbacks has settled. */
@@ -361,7 +374,10 @@ object NodeRepository {
 
     fun loadChannel(channel: Channel) {
         scope.launch {
-            val history = uniffi.terralink_core.getMessageHistory(channel.peerIdOrNull, PAGE.toUInt())
+            val history = when (channel) {
+                is Channel.Group -> uniffi.terralink_core.getGroupHistory(channel.groupId, PAGE.toUInt())
+                else -> uniffi.terralink_core.getMessageHistory(channel.peerIdOrNull, PAGE.toUInt())
+            }
             _messages.update { it + (channel.key to history) }
             _hasEarlier.update { it + (channel.key to (history.size == PAGE)) }
             if (uiVisible && openChannelKey == channel.key) markSeen(channel.key)
@@ -371,19 +387,23 @@ object NodeRepository {
     /** Loads the page before the oldest message shown; returns how many were added. */
     suspend fun loadEarlier(channel: Channel): Int {
         val first = _messages.value[channel.key]?.firstOrNull()?.messageId ?: return 0
-        val older = uniffi.terralink_core.getMessageHistoryBefore(channel.peerIdOrNull, first, PAGE.toUInt())
+        val older = when (channel) {
+            is Channel.Group -> uniffi.terralink_core.getGroupHistoryBefore(channel.groupId, first, PAGE.toUInt())
+            else -> uniffi.terralink_core.getMessageHistoryBefore(channel.peerIdOrNull, first, PAGE.toUInt())
+        }
         _hasEarlier.update { it + (channel.key to (older.size == PAGE)) }
         if (older.isNotEmpty()) _messages.update { it + (channel.key to (older + it[channel.key].orEmpty())) }
         return older.size
     }
 
-    /** Messages in `channel` containing `query`, newest first. */
+    /** Messages in `channel` containing `query`, newest first (the core searches 1:1 chats and the Emergency Channel). */
     fun search(channel: Channel, query: String): List<ChatMessage> =
-        if (query.isBlank() || !_running.value) emptyList()
+        if (query.isBlank() || !_running.value || channel is Channel.Group) emptyList()
         else uniffi.terralink_core.searchMessages(channel.peerIdOrNull, query.trim(), 200u)
 
     /** Shows the conversation from `messageId` (a search result) on, with earlier pages on request. */
     suspend fun jumpTo(channel: Channel, messageId: String): Boolean {
+        if (channel is Channel.Group) return false
         val list = uniffi.terralink_core.getMessageHistoryFrom(channel.peerIdOrNull, messageId, 2000u)
         if (list.isEmpty()) return false
         _messages.update { it + (channel.key to list) }
@@ -397,7 +417,11 @@ object NodeRepository {
         scope.launch {
             val counts = uniffi.terralink_core.getUnreadCounts()
                 .filter { u -> u.peerId?.let { id -> knownPeer(id)?.isBlocked == true } != true }
-                .associate { (it.peerId ?: Channel.Emergency.key) to it.count.toInt() }
+                .associate { u ->
+                    // A group's count has no peer id: check the group first, or it lands on the Emergency Channel.
+                    val key = u.groupId?.let { Channel.Group(it).key } ?: u.peerId ?: Channel.Emergency.key
+                    key to u.count.toInt()
+                }
             _unread.value = counts
         }
     }
@@ -408,7 +432,11 @@ object NodeRepository {
         _unread.update { it - key }
         Notifications.cancelMessages(app, key)
         scope.launch {
-            uniffi.terralink_core.markRead(if (key == Channel.Emergency.key) null else key)
+            when (val channel = Channel.fromKey(key)) {
+                Channel.Emergency -> uniffi.terralink_core.markRead(null)
+                is Channel.Peer -> uniffi.terralink_core.markRead(channel.peerId)
+                is Channel.Group -> uniffi.terralink_core.markGroupRead(channel.groupId)
+            }
             refreshUnread()
         }
     }
@@ -423,6 +451,7 @@ object NodeRepository {
         if (_running.value) uniffi.terralink_core.setReadReceipts(on)
     }
 
+    /** The core's channel argument for 1:1 chats and the Emergency Channel (null); groups have their own calls. */
     private val Channel.peerIdOrNull: String? get() = (this as? Channel.Peer)?.peerId
 
     /** Puts a failed direct message back in the queue with a fresh set of attempts. */
@@ -448,6 +477,7 @@ object NodeRepository {
                 when (channel) {
                     Channel.Emergency -> uniffi.terralink_core.sendBroadcastMessage(t)
                     is Channel.Peer -> uniffi.terralink_core.sendDirectMessage(channel.peerId, t)
+                    is Channel.Group -> uniffi.terralink_core.sendGroupMessage(channel.groupId, t)
                 }
             } catch (e: Exception) {
                 _error.value = "Message not sent: ${describe(e)}"
@@ -502,9 +532,71 @@ object NodeRepository {
     }
 
     private fun channelKey(m: ChatMessage): String = when {
+        // Group messages have no recipient either: check the group before the Emergency Channel.
+        m.groupId != null -> Channel.Group(m.groupId!!).key
         m.recipientId == null -> Channel.Emergency.key
         m.isOutgoing -> m.recipientId!!
         else -> m.senderId
+    }
+
+    // ---------------------------------------------------------------- groups
+
+    /** Reloads the groups and their latest messages (for the previews in the conversation list). */
+    private fun refreshGroups() {
+        val list = uniffi.terralink_core.listGroups()
+        _groups.value = list.associateBy { it.groupId }
+        list.forEach { loadChannel(Channel.Group(it.groupId)) }
+    }
+
+    fun groupName(groupId: String): String = _groups.value[groupId]?.name?.ifBlank { null } ?: "Group"
+
+    /** A group call's participant or a group member, by name; "You" for this device. */
+    fun memberName(peerId: String, groupId: String? = null): String {
+        if (peerId == _identity.value?.peerId) return "You"
+        val member = groupId?.let { _groups.value[it] }?.members?.firstOrNull { it.peerId == peerId }
+        return _peers.value[peerId]?.displayName ?: member?.displayName?.ifBlank { null } ?: peerName(peerId)
+    }
+
+    private fun upsertGroup(g: GroupInfo) {
+        val isNew = g.groupId !in _groups.value
+        _groups.update { it + (g.groupId to g) }
+        if (isNew) loadChannel(Channel.Group(g.groupId))
+    }
+
+    /** Members must be trusted peers (the core refuses others). Returns the new group, or null on error. */
+    fun createGroup(name: String, memberIds: List<String>): GroupInfo? =
+        groupAction("create the group") { uniffi.terralink_core.createGroup(name.trim().take(64), memberIds) }
+
+    fun addGroupMembers(groupId: String, memberIds: List<String>): GroupInfo? =
+        groupAction("add members") { uniffi.terralink_core.addGroupMembers(groupId, memberIds) }
+
+    fun removeGroupMember(groupId: String, peerId: String): GroupInfo? =
+        groupAction("remove ${memberName(peerId, groupId)}") { uniffi.terralink_core.removeGroupMember(groupId, peerId) }
+
+    fun renameGroup(groupId: String, name: String): GroupInfo? =
+        groupAction("rename the group") { uniffi.terralink_core.renameGroup(groupId, name.trim().take(64)) }
+
+    /** Leaves the group (the admin leaving ends it for everyone); its history stays, read-only. */
+    fun leaveGroup(groupId: String): Boolean = try {
+        uniffi.terralink_core.leaveGroup(groupId)
+        true
+    } catch (e: Exception) {
+        _error.value = groupError(e, "Could not leave the group")
+        false
+    }
+
+    private fun groupAction(what: String, action: () -> GroupInfo): GroupInfo? = try {
+        action().also(::upsertGroup)
+    } catch (e: Exception) {
+        _error.value = groupError(e, "Could not $what")
+        null
+    }
+
+    /** The group errors read as a sentence on their own; anything else follows `failed` ("Could not …: why"). */
+    private fun groupError(e: Exception, failed: String): String = when (e) {
+        is TerraLinkException.NotGroupAdmin, is TerraLinkException.GroupNotFound, is TerraLinkException.GroupFull ->
+            describe(e).replaceFirstChar { it.uppercase() }
+        else -> "$failed: ${describe(e)}"
     }
 
     // ---------------------------------------------------------------- calls
@@ -516,6 +608,18 @@ object NodeRepository {
             _error.value = "Call failed: ${describe(e)}"
         }
     }
+
+    /** Calls the group's reachable members (up to 5); this device hosts and mixes. */
+    fun placeGroupCall(groupId: String, mode: CallMode) {
+        try {
+            uniffi.terralink_core.startGroupCall(groupId, mode)
+        } catch (e: Exception) {
+            _error.value = groupError(e, "Group call failed")
+        }
+    }
+
+    /** The call screen's title: the group for a group call, else the other device. */
+    fun callTitle(c: ActiveCall): String = c.groupId?.let(::groupName) ?: peerName(c.peerId)
 
     fun acceptCall() {
         // Answer can arrive twice (in-app button + notification action); only the first one counts.
@@ -580,7 +684,7 @@ object NodeRepository {
                 // On screen it is read at once; otherwise the core's count goes up.
                 if (uiVisible && openChannelKey == key) markSeen(key) else refreshUnread()
                 if (!uiVisible) {
-                    Notifications.showMessage(app, key, message)
+                    Notifications.showMessage(app, key, message, message.groupId?.let(::groupName))
                 }
             }
         }
@@ -594,21 +698,23 @@ object NodeRepository {
             }
         }
 
-        override fun onCallStateChanged(peerId: String, state: CallState, mode: CallMode) {
+        override fun onCallStateChanged(peerId: String, state: CallState, mode: CallMode, groupId: String?) {
             when (state) {
                 CallState.RINGING_INCOMING, CallState.RINGING_OUTGOING, CallState.RINGING_REMOTE -> {
-                    _call.value = ActiveCall(peerId, state, mode)
+                    _call.value = ActiveCall(peerId, state, mode, groupId)
                     // The caller hears the other phone ringing.
                     if (state == CallState.RINGING_REMOTE) ringback.start()
                     if (state == CallState.RINGING_INCOMING) {
                         // On screen: ring in-app. In background: the insistent notification rings.
-                        if (uiVisible) ringer.start() else Notifications.showIncomingCall(app, peerName(peerId), mode)
+                        // A group call names the group, then its host: "Hiking · Ana".
+                        val caller = if (groupId != null) "${groupName(groupId)} · ${peerName(peerId)}" else peerName(peerId)
+                        if (uiVisible) ringer.start() else Notifications.showIncomingCall(app, caller, mode, groupId != null)
                     }
                 }
                 CallState.CONNECTED -> {
                     ringer.stop()
                     ringback.stop()
-                    _call.value = ActiveCall(peerId, state, mode)
+                    _call.value = ActiveCall(peerId, state, mode, groupId)
                     Notifications.cancelIncomingCall(app)
                     _muted.value = false
                     _pttActive.value = false
@@ -633,14 +739,35 @@ object NodeRepository {
                     callAudio.stop()
                     _call.value = null
                     _stats.value = null
-                    _remoteTalking.value = false
+                    _participants.value = emptyList()
+                    _talking.value = emptySet()
                     _pttActive.value = false
                 }
             }
         }
 
+        /** `peerId` is whoever is talking: the other device, or in a group walkie-talkie any member. */
         override fun onRemotePtt(peerId: String, talking: Boolean) {
-            _remoteTalking.value = talking
+            _talking.update { if (talking) it + peerId else it - peerId }
+        }
+
+        override fun onCallParticipants(participants: List<String>) {
+            _participants.value = participants
+            // Someone who left the call can't still be talking.
+            _talking.update { it intersect participants.toSet() }
+        }
+
+        override fun onGroupUpdated(group: GroupInfo) {
+            upsertGroup(group)
+        }
+
+        /** This device left or was removed: the group stays, marked left, with its history. */
+        override fun onGroupRemoved(groupId: String) {
+            scope.launch {
+                val g = uniffi.terralink_core.getGroup(groupId)
+                if (g != null) _groups.update { it + (groupId to g) } else _groups.update { it - groupId }
+                refreshUnread()
+            }
         }
     }
 }
@@ -649,7 +776,7 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.NetworkFailure -> "network unavailable (port ${NodeRepository.LISTEN_PORT} busy?)"
     is TerraLinkException.CryptoFailure -> "secure session could not be established"
     is TerraLinkException.PeerNotFound -> "peer not reachable"
-    is TerraLinkException.PeerNotDirect -> "voice calls need a direct (1-hop) link"
+    is TerraLinkException.PeerNotDirect -> "calls reach up to 3 hops, and every device on the way needs TerraLink 0.7.0 or later"
     is TerraLinkException.VoiceNeedsWifi -> "voice calls need Wi-Fi or Bluetooth (TerraLink 0.6.0 or later on both devices)"
     is TerraLinkException.TooLongForLora -> "messages over LoRa must be 1,000 characters or shorter"
     is TerraLinkException.CallInProgress -> "another call is in progress"
@@ -659,5 +786,8 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.StorageFailure -> "storage failure"
     is TerraLinkException.AudioCodecFailure -> "audio codec failure"
     is TerraLinkException.AlreadyRunning -> "already running"
+    is TerraLinkException.NotGroupAdmin -> "only the group's creator can do that"
+    is TerraLinkException.GroupNotFound -> "this group no longer exists here"
+    is TerraLinkException.GroupFull -> "groups hold up to 32 people"
     else -> e.message ?: e.javaClass.simpleName
 }

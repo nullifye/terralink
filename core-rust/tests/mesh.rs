@@ -8,7 +8,7 @@ use std::{
 };
 use terralink_core::{
     meshtastic::{encode_from_radio as fake_radio, BROADCAST},
-    CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, LinkDelegate, LinkKind, Node, NodeConfig,
+    CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, GroupInfo, LinkDelegate, LinkKind, Node, NodeConfig,
     NodeEventHandler, PeerInfo, RadioDelegate, SoundMode, TerraLinkError, FRAME_SAMPLES,
 };
 
@@ -18,7 +18,27 @@ struct Recorder {
     messages: Mutex<Vec<ChatMessage>>,
     statuses: Mutex<Vec<(String, DeliveryStatus)>>,
     calls: Mutex<Vec<(String, CallState)>>,
+    /// The group of each call state change, in step with `calls`.
+    call_groups: Mutex<Vec<Option<String>>>,
     ptt: Mutex<Vec<bool>>,
+    /// Who talks or stops, on the walkie-talkie.
+    ptt_from: Mutex<Vec<(String, bool)>>,
+    participants: Mutex<Vec<Vec<String>>>,
+    groups: Mutex<Vec<GroupInfo>>,
+    groups_removed: Mutex<Vec<String>>,
+}
+
+impl Recorder {
+    /// The latest state of group `id` this device was told about.
+    fn group(&self, id: &str) -> Option<GroupInfo> {
+        self.groups.lock().unwrap().iter().rev().find(|g| g.group_id == id).cloned()
+    }
+    fn got(&self, id: &str) -> bool {
+        self.messages.lock().unwrap().iter().any(|m| m.message_id == id)
+    }
+    fn saw(&self, state: CallState) -> bool {
+        self.calls.lock().unwrap().iter().any(|(_, s)| *s == state)
+    }
 }
 
 impl NodeEventHandler for Recorder {
@@ -32,11 +52,22 @@ impl NodeEventHandler for Recorder {
     fn on_message_status(&self, id: String, status: DeliveryStatus) {
         self.statuses.lock().unwrap().push((id, status));
     }
-    fn on_call_state_changed(&self, peer: String, state: CallState, _mode: CallMode) {
+    fn on_call_state_changed(&self, peer: String, state: CallState, _mode: CallMode, group_id: Option<String>) {
         self.calls.lock().unwrap().push((peer, state));
+        self.call_groups.lock().unwrap().push(group_id);
     }
-    fn on_remote_ptt(&self, _peer: String, talking: bool) {
+    fn on_remote_ptt(&self, peer: String, talking: bool) {
         self.ptt.lock().unwrap().push(talking);
+        self.ptt_from.lock().unwrap().push((peer, talking));
+    }
+    fn on_call_participants(&self, participants: Vec<String>) {
+        self.participants.lock().unwrap().push(participants);
+    }
+    fn on_group_updated(&self, group: GroupInfo) {
+        self.groups.lock().unwrap().push(group);
+    }
+    fn on_group_removed(&self, group_id: String) {
+        self.groups_removed.lock().unwrap().push(group_id);
     }
 }
 
@@ -49,6 +80,12 @@ fn start(name: &str) -> (Node, Arc<Recorder>) {
 fn start_new(name: &str) -> (Node, Arc<Recorder>) {
     let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like()));
     start_in(name, &dir.to_string_lossy(), 0, "0.5.0")
+}
+
+/// A node with groups, group calls and calls through relays (0.7.0+).
+fn start_v7(name: &str) -> (Node, Arc<Recorder>) {
+    let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like()));
+    start_in(name, &dir.to_string_lossy(), 0, "0.7.0")
 }
 
 /// A node that calls over Bluetooth links (0.6.0+).
@@ -632,17 +669,16 @@ fn tone() -> [i16; FRAME_SAMPLES] {
     t
 }
 
-/// Feeds `frames` of tone into the nodes that talk, 20 ms apart, and returns the playback
-/// energy each node heard.
+/// Feeds `frames` of tone into the nodes that talk (and silence into the others, as a real
+/// microphone would), 20 ms apart, and returns the playback energy each node heard.
 fn talk(nodes: &[(&Arc<Node>, bool)], frames: usize) -> Vec<f64> {
     let t = tone();
+    let quiet = [0i16; FRAME_SAMPLES];
     let mut out = [0i16; FRAME_SAMPLES];
     let mut energy = vec![0f64; nodes.len()];
     for _ in 0..frames {
         for (n, speaks) in nodes {
-            if *speaks {
-                n.audio().write_capture(&t);
-            }
+            n.audio().write_capture(if *speaks { &t } else { &quiet });
         }
         thread::sleep(Duration::from_millis(20));
         for (i, (n, _)) in nodes.iter().enumerate() {
@@ -1245,7 +1281,7 @@ fn read_receipts_reach_newer_senders_who_want_them() {
     let status = |r: &Recorder, id: &str, s: DeliveryStatus| r.statuses.lock().unwrap().iter().any(|(m, x)| m == id && *x == s);
     let id = a.send_direct_message(b.peer_id(), "read me").unwrap();
     wait_until("Delivered", Duration::from_secs(10), || status(&ra, &id, DeliveryStatus::Delivered));
-    assert_eq!(b.unread_counts(), vec![terralink_core::UnreadCount { peer_id: Some(a.peer_id().into()), count: 1 }]);
+    assert_eq!(b.unread_counts(), vec![terralink_core::UnreadCount { peer_id: Some(a.peer_id().into()), count: 1, group_id: None }]);
 
     // Unread counts survive a restart.
     let (bid, bport) = (b.peer_id().to_string(), b.port());
@@ -1269,4 +1305,400 @@ fn read_receipts_reach_newer_senders_who_want_them() {
     thread::sleep(Duration::from_secs(2));
     assert!(!status(&ra, &id2, DeliveryStatus::Read));
     assert!(!b.read_receipts());
+}
+
+// ---------------------------------------------------------------------------
+// Groups, group calls and calls through relays (0.7.0)
+// ---------------------------------------------------------------------------
+
+/// Nodes on loopback, each linked to the next: a chain.
+fn chain(names: &[&str], app: &str) -> Vec<(Arc<Node>, Arc<Recorder>)> {
+    let nodes: Vec<(Arc<Node>, Arc<Recorder>)> = names
+        .iter()
+        .map(|n| {
+            let dir = std::env::temp_dir().join(format!("tl-test-{}-{}", n, uuid_like()));
+            let (node, rec) = start_in(n, &dir.to_string_lossy(), 0, app);
+            (Arc::new(node), rec)
+        })
+        .collect();
+    for w in nodes.windows(2) {
+        w[1].0.register_external_peer("127.0.0.1", w[0].0.port()).unwrap();
+    }
+    nodes
+}
+
+fn hops_to(node: &Node, id: &str) -> Option<u8> {
+    node.list_peers().into_iter().find(|p| p.peer_id == id).map(|p| p.hop_count)
+}
+
+/// Waits until `n` reaches `id` in `hops`.
+fn wait_hops(n: &Node, id: &str, hops: u8) {
+    wait_until(&format!("route of {hops} hops"), Duration::from_secs(15), || hops_to(n, id) == Some(hops));
+}
+
+/// Waits until `a` and `b` reach each other in `hops`.
+fn wait_both(a: &Node, b: &Node, hops: u8) {
+    wait_hops(a, b.peer_id(), hops);
+    wait_hops(b, a.peer_id(), hops);
+}
+
+fn trust(n: &Node, others: &[&Arc<Node>]) {
+    for o in others {
+        n.set_peer_trusted(o.peer_id(), true).unwrap();
+    }
+}
+
+fn member_count(r: &Recorder, gid: &str) -> usize {
+    r.group(gid).map(|g| g.members.len()).unwrap_or(0)
+}
+
+#[test]
+fn group_chat_floods_to_members_only_and_rotates_keys() {
+    let v = chain(&["GrpAlpha", "GrpBravo", "GrpCharlie"], "0.7.0");
+    let ((a, ra), (b, rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    wait_hops(a, c.peer_id(), 2);
+
+    // Groups are for trusted peers.
+    assert_eq!(a.create_group("Team", &[c.peer_id().to_string()]).unwrap_err(), TerraLinkError::InvalidInput);
+    trust(a, &[b, c]);
+    let g = a.create_group("Team", &[c.peer_id().to_string()]).unwrap();
+    assert!(g.is_admin && g.members.len() == 2 && g.members[0].peer_id == a.peer_id());
+    let gid = g.group_id.clone();
+    wait_until("C joins", Duration::from_secs(15), || member_count(rc, &gid) == 2);
+    assert!(!rc.group(&gid).unwrap().is_admin);
+    assert_eq!(c.list_groups().len(), 1);
+
+    // A message crosses B, which relays it but can't read it.
+    let m1 = a.send_group_message(&gid, "hello team").unwrap();
+    wait_until("C receives the group message", Duration::from_secs(15), || rc.got(&m1));
+    let got = rc.messages.lock().unwrap().iter().find(|m| m.message_id == m1).cloned().unwrap();
+    assert_eq!((got.group_id.as_deref(), got.sender_id.as_str(), got.hops), (Some(gid.as_str()), a.peer_id(), 2));
+    assert!(!rb.got(&m1), "a relay outside the group reads nothing");
+    assert!(c.history(None, 10).is_empty(), "not in the Emergency Channel");
+    assert_eq!(c.group_history(&gid, None, 10).len(), 1);
+    // Only the admin manages members.
+    assert_eq!(c.add_group_members(&gid, &[b.peer_id().to_string()]).unwrap_err(), TerraLinkError::NotGroupAdmin);
+
+    // B joins, and everyone hears everyone.
+    a.add_group_members(&gid, &[b.peer_id().to_string()]).unwrap();
+    wait_until("B joins and C sees three members", Duration::from_secs(15), || {
+        member_count(rb, &gid) == 3 && member_count(rc, &gid) == 3
+    });
+    let m2 = c.send_group_message(&gid, "from the far end").unwrap();
+    wait_until("A and B receive C's message", Duration::from_secs(15), || ra.got(&m2) && rb.got(&m2));
+
+    // C is removed: a new key, which C never gets.
+    a.remove_group_member(&gid, c.peer_id()).unwrap();
+    wait_until("C is told", Duration::from_secs(15), || rc.groups_removed.lock().unwrap().contains(&gid));
+    wait_until("B has the new key", Duration::from_secs(15), || member_count(rb, &gid) == 2);
+    assert!(c.list_groups()[0].left);
+    assert!(c.send_group_message(&gid, "still here?").is_err());
+    let m3 = a.send_group_message(&gid, "after the change").unwrap();
+    wait_until("B receives under the new key", Duration::from_secs(15), || rb.got(&m3));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!rc.got(&m3), "a removed member reads nothing new");
+    assert_eq!(c.group_history(&gid, None, 10).len(), 2, "but keeps the history");
+
+    // B leaves; the admin sees it.
+    b.leave_group(&gid).unwrap();
+    wait_until("A sees B leave", Duration::from_secs(15), || member_count(ra, &gid) == 1);
+}
+
+#[test]
+fn group_messages_never_reach_older_neighbours() {
+    // Old — A — C: the 0.6.0 node would drop its link on a body it doesn't know.
+    let v = chain(&["NewAlpha7", "NewCharlie7"], "0.7.0");
+    let ((a, _), (c, rc)) = (&v[0], &v[1]);
+    let (old, rold) = start_bt("OldDelta6");
+    old.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_hops(a, old.peer_id(), 1);
+    wait_hops(a, c.peer_id(), 1);
+    trust(a, &[c]);
+    let gid = a.create_group("New only", &[c.peer_id().to_string()]).unwrap().group_id;
+    wait_until("C joins", Duration::from_secs(15), || member_count(rc, &gid) == 2);
+    for i in 0..3 {
+        let id = a.send_group_message(&gid, &format!("msg {i}")).unwrap();
+        wait_until("C receives", Duration::from_secs(15), || rc.got(&id));
+    }
+    // The old node's link stays up and carries a DM.
+    let dm = a.send_direct_message(old.peer_id(), "still friends").unwrap();
+    wait_until("old node gets the DM", Duration::from_secs(15), || rold.got(&dm));
+    assert_eq!(hops_to(&old, a.peer_id()), Some(1));
+    assert!(rold.messages.lock().unwrap().iter().all(|m| m.group_id.is_none()));
+}
+
+#[test]
+fn a_member_offline_at_creation_gets_the_group_when_it_appears() {
+    let (a, ra) = start_v7("LateAlpha");
+    let (c, rc) = start_v7("LateCharlie");
+    a.set_peer_trusted(c.peer_id(), true).unwrap();
+    let gid = a.create_group("Later", &[c.peer_id().to_string()]).unwrap().group_id;
+    thread::sleep(Duration::from_millis(500));
+    assert!(rc.groups.lock().unwrap().is_empty());
+    c.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_until("C gets the group", Duration::from_secs(20), || member_count(&rc, &gid) == 2);
+    let id = a.send_group_message(&gid, "welcome").unwrap();
+    wait_until("C reads it", Duration::from_secs(15), || rc.got(&id));
+    assert!(ra.got(&id));
+}
+
+/// A group of `nodes[0]` (admin) with all the others, known to all of them.
+fn make_group(nodes: &[(Arc<Node>, Arc<Recorder>)]) -> String {
+    let (a, _) = &nodes[0];
+    let others: Vec<&Arc<Node>> = nodes[1..].iter().map(|(n, _)| n).collect();
+    trust(a, &others);
+    let ids: Vec<String> = others.iter().map(|n| n.peer_id().to_string()).collect();
+    let gid = a.create_group("Callers", &ids).unwrap().group_id;
+    for (_, r) in &nodes[1..] {
+        wait_until("member joins", Duration::from_secs(20), || member_count(r, &gid) == nodes.len());
+    }
+    gid
+}
+
+fn accept_when_ringing(n: &Node, r: &Recorder) {
+    wait_until("rings", Duration::from_secs(15), || r.saw(CallState::RingingIncoming));
+    n.accept_call().unwrap();
+}
+
+#[test]
+fn group_call_host_mixes_everyone_for_everyone() {
+    // B — A — C: A hosts; B and C only reach each other through A.
+    let (a, ra) = start_v7("HostAlpha");
+    let (b, rb) = start_v7("MemberBravo");
+    let (c, rc) = start_v7("MemberCharlie");
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    c.register_external_peer("127.0.0.1", a.port()).unwrap();
+    let v = vec![(Arc::new(a), ra), (Arc::new(b), rb), (Arc::new(c), rc)];
+    wait_hops(&v[1].0, v[2].0.peer_id(), 2);
+    let gid = make_group(&v);
+    let ((a, ra), (b, rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    assert!(ra.group(&gid).unwrap().can_call);
+
+    a.start_group_call(&gid, CallMode::FullDuplex).unwrap();
+    accept_when_ringing(b, rb);
+    accept_when_ringing(c, rc);
+    assert!(rb.call_groups.lock().unwrap().iter().all(|g| g.as_deref() == Some(gid.as_str())));
+    wait_until("everyone sees three in the call", Duration::from_secs(15), || {
+        [ra, rb, rc].iter().all(|r| r.participants.lock().unwrap().last().is_some_and(|p| p.len() == 3))
+    });
+    assert_eq!(rc.participants.lock().unwrap().last().unwrap()[0], a.peer_id(), "the host first");
+    let stats = a.call_stats().unwrap();
+    assert_eq!((stats.group_id.as_deref(), stats.participants.len()), (Some(gid.as_str()), 3));
+
+    // B talks: A hears B, and C hears B through A's mix.
+    talk(&[(a, false), (b, false), (c, false)], 20);
+    let heard = talk(&[(a, false), (b, true), (c, false)], 80);
+    assert!(heard[0] > 0.0 && heard[2] > 0.0, "A and C hear B ({heard:?})");
+    // B doesn't hear itself back.
+    let echo = heard[1];
+    assert!(echo < heard[2] / 20.0, "B hears no echo of itself ({heard:?})");
+    // C talks: B hears C.
+    talk(&[(a, false), (b, false), (c, false)], 20);
+    let heard = talk(&[(a, false), (b, false), (c, true)], 80);
+    assert!(heard[0] > 0.0 && heard[1] > 0.0, "A and B hear C ({heard:?})");
+
+    // B hangs up: A and C carry on.
+    b.end_call();
+    wait_until("B ends", Duration::from_secs(10), || rb.saw(CallState::Ended));
+    wait_until("C sees two left", Duration::from_secs(15), || {
+        rc.participants.lock().unwrap().last().is_some_and(|p| p.len() == 2)
+    });
+    assert!(a.call_stats().is_some() && c.call_stats().is_some());
+    let heard = talk(&[(a, true), (b, false), (c, false)], 50);
+    assert!(heard[2] > 0.0, "C still hears A ({heard:?})");
+
+    // The host hangs up: the call ends for everyone, with one entry in the group's history.
+    a.end_call();
+    wait_until("C ends", Duration::from_secs(10), || rc.saw(CallState::Ended));
+    let rec = c.group_history(&gid, None, 10).into_iter().rev().find_map(|m| m.call).expect("call record");
+    assert_eq!(rec.outcome, CallOutcome::Completed);
+    assert!(a.group_history(&gid, None, 10).iter().any(|m| m.call.is_some()));
+}
+
+#[test]
+fn group_walkie_talkie_shows_who_talks() {
+    let (a, ra) = start_v7("PttHost");
+    let (b, rb) = start_v7("PttBravo");
+    let (c, rc) = start_v7("PttCharlie");
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    c.register_external_peer("127.0.0.1", a.port()).unwrap();
+    let v = vec![(Arc::new(a), ra), (Arc::new(b), rb), (Arc::new(c), rc)];
+    wait_hops(&v[0].0, v[2].0.peer_id(), 1);
+    wait_hops(&v[0].0, v[1].0.peer_id(), 1);
+    let gid = make_group(&v);
+    let ((a, ra), (b, rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    a.start_group_call(&gid, CallMode::PushToTalk).unwrap();
+    accept_when_ringing(b, rb);
+    accept_when_ringing(c, rc);
+    wait_until("host connected to both", Duration::from_secs(15), || {
+        ra.participants.lock().unwrap().last().is_some_and(|p| p.len() == 3)
+    });
+
+    // Nobody holds the button: nothing is heard.
+    let heard = talk(&[(a, true), (b, true), (c, true)], 30);
+    assert!(heard.iter().all(|e| *e < 10_000.0), "{heard:?}");
+
+    b.set_ptt_transmitting(true);
+    let b_id = b.peer_id().to_string();
+    wait_until("A and C see B talking", Duration::from_secs(10), || {
+        ra.ptt_from.lock().unwrap().last() == Some(&(b_id.clone(), true))
+            && rc.ptt_from.lock().unwrap().last() == Some(&(b_id.clone(), true))
+    });
+    let heard = talk(&[(a, true), (b, true), (c, true)], 60);
+    assert!(heard[0] > 0.0 && heard[2] > 0.0, "A and C hear B ({heard:?})");
+    b.set_ptt_transmitting(false);
+    wait_until("C sees B stop", Duration::from_secs(10), || {
+        rc.ptt_from.lock().unwrap().last() == Some(&(b_id.clone(), false))
+    });
+}
+
+#[test]
+fn calls_and_walkie_talkie_go_through_relays() {
+    let v = chain(&["RelayAlpha", "RelayBravo", "RelayCharlie"], "0.7.0");
+    let ((a, ra), (b, rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    wait_both(a, c, 2);
+    wait_until("C callable through B", Duration::from_secs(10), || {
+        a.list_peers().iter().any(|p| p.peer_id == c.peer_id() && p.status.can_call)
+    });
+    let info = a.list_peers().into_iter().find(|p| p.peer_id == c.peer_id()).unwrap();
+    assert_eq!(info.status.route_label, "Via mesh · 2 hops · calls work");
+
+    a.start_call(c.peer_id(), CallMode::FullDuplex).unwrap();
+    accept_when_ringing(c, rc);
+    wait_until("A connected", Duration::from_secs(10), || ra.saw(CallState::Connected));
+    let heard = talk(&[(a, true), (b, false), (c, true)], 100);
+    assert!(heard[0] > 0.0 && heard[2] > 0.0, "audio both ways through B ({heard:?})");
+    assert_eq!(heard[1], 0.0, "B relays but hears nothing");
+    assert!(b.call_stats().is_none() && rb.calls.lock().unwrap().is_empty());
+    let (sa, sc) = (a.call_stats().unwrap(), c.call_stats().unwrap());
+    println!("A {sa:?}\nC {sc:?}");
+    assert_eq!((sa.transport.as_str(), sc.transport.as_str()), ("Wi-Fi · 2 hops", "Wi-Fi · 2 hops"));
+    assert!(sa.packets_received > 50 && sc.packets_received > 50);
+    a.end_call();
+    wait_until("C ends", Duration::from_secs(10), || rc.saw(CallState::Ended));
+
+    // Walkie-talkie through B.
+    rc.calls.lock().unwrap().clear();
+    ra.calls.lock().unwrap().clear();
+    c.set_peer_trusted(a.peer_id(), true).unwrap();
+    a.start_call(c.peer_id(), CallMode::PushToTalk).unwrap();
+    accept_when_ringing(c, rc);
+    wait_until("A connected again", Duration::from_secs(10), || ra.saw(CallState::Connected));
+    talk(&[(a, true), (c, true)], 20);
+    let idle = c.call_stats().unwrap().packets_received;
+    let heard = talk(&[(a, true), (c, true)], 50);
+    // Keepalives decode to silence (a few LSBs of codec noise at most).
+    assert!(heard[1] < 10_000.0, "nothing heard before the button is held ({})", heard[1]);
+    let keepalives = c.call_stats().unwrap().packets_received - idle;
+    assert!(keepalives <= 4, "only keepalives between presses ({keepalives})");
+    a.set_ptt_transmitting(true);
+    wait_until("C sees A talking", Duration::from_secs(10), || rc.ptt.lock().unwrap().last() == Some(&true));
+    let heard = talk(&[(a, true), (c, true)], 60);
+    assert!(heard[1] > 0.0, "C hears A through B");
+    a.set_ptt_transmitting(false);
+    c.set_ptt_transmitting(true);
+    wait_until("A sees C talking", Duration::from_secs(10), || ra.ptt.lock().unwrap().last() == Some(&true));
+    let heard = talk(&[(a, true), (c, true)], 60);
+    assert!(heard[0] > 0.0, "A hears C through B");
+    c.set_ptt_transmitting(false);
+
+    // The relay goes away: the call ends.
+    b.stop();
+    wait_until("both ends see the call end", Duration::from_secs(20), || {
+        ra.saw(CallState::Ended) && rc.saw(CallState::Ended)
+    });
+}
+
+#[test]
+fn a_relayed_call_crosses_bluetooth_and_wifi() {
+    // A —Bluetooth— B —Wi-Fi— C
+    let radio = Radio::new();
+    let (a, ra) = start_v7("MixAlpha");
+    let (b, _) = start_v7("MixBravo");
+    let (c, rc) = start_v7("MixCharlie");
+    let (a, b) = (radio.add(a), radio.add(b));
+    radio.connect(0, 1, 1);
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+    let c = Arc::new(c);
+    wait_both(&a, &c, 2);
+    a.start_call(c.peer_id(), CallMode::FullDuplex).unwrap();
+    accept_when_ringing(&c, &rc);
+    wait_until("A connected", Duration::from_secs(10), || ra.saw(CallState::Connected));
+    let heard = talk(&[(&a, true), (&c, true)], 100);
+    assert!(heard[0] > 0.0 && heard[1] > 0.0, "audio both ways ({heard:?})");
+    assert_eq!(a.call_stats().unwrap().transport, "Bluetooth · 2 hops");
+    assert_eq!(c.call_stats().unwrap().transport, "Wi-Fi · 2 hops");
+    a.end_call();
+}
+
+#[test]
+fn relayed_calls_need_every_device_on_0_7_0_and_at_most_3_hops() {
+    // An old relay.
+    let (a, _) = start_v7("OldRelayAlpha");
+    let (b, _) = start_bt("OldRelayBravo");
+    let (c, rc) = start_v7("OldRelayCharlie");
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_hops(&a, c.peer_id(), 2);
+    let info = a.list_peers().into_iter().find(|p| p.peer_id == c.peer_id()).unwrap();
+    assert!(!info.status.can_call);
+    assert_eq!(info.status.call_hint, "Calls through relays need TerraLink 0.7.0 or later on every device");
+    assert!(a.start_call(c.peer_id(), CallMode::FullDuplex).is_err());
+    thread::sleep(Duration::from_millis(300));
+    assert!(rc.calls.lock().unwrap().is_empty());
+    assert_eq!(hops_to(&a, b.peer_id()), Some(1), "the old relay stays linked");
+
+    // Four hops is too far.
+    let v = chain(&["FarA", "FarB", "FarC", "FarD", "FarE"], "0.7.0");
+    let (a, e) = (&v[0].0, &v[4].0);
+    wait_hops(a, e.peer_id(), 4);
+    let info = a.list_peers().into_iter().find(|p| p.peer_id == e.peer_id()).unwrap();
+    assert!(!info.status.can_call);
+    assert_eq!(info.status.call_hint, "Too far for a call (more than 3 hops)");
+    assert!(a.start_call(e.peer_id(), CallMode::FullDuplex).is_err());
+    // Three hops still works.
+    let d = &v[3].0;
+    wait_until("D callable at 3 hops", Duration::from_secs(10), || {
+        a.list_peers().iter().any(|p| p.peer_id == d.peer_id() && p.status.can_call)
+    });
+}
+
+#[test]
+fn a_group_call_reaches_a_member_through_a_relay() {
+    // A — B — C: A hosts; C reaches A only through B (also a member).
+    let v = chain(&["RgAlpha", "RgBravo", "RgCharlie"], "0.7.0");
+    wait_both(&v[0].0, &v[2].0, 2);
+    let gid = make_group(&v);
+    let ((a, ra), (b, rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    a.start_group_call(&gid, CallMode::FullDuplex).unwrap();
+    accept_when_ringing(b, rb);
+    accept_when_ringing(c, rc);
+    wait_until("three in the call", Duration::from_secs(15), || {
+        ra.participants.lock().unwrap().last().is_some_and(|p| p.len() == 3)
+    });
+    talk(&[(a, false), (b, false), (c, false)], 20);
+    let heard = talk(&[(a, false), (b, false), (c, true)], 80);
+    assert!(heard[0] > 0.0 && heard[1] > 0.0, "A and B hear C ({heard:?})");
+    assert_eq!(c.call_stats().unwrap().transport, "Wi-Fi · 2 hops");
+    a.end_call();
+    wait_until("all end", Duration::from_secs(10), || rb.saw(CallState::Ended) && rc.saw(CallState::Ended));
+}
+
+#[test]
+fn group_call_buttons_follow_members_coming_into_reach() {
+    // The group is made while C is away; when C appears, the UI hears that the group can call.
+    let (a, ra) = start_v7("ReachAlpha");
+    let (c, rc) = start_v7("ReachCharlie");
+    a.set_peer_trusted(c.peer_id(), true).unwrap();
+    let gid = a.create_group("Reach", &[c.peer_id().to_string()]).unwrap().group_id;
+    assert!(!a.list_groups()[0].can_call, "nobody in reach yet");
+    c.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_until("A hears the group can call", Duration::from_secs(15), || {
+        ra.group(&gid).is_some_and(|g| g.can_call && g.members.iter().any(|m| m.peer_id == c.peer_id() && m.is_reachable))
+    });
+    wait_until("C joins", Duration::from_secs(15), || member_count(&rc, &gid) == 2);
+    wait_until("C hears the group can call", Duration::from_secs(15), || rc.group(&gid).is_some_and(|g| g.can_call));
+    // C stops: A hears nobody can be called.
+    c.stop();
+    wait_until("A hears the group can't call", Duration::from_secs(15), || ra.group(&gid).is_some_and(|g| !g.can_call));
 }

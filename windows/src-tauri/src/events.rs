@@ -5,7 +5,8 @@ use crate::AppState;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use terralink_core::{
-    split_location, CallMode, CallState, ChatMessage, DeliveryStatus, NodeEventHandler, PeerInfo, SharedLocation,
+    split_location, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, NodeEventHandler, PeerInfo,
+    SharedLocation,
 };
 
 /// A message as the UI shows it: the stored message plus its body and location, split by the core.
@@ -39,9 +40,32 @@ struct StatusEvent {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct CallEvent {
+    /// The other device, or the host of a group call (this PC's own id when it hosts).
     peer_id: String,
     state: CallState,
     mode: CallMode,
+    group_id: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PttEvent {
+    peer_id: String,
+    talking: bool,
+}
+
+/// Who rings: the caller's name, or "group · host" for a group call.
+fn caller_label(peer_id: &str, group_id: Option<&str>) -> String {
+    let group = group_id.and_then(|g| terralink_core::get_group(g.to_string()));
+    let host = group
+        .as_ref()
+        .and_then(|g| g.members.iter().find(|m| m.peer_id == peer_id).map(|m| m.display_name.clone()))
+        .or_else(|| terralink_core::list_peers().into_iter().find(|p| p.peer_id == peer_id).map(|p| p.display_name))
+        .unwrap_or_else(|| "A nearby device".into());
+    match group {
+        Some(g) => format!("{} · {host}", g.name),
+        None => host,
+    }
 }
 
 pub struct Bridge {
@@ -65,7 +89,7 @@ impl NodeEventHandler for Bridge {
         let _ = self.app.emit("status", StatusEvent { message_id, status });
     }
 
-    fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode) {
+    fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode, group_id: Option<String>) {
         {
             let shared = self.app.state::<AppState>();
             let mut audio = shared.audio.lock().unwrap();
@@ -82,19 +106,28 @@ impl NodeEventHandler for Bridge {
             }
         }
         if state == CallState::RingingIncoming {
-            let name = terralink_core::list_peers()
-                .into_iter()
-                .find(|p| p.peer_id == peer_id)
-                .map(|p| p.display_name)
-                .unwrap_or_else(|| "A nearby device".into());
+            let name = caller_label(&peer_id, group_id.as_deref());
             crate::toast::incoming_call(&self.app, &name, mode == CallMode::PushToTalk);
         } else {
             crate::toast::clear_call(&self.app);
         }
-        let _ = self.app.emit("call", CallEvent { peer_id, state, mode });
+        let _ = self.app.emit("call", CallEvent { peer_id, state, mode, group_id });
     }
 
-    fn on_remote_ptt(&self, _peer_id: String, talking: bool) {
-        let _ = self.app.emit("ptt", talking);
+    /// In a group walkie-talkie `peer_id` is whoever is talking.
+    fn on_remote_ptt(&self, peer_id: String, talking: bool) {
+        let _ = self.app.emit("ptt", PttEvent { peer_id, talking });
+    }
+
+    fn on_call_participants(&self, participants: Vec<String>) {
+        let _ = self.app.emit("call-participants", participants);
+    }
+
+    fn on_group_updated(&self, group: GroupInfo) {
+        let _ = self.app.emit("group", group);
+    }
+
+    fn on_group_removed(&self, group_id: String) {
+        let _ = self.app.emit("group-removed", group_id);
     }
 }

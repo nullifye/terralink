@@ -126,6 +126,30 @@ namespace terralink_core {
     void set_ptt_transmitting(boolean active);
     void set_mic_muted(boolean muted);
     CallStats? get_call_stats();
+
+    // ---- Groups (0.7.0) --------------------------------------------------------
+    // A group key shared with trusted peers; messages are flooded like the Emergency
+    // Channel (no delivery marks, no retries). Only the creator adds and removes members.
+    [Throws=TerraLinkError]
+    GroupInfo create_group(string name, sequence<string> member_ids);
+    sequence<GroupInfo> list_groups();
+    GroupInfo? get_group(string group_id);
+    [Throws=TerraLinkError]
+    GroupInfo add_group_members(string group_id, sequence<string> member_ids);
+    [Throws=TerraLinkError]
+    GroupInfo remove_group_member(string group_id, string peer_id);
+    [Throws=TerraLinkError]
+    GroupInfo rename_group(string group_id, string name);
+    [Throws=TerraLinkError]
+    void leave_group(string group_id);
+    [Throws=TerraLinkError]
+    string send_group_message(string group_id, string text);
+    sequence<ChatMessage> get_group_history(string group_id, u32 limit);
+    sequence<ChatMessage> get_group_history_before(string group_id, string before_message_id, u32 limit);
+    void mark_group_read(string group_id);
+    // Calls the group's reachable members (up to 5); this device hosts and mixes.
+    [Throws=TerraLinkError]
+    void start_group_call(string group_id, CallMode mode);
 };
 
 dictionary NodeConfig {
@@ -322,8 +346,27 @@ dictionary LocatedText {
 };
 
 dictionary UnreadCount {
-    string? peer_id; // null = the Emergency Channel
+    string? peer_id; // null = the Emergency Channel, or a group (group_id set)
     u32 count;
+    string? group_id;
+};
+
+dictionary GroupMember {
+    string peer_id;
+    string display_name;
+    boolean is_me;
+    boolean is_reachable;
+    boolean can_call;
+};
+
+dictionary GroupInfo {
+    string group_id;
+    string name;
+    string admin_id;
+    boolean is_admin;
+    sequence<GroupMember> members; // admin first, this device included
+    boolean left;                  // left or removed: history only
+    boolean can_call;              // some other member can be called now
 };
 
 dictionary ChatMessage {
@@ -338,6 +381,7 @@ dictionary ChatMessage {
     DeliveryStatus status;
     CallRecord? call; // set for call-history entries
     boolean is_request; // message request from an untrusted peer (do not alert)
+    string? group_id;   // set in a group chat (recipient_id is then null)
 };
 
 dictionary SavedPeerRecord {
@@ -398,6 +442,8 @@ dictionary CallStats {
     boolean transmitting;
     boolean muted;
     string transport;
+    string? group_id;
+    sequence<string> participants; // everyone in the call, the host first
 };
 
 [Error]
@@ -415,6 +461,9 @@ enum TerraLinkError {
     "CallInProgress",
     "NoActiveCall",
     "InvalidInput",
+    "NotGroupAdmin",
+    "GroupNotFound",
+    "GroupFull",
 };
 
 // Implemented by the platform's Bluetooth link driver. All methods must only
@@ -441,6 +490,10 @@ callback interface NodeEventHandler {
     void on_peer_lost(string peer_id);
     void on_message_received(ChatMessage message);
     void on_message_status(string message_id, DeliveryStatus status);
-    void on_call_state_changed(string peer_id, CallState state, CallMode mode);
+    // peer_id: the other device, or the host of a group call (this device's id when it hosts).
+    void on_call_state_changed(string peer_id, CallState state, CallMode mode, string? group_id);
     void on_remote_ptt(string peer_id, boolean talking);
+    void on_call_participants(sequence<string> participants);
+    void on_group_updated(GroupInfo group);
+    void on_group_removed(string group_id);
 };

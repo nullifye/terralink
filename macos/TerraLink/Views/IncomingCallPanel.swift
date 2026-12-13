@@ -9,10 +9,10 @@ import SwiftUI
 final class IncomingCallPanel {
     private var panel: NSPanel?
 
-    func show(name: String, mode: CallMode, onDecline: @escaping () -> Void, onAnswer: @escaping () -> Void) {
+    func show(name: String, mode: CallMode, group: Bool, onDecline: @escaping () -> Void, onAnswer: @escaping () -> Void) {
         hide()
         let size = NSSize(width: 380, height: 88)
-        let banner = IncomingCallBanner(name: name, mode: mode, onDecline: onDecline, onAnswer: onAnswer)
+        let banner = IncomingCallBanner(name: name, mode: mode, group: group, onDecline: onDecline, onAnswer: onAnswer)
         let host = FirstClickHostingView(rootView: banner)
         host.frame = NSRect(origin: .zero, size: size)
 
@@ -64,8 +64,10 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
 }
 
 private struct IncomingCallBanner: View {
+    /// The caller's name, or "<group> · <host>" for a group call.
     let name: String
     let mode: CallMode
+    let group: Bool
     let onDecline: () -> Void
     let onAnswer: () -> Void
 
@@ -77,11 +79,15 @@ private struct IncomingCallBanner: View {
                 Circle()
                     .fill(Color.gray.opacity(0.55))
                     .frame(width: 46, height: 46)
-                    .overlay(
-                        Text(String(name.prefix(1)).uppercased())
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(.white)
-                    )
+                    .overlay {
+                        if group {
+                            GroupFigure(color: .white).frame(width: 46, height: 46)
+                        } else {
+                            Text(String(name.prefix(1)).uppercased())
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                    }
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
                     .frame(width: 18, height: 18)
@@ -89,7 +95,7 @@ private struct IncomingCallBanner: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                Text(ptt ? "Incoming walkie-talkie call" : "Incoming voice call")
+                Text("Incoming \(group ? "group " : "")\(ptt ? "walkie-talkie" : "voice") call")
                     .font(.system(size: 13))
                     .foregroundColor(.secondary)
                     .lineLimit(1)

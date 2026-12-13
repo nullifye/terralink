@@ -93,7 +93,8 @@ class TerraLinkService : Service() {
             }.collectLatest { (count, conn, call) ->
                 val withMic = call?.state == CallState.CONNECTED
                 val text = when {
-                    call?.state == CallState.CONNECTED -> "In call with ${NodeRepository.peerName(call.peerId)}"
+                    call?.state == CallState.CONNECTED && call.groupId != null -> "In group call · ${NodeRepository.callTitle(call)}"
+                    call?.state == CallState.CONNECTED -> "In call with ${NodeRepository.callTitle(call)}"
                     else -> "${conn.mode} · $count peer${if (count == 1) "" else "s"} nearby"
                 }
                 promote(withMic, text)

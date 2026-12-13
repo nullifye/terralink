@@ -4,6 +4,7 @@ mod antispam;
 mod audio;
 mod crypto;
 mod discovery;
+mod groups;
 mod labels;
 mod location;
 mod lora;
@@ -53,6 +54,12 @@ pub enum TerraLinkError {
     NoActiveCall,
     #[error("Invalid input")]
     InvalidInput,
+    #[error("Only the group's creator can do that")]
+    NotGroupAdmin,
+    #[error("Group not found")]
+    GroupNotFound,
+    #[error("The group is full")]
+    GroupFull,
 }
 
 #[derive(Clone, Debug)]
@@ -240,9 +247,11 @@ pub enum DeliveryStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct UnreadCount {
-    /// None = the Emergency Channel.
+    /// None = the Emergency Channel, or a group (see `group_id`).
     pub peer_id: Option<String>,
     pub count: u32,
+    /// Set for a group's unread messages.
+    pub group_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,6 +270,37 @@ pub struct ChatMessage {
     pub call: Option<CallRecord>,
     /// Direct message from an untrusted peer received in trusted-only mode (no alert).
     pub is_request: bool,
+    /// Set for messages (and call records) in a group chat; `recipient_id` is then None.
+    pub group_id: Option<String>,
+}
+
+/// A group chat, as this device knows it.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct GroupInfo {
+    pub group_id: String,
+    pub name: String,
+    /// The creator, who adds and removes members.
+    pub admin_id: String,
+    pub is_admin: bool,
+    /// Everyone in the group (this device included), the admin first.
+    pub members: Vec<GroupMember>,
+    /// This device left or was removed: the history stays, nothing new arrives.
+    pub left: bool,
+    /// At least one other member can be called now.
+    pub can_call: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct GroupMember {
+    pub peer_id: String,
+    pub display_name: String,
+    pub is_me: bool,
+    /// Reachable over the mesh now.
+    pub is_reachable: bool,
+    /// A call to this member would work now.
+    pub can_call: bool,
 }
 
 /// A peer this device has seen before (persisted across runs).
@@ -344,9 +384,13 @@ pub struct CallStats {
     pub packets_received: u64,
     pub transmitting: bool,
     pub muted: bool,
-    /// What carries the voice: "Wi-Fi", "Bluetooth", "Bluetooth Long Range", or "Reconnecting"
-    /// while the peer has no direct path (the call ends after 10 s of that).
+    /// What carries the voice: "Wi-Fi", "Bluetooth", "Bluetooth Long Range", "Wi-Fi · 2 hops",
+    /// or "Reconnecting" while the peer has no path (the call ends after 10 s of that).
     pub transport: String,
+    /// Set for a group call.
+    pub group_id: Option<String>,
+    /// Everyone in the call now (this device included), the host first.
+    pub participants: Vec<String>,
 }
 
 pub trait NodeEventHandler: Send + Sync {
@@ -354,8 +398,16 @@ pub trait NodeEventHandler: Send + Sync {
     fn on_peer_lost(&self, peer_id: String);
     fn on_message_received(&self, message: ChatMessage);
     fn on_message_status(&self, message_id: String, status: DeliveryStatus);
-    fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode);
+    /// `peer_id` is the other device of a 1:1 call, or the host of a group call (this device's
+    /// own id when it hosts); `group_id` is set for a group call.
+    fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode, group_id: Option<String>);
     fn on_remote_ptt(&self, peer_id: String, talking: bool);
+    /// Who is in the group call now (this device included), the host first.
+    fn on_call_participants(&self, participants: Vec<String>);
+    /// A group was created, joined, renamed, or its members changed.
+    fn on_group_updated(&self, group: GroupInfo);
+    /// This device left a group or was removed from it.
+    fn on_group_removed(&self, group_id: String);
 }
 
 /// Moves bytes over the platform's Bluetooth links. Called on the core's network thread or the
@@ -743,6 +795,60 @@ pub fn set_mic_muted(muted: bool) {
 
 pub fn get_call_stats() -> Option<CallStats> {
     node().ok().and_then(|n| n.call_stats())
+}
+
+// ---- Groups ----
+
+pub fn create_group(name: String, member_ids: Vec<String>) -> Result<GroupInfo, TerraLinkError> {
+    node()?.create_group(&name, &member_ids)
+}
+
+pub fn list_groups() -> Vec<GroupInfo> {
+    node().map(|n| n.list_groups()).unwrap_or_default()
+}
+
+pub fn get_group(group_id: String) -> Option<GroupInfo> {
+    node().ok().and_then(|n| n.group_info(&group_id))
+}
+
+pub fn add_group_members(group_id: String, member_ids: Vec<String>) -> Result<GroupInfo, TerraLinkError> {
+    node()?.add_group_members(&group_id, &member_ids)
+}
+
+pub fn remove_group_member(group_id: String, peer_id: String) -> Result<GroupInfo, TerraLinkError> {
+    node()?.remove_group_member(&group_id, &peer_id)
+}
+
+pub fn rename_group(group_id: String, name: String) -> Result<GroupInfo, TerraLinkError> {
+    node()?.rename_group(&group_id, &name)
+}
+
+pub fn leave_group(group_id: String) -> Result<(), TerraLinkError> {
+    node()?.leave_group(&group_id)
+}
+
+/// Sends a group message (flooded, not confirmed). Returns its message id.
+pub fn send_group_message(group_id: String, text: String) -> Result<String, TerraLinkError> {
+    node()?.send_group_message(&group_id, &text)
+}
+
+pub fn get_group_history(group_id: String, limit: u32) -> Vec<ChatMessage> {
+    node().map(|n| n.group_history(&group_id, None, limit)).unwrap_or_default()
+}
+
+pub fn get_group_history_before(group_id: String, before_message_id: String, limit: u32) -> Vec<ChatMessage> {
+    node().map(|n| n.group_history(&group_id, Some(&before_message_id), limit)).unwrap_or_default()
+}
+
+pub fn mark_group_read(group_id: String) {
+    if let Ok(n) = node() {
+        n.mark_group_read(&group_id);
+    }
+}
+
+/// Calls every member of the group that can be reached for a call (up to 5); this device hosts.
+pub fn start_group_call(group_id: String, mode: CallMode) -> Result<(), TerraLinkError> {
+    node()?.start_group_call(&group_id, mode)
 }
 
 // ---------------------------------------------------------------------------
