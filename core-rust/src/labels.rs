@@ -7,6 +7,7 @@ use crate::{LinkKind, PeerInfo, SoundMode};
 
 /// How a peer is reached, for its icon and colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum RouteKind {
     /// Direct, over Wi-Fi, a hotspot, Wi-Fi Direct or a LAN: everything works, calls too.
     Wifi,
@@ -23,6 +24,7 @@ pub enum RouteKind {
 
 /// How full a peer's battery is, for its colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum BatteryLevel {
     /// Not reported (an older version, or a device without a battery).
     #[default]
@@ -37,6 +39,7 @@ pub enum BatteryLevel {
 
 /// Everything the apps say about a peer, worked out from its [`PeerInfo`].
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct PeerStatus {
     pub route: RouteKind,
     /// One hop away: on Wi-Fi, Bluetooth or LoRa.

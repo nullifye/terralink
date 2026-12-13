@@ -17,6 +17,7 @@ const MAX_ACCURACY_M: u32 = 99_999;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct SharedLocation {
     pub latitude: f64,
     pub longitude: f64,
@@ -25,6 +26,7 @@ pub struct SharedLocation {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct LocatedText {
     /// The message without its location line.
     pub body: String,

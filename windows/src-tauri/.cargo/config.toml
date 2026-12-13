@@ -1,0 +1,4 @@
+[env]
+# Same as core-rust/.cargo/config.toml: the libopus bundled with audiopus_sys declares
+# cmake_minimum_required(VERSION 3.1), which CMake 4 refuses without a policy floor.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

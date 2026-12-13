@@ -1,5 +1,5 @@
-# Builds the Rust core tests, the Android APKs and the macOS DMG on every push and pull request.
-# Pushing a tag like v0.4.1 also publishes a GitHub Release with the APKs and DMG attached.
+# Builds the Rust core tests, the Android APKs, the macOS DMG and the Windows exe on every push and
+# pull request. Pushing a tag like v0.4.1 also publishes a GitHub Release with all of them attached.
 #
 # Android release signing needs these repository secrets (without them, APKs use a throwaway debug key):
 #   ANDROID_KEYSTORE_BASE64    base64 of the release .jks
@@ -28,8 +28,12 @@ env:
 
 jobs:
   core:
-    name: Rust core tests
-    runs-on: ubuntu-latest
+    name: Rust core tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core-rust
-          key: core
+          key: core-${{ matrix.os }}
       - name: cargo test
         working-directory: core-rust
         run: cargo test
@@ -137,10 +141,52 @@ jobs:
           path: out/*.dmg
           if-no-files-found: error
 
+  windows:
+    name: Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows/src-tauri
+          key: windows
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+      - name: Install UI packages
+        working-directory: windows
+        run: npm ci
+      - name: Check UI
+        working-directory: windows
+        run: npm run check
+      - name: Build portable exe
+        # Tauri runs `npm run build` first; --no-bundle skips the installers (the exe is portable).
+        working-directory: windows
+        run: npm run tauri build -- --no-bundle
+      - name: Name exe and smoke test
+        run: |
+          VERSION=$(node -p "require('./windows/package.json').version")
+          mkdir -p out
+          cp windows/src-tauri/target/release/TerraLink.exe "out/TerraLink-$VERSION-windows-x64.exe"
+          ./out/TerraLink-$VERSION-windows-x64.exe --version | tee version.txt
+          grep -q "$VERSION" version.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: out/*.exe
+          if-no-files-found: error
+
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [core, android, macos]
+    needs: [core, android, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -152,9 +198,10 @@ jobs:
         run: |
           VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' android/app/build.gradle.kts)
           MAC=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)".*/\1/p' macos/project.yml)
+          WIN=$(node -p "require('./windows/package.json').version")
           TAG="${GITHUB_REF_NAME#v}"
-          [ "$TAG" = "$VERSION" ] && [ "$TAG" = "$MAC" ] || {
-            echo "::error::Tag $GITHUB_REF_NAME does not match Android $VERSION / macOS $MAC"; exit 1; }
+          [ "$TAG" = "$VERSION" ] && [ "$TAG" = "$MAC" ] && [ "$TAG" = "$WIN" ] || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match Android $VERSION / macOS $MAC / Windows $WIN"; exit 1; }
       - uses: actions/download-artifact@v4
         with:
           path: dist

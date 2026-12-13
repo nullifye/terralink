@@ -8,6 +8,7 @@ is no Wi-Fi and Meshtastic LoRa radios for kilometre range. See [PRD.md](PRD.md)
 core-rust/   Rust engine shared by both apps (UniFFI bindings + real-time C audio ABI)
 android/     Kotlin + Jetpack Compose app, AAudio C++ bridge, foreground service
 macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
+windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly, Svelte UI in Windows 11 style
 ```
 
 ## What the core does
@@ -63,15 +64,45 @@ open TerraLink.xcodeproj        # Run; the pre-build phase calls build_rust.sh
 ./package_dmg.sh                # universal Release app -> dist/TerraLink.dmg
 ```
 
+### Windows
+The Windows app keeps the Mac app's layout (devices sidebar, chat pane, dialogs, call screen) in Windows 11 style:
+Mica window, Fluent controls, light and dark mode and the system accent colour. It is one portable `TerraLink.exe`;
+there is no installer. Data lives in `%LOCALAPPDATA%\TerraLink`.
+
+```bash
+cd windows
+npm install
+npm run dev                     # UI only, in a browser, against a built-in mock backend
+npm run tauri dev               # the real app (on Windows; needs CMake on PATH for Opus)
+npm run tauri build -- --no-bundle   # src-tauri/target/release/TerraLink.exe
+```
+
+The shell (`windows/src-tauri`) links `core-rust` with its `serde` feature and implements the core's event
+handler itself; there is no generated binding layer. Windows parts:
+- call audio through WASAPI (cpal), resampled to the core's 16 kHz;
+- network changes from `NotifyIpInterfaceChange`;
+- battery from `GetSystemPowerStatus`, sound from the default speaker's volume and mute;
+- toasts with Answer and Decline for calls, a tray icon (closing the window keeps TerraLink running);
+- location from Windows location services, for *Share my location* in the Emergency Channel.
+
+Limits, for now:
+- Wi-Fi, Ethernet, hotspot and Wi-Fi Direct only. Windows has no public API for Bluetooth LE L2CAP channels, so
+  it cannot carry messages over Bluetooth. The Bluetooth beacon, LoRa radios, mesh map, setup check and in-app
+  updates come in a later version.
+- The exe is unsigned. SmartScreen warns the first time: choose *More info › Run anyway*.
+- When Windows Firewall asks, allow TerraLink on **Private** networks, or nearby devices can't reach it.
+- Location needs *Settings › Privacy & security › Location › Let desktop apps access your location*.
+
 ### CI (GitHub Actions)
 
 `.github/workflows/build.yml` runs on every push and pull request:
-- Rust core tests;
+- Rust core tests on Linux and Windows;
 - Android APKs on Linux (arm64-v8a and armeabi-v7a);
-- the universal macOS DMG on macOS.
+- the universal macOS DMG on macOS;
+- the portable Windows exe on Windows (`TerraLink-<version>-windows-x64.exe`).
 
 Builds are attached to each run as artifacts. Pushing a tag that matches the app version (for example `v0.4.1`)
-also publishes a GitHub Release with the APKs and DMG.
+also publishes a GitHub Release with the APKs, DMG and exe.
 
 - **Android signing:** APKs are signed with the release key from the `ANDROID_KEYSTORE_BASE64`,
   `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS` secrets. Local release builds use the same key through
@@ -100,7 +131,8 @@ silently; messaging never needs internet.
     so it can't replace itself.
 
 Publishing an update: bump the versions (Android `versionName`/`versionCode`, macOS `MARKETING_VERSION`/
-`CURRENT_PROJECT_VERSION`, the core crate), commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI builds and
+`CURRENT_PROJECT_VERSION`, the core crate, and Windows `version` in `windows/package.json`,
+`windows/src-tauri/Cargo.toml` and `windows/src-tauri/tauri.conf.json`), commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI builds and
 publishes the release, and the apps find it on their next check.
 
 ## Using it off-grid

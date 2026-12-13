@@ -1,0 +1,328 @@
+//! The UI's calls into the core, one command each. Errors come back as text for the InfoBar.
+
+use crate::{events::{ui_messages, Bridge, UiMessage}, location, system, toast, AppState};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager, State};
+use terralink_core as core;
+use terralink_core::{
+    CallMode, CallStats, LocalIdentity, NodeConfig, PeerDetails, PeerInfo, PinnedSite, SavedPeerRecord,
+    SharedLocation, TerraLinkError, UnreadCount,
+};
+
+type Res<T> = Result<T, String>;
+
+/// The same wording as the Mac and Android apps.
+pub fn describe(e: TerraLinkError) -> String {
+    match e {
+        TerraLinkError::AlreadyRunning => "the node is already running".into(),
+        TerraLinkError::NotRunning => "the node is not running".into(),
+        TerraLinkError::NetworkFailure => format!("network unavailable (is port {} busy?)", crate::listen_port()),
+        TerraLinkError::CryptoFailure => "secure session could not be established".into(),
+        TerraLinkError::AudioCodecFailure => "audio codec failure".into(),
+        TerraLinkError::StorageFailure => "storage failure".into(),
+        TerraLinkError::PeerNotFound => "peer not reachable".into(),
+        TerraLinkError::PeerNotDirect => "voice calls need a direct (1-hop) link".into(),
+        TerraLinkError::VoiceNeedsWifi => "voice calls need Wi-Fi, a hotspot or Wi-Fi Direct".into(),
+        TerraLinkError::TooLongForLora => "messages over LoRa must be 1,000 characters or shorter".into(),
+        TerraLinkError::CallInProgress => "another call is in progress".into(),
+        TerraLinkError::NoActiveCall => "no active call".into(),
+        TerraLinkError::InvalidInput => "invalid input".into(),
+    }
+}
+
+fn err(e: TerraLinkError) -> String {
+    describe(e)
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ---- Lifecycle ----
+
+#[tauri::command]
+pub fn start(app: AppHandle, name: String, beacon_secs: u32) -> Res<LocalIdentity> {
+    if let Some(id) = core::local_identity() {
+        return Ok(id);
+    }
+    let dir = system::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let device = system::device_info();
+    core::start_node(
+        NodeConfig {
+            display_name: name,
+            storage_dir: dir.to_string_lossy().into_owned(),
+            listen_port: crate::listen_port(),
+            beacon_interval_secs: beacon_secs,
+            enable_discovery: true,
+            device_brand: device.brand,
+            device_model: device.model,
+            os_version: device.os_version,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+        },
+        Box::new(Bridge { app: app.clone() }),
+    )
+    .map_err(|e| format!("Could not start the radio node: {}", describe(e)))?;
+    // Report the network, battery and sound now that the core can take them.
+    system::node_started(&app);
+    core::local_identity().ok_or_else(|| "The radio node did not start".into())
+}
+
+#[tauri::command]
+pub fn identity() -> Option<LocalIdentity> {
+    core::local_identity()
+}
+
+#[tauri::command]
+pub fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").into()
+}
+
+#[tauri::command]
+pub fn set_display_name(name: String) -> Res<LocalIdentity> {
+    core::set_display_name(name).map_err(err)?;
+    core::local_identity().ok_or_else(|| err(TerraLinkError::NotRunning))
+}
+
+#[tauri::command]
+pub fn set_beacon_interval(secs: u32) {
+    core::set_beacon_interval(secs);
+}
+
+// ---- Peers ----
+
+#[tauri::command]
+pub fn list_peers() -> Vec<PeerInfo> {
+    core::list_peers()
+}
+
+/// A known device with "last seen" worded by the core, as of now.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiKnownPeer {
+    #[serde(flatten)]
+    record: SavedPeerRecord,
+    last_seen_label: String,
+}
+
+#[tauri::command]
+pub fn known_peers() -> Vec<UiKnownPeer> {
+    let now = now_epoch();
+    core::get_known_peers()
+        .into_iter()
+        .map(|record| {
+            let last_seen_label = core::relative_time(record.last_seen_epoch, now).unwrap_or_else(|| "a while ago".into());
+            UiKnownPeer { record, last_seen_label }
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn register_peer(ip: String, port: u16) -> Res<()> {
+    core::register_external_peer(ip, port).map_err(err)
+}
+
+#[tauri::command]
+pub fn pin_site(ip: String, port: u16, label: String) -> Res<()> {
+    core::add_pinned_site(ip, port, label).map_err(err)
+}
+
+#[tauri::command]
+pub fn unpin_site(ip: String, port: u16) {
+    core::remove_pinned_site(ip, port);
+}
+
+#[tauri::command]
+pub fn pinned_sites() -> Vec<PinnedSite> {
+    core::pinned_sites()
+}
+
+#[tauri::command]
+pub fn peer_details(peer_id: String) -> Option<PeerDetails> {
+    core::get_peer_details(peer_id)
+}
+
+#[tauri::command]
+pub fn set_trusted(peer_id: String, trusted: bool) -> Res<()> {
+    core::set_peer_trusted(peer_id, trusted).map_err(err)
+}
+
+#[tauri::command]
+pub fn set_blocked(peer_id: String, blocked: bool) -> Res<()> {
+    core::set_peer_blocked(peer_id, blocked).map_err(err)
+}
+
+#[tauri::command]
+pub fn set_verified(peer_id: String, verified: bool) -> Res<()> {
+    core::set_peer_verified(peer_id, verified).map_err(err)
+}
+
+#[tauri::command]
+pub fn trusted_only() -> bool {
+    core::get_trusted_only_mode()
+}
+
+#[tauri::command]
+pub fn set_trusted_only(enabled: bool) -> bool {
+    core::set_trusted_only_mode(enabled);
+    core::get_trusted_only_mode()
+}
+
+#[tauri::command]
+pub fn read_receipts() -> bool {
+    core::get_read_receipts()
+}
+
+#[tauri::command]
+pub fn set_read_receipts(enabled: bool) -> bool {
+    core::set_read_receipts(enabled);
+    core::get_read_receipts()
+}
+
+// ---- Messages ----
+
+#[tauri::command]
+pub fn history(peer_id: Option<String>, limit: u32) -> Vec<UiMessage> {
+    ui_messages(core::get_message_history(peer_id, limit))
+}
+
+#[tauri::command]
+pub fn history_before(peer_id: Option<String>, before: String, limit: u32) -> Vec<UiMessage> {
+    ui_messages(core::get_message_history_before(peer_id, before, limit))
+}
+
+#[tauri::command]
+pub fn history_from(peer_id: Option<String>, message_id: String, limit: u32) -> Vec<UiMessage> {
+    ui_messages(core::get_message_history_from(peer_id, message_id, limit))
+}
+
+#[tauri::command]
+pub fn search(peer_id: Option<String>, query: String) -> Vec<UiMessage> {
+    ui_messages(core::search_messages(peer_id, query, 200))
+}
+
+#[tauri::command]
+pub fn unread_counts() -> Vec<UnreadCount> {
+    core::get_unread_counts()
+}
+
+#[tauri::command]
+pub fn mark_read(peer_id: Option<String>) {
+    core::mark_read(peer_id);
+}
+
+#[derive(Deserialize)]
+pub struct Fix {
+    latitude: f64,
+    longitude: f64,
+    accuracy: Option<f64>,
+}
+
+/// Sends to a peer, or to the Emergency Channel when `peer_id` is null. A location is added as
+/// the text's last line by the core.
+#[tauri::command]
+pub fn send(peer_id: Option<String>, text: String, location: Option<Fix>) -> Res<String> {
+    let text = match location {
+        Some(f) => core::with_location(text, f.latitude, f.longitude, f.accuracy).map_err(err)?,
+        None => text.trim().to_string(),
+    };
+    match peer_id {
+        Some(id) => core::send_direct_message(id, text),
+        None => core::send_broadcast_message(text),
+    }
+    .map_err(err)
+}
+
+#[tauri::command]
+pub fn retry(message_id: String) -> Res<()> {
+    core::retry_message(message_id).map_err(err)
+}
+
+// ---- Calls ----
+
+#[tauri::command]
+pub fn start_call(peer_id: String, mode: CallMode) -> Res<()> {
+    core::start_call(peer_id, mode).map_err(err)
+}
+
+#[tauri::command]
+pub fn accept_call() -> Res<()> {
+    core::accept_call().map_err(err)
+}
+
+#[tauri::command]
+pub fn reject_call() {
+    core::reject_call();
+}
+
+#[tauri::command]
+pub fn end_call() {
+    core::end_call();
+}
+
+#[tauri::command]
+pub fn set_ptt(active: bool) {
+    core::set_ptt_transmitting(active);
+}
+
+#[tauri::command]
+pub fn set_muted(muted: bool) {
+    core::set_mic_muted(muted);
+}
+
+#[tauri::command]
+pub fn call_stats() -> Option<CallStats> {
+    core::get_call_stats()
+}
+
+// ---- Labels, location, system ----
+
+#[tauri::command]
+pub fn relative_time(epoch: u64) -> Option<String> {
+    core::relative_time(epoch, now_epoch())
+}
+
+/// "470 m SE of you" from a fix this PC already has (never asks for one).
+#[tauri::command]
+pub fn location_from_you(state: State<AppState>, location: SharedLocation) -> Option<String> {
+    let me = state.location.recent()?;
+    Some(core::location_from_you(me.latitude, me.longitude, location))
+}
+
+#[tauri::command]
+pub async fn current_location(app: AppHandle) -> Result<location::FixResult, String> {
+    let fix = location::current().await?;
+    app.state::<AppState>().location.remember(fix);
+    Ok(fix)
+}
+
+#[tauri::command]
+pub fn connectivity() -> system::Connectivity {
+    system::connectivity()
+}
+
+#[tauri::command]
+pub fn accent_color() -> Option<String> {
+    system::accent_color()
+}
+
+#[tauri::command]
+pub fn notify_message(app: AppHandle, title: String, body: String, channel_key: String, emergency: bool) {
+    toast::message(&app, &title, &core::location_preview(body), &channel_key, emergency);
+}
+
+#[tauri::command]
+pub fn clear_notifications(app: AppHandle, channel_key: String) {
+    toast::clear(&app, &channel_key);
+}
+
+/// Opens a link, a maps location or a Settings page with the default handler.
+#[tauri::command]
+pub fn open_url(url: String) -> Res<()> {
+    let allowed = ["http://", "https://", "mailto:", "tel:", "bingmaps:", "ms-settings:", "geo:"];
+    if !allowed.iter().any(|p| url.starts_with(p)) {
+        return Err("This link can't be opened".into());
+    }
+    system::open(&url).map_err(|e| format!("Couldn't open the link: {e}"))
+}

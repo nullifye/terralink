@@ -21,6 +21,8 @@ required-features = ["bindgen"]
 [features]
 default = []
 bindgen = ["uniffi/cli"]
+# Serialize/Deserialize on the FFI records, for shells that pass them as JSON (the Windows app).
+serde = []
 
 [dependencies]
 # Async runtime: single-threaded, minimal feature set

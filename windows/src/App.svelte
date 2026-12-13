@@ -1,0 +1,98 @@
+<!-- The window: the devices pane on Mica, and a content layer for the open conversation or Settings
+     (the Mac's NavigationSplitView), with dialogs and the call view above them. -->
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { call, inTauri } from './lib/api'
+  import { app } from './lib/app.svelte'
+  import AddPeer from './components/AddPeer.svelte'
+  import BlockConfirm from './components/BlockConfirm.svelte'
+  import CallView from './components/CallView.svelte'
+  import Chat from './components/Chat.svelte'
+  import InfoBar from './components/InfoBar.svelte'
+  import Onboarding from './components/Onboarding.svelte'
+  import PeerInfo from './components/PeerInfo.svelte'
+  import Settings from './components/Settings.svelte'
+  import Sidebar from './components/Sidebar.svelte'
+
+  const params = new URLSearchParams(location.search)
+
+  function applyTheme(dark: boolean) {
+    document.documentElement.dataset.theme = params.get('theme') ?? (dark ? 'dark' : 'light')
+  }
+
+  async function applyAccent() {
+    try {
+      const [base, dark1, light2] = (await call<string>('accent_color')).split(',')
+      const root = document.documentElement.style
+      if (base) root.setProperty('--accent-base', base)
+      if (dark1) root.setProperty('--accent-dark1', dark1)
+      if (light2) root.setProperty('--accent-light2', light2)
+    } catch {
+      // Keep the default Windows blue.
+    }
+  }
+
+  onMount(() => {
+    const media = matchMedia('(prefers-color-scheme: dark)')
+    applyTheme(media.matches)
+    const onTheme = (e: MediaQueryListEvent) => {
+      applyTheme(e.matches)
+      applyAccent()
+    }
+    media.addEventListener('change', onTheme)
+    if (!inTauri) document.body.classList.add('no-mica')
+    applyAccent()
+    app.init()
+    return () => media.removeEventListener('change', onTheme)
+  })
+</script>
+
+{#if !app.running}
+  <Onboarding />
+{:else}
+  <div class="shell">
+    <Sidebar />
+    <main class="content">
+      {#if app.lastError}
+        <div class="error">
+          <InfoBar severity="critical" message={app.lastError} onclose={() => (app.lastError = null)} />
+        </div>
+      {/if}
+      {#if app.view.kind === 'settings'}
+        <Settings />
+      {:else}
+        {#key app.view.key}
+          <Chat channelKey={app.view.key} />
+        {/key}
+      {/if}
+    </main>
+  </div>
+
+  {#if app.showAddPeer}<AddPeer />{/if}
+  {#if app.infoPeer}<PeerInfo peerId={app.infoPeer} />{/if}
+  {#if app.blockCandidate}<BlockConfirm peerId={app.blockCandidate} />{/if}
+  {#if app.call}<CallView call={app.call} />{/if}
+{/if}
+
+<style>
+  .shell {
+    display: flex;
+    height: 100%;
+  }
+  .content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--layer);
+    border-top: 1px solid var(--layer-stroke);
+    border-left: 1px solid var(--layer-stroke);
+    border-top-left-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  .content > :global(:last-child) {
+    flex: 1;
+    min-height: 0;
+  }
+  .error { padding: 12px 16px 0; }
+</style>

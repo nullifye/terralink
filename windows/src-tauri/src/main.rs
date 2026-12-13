@@ -1,0 +1,141 @@
+// TerraLink for Windows: a Tauri shell around the shared Rust core. The core does the mesh,
+// crypto, storage and calls; this crate supplies the window, call audio, system status
+// (network, battery, sound), notifications and location. It also runs on macOS for development,
+// where the Windows-only services are stubs.
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
+
+mod audio;
+mod commands;
+mod events;
+mod location;
+mod system;
+mod toast;
+
+use std::sync::Mutex;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, RunEvent, WindowEvent,
+};
+
+/// The port TerraLink listens on (the same on every platform). `TERRALINK_PORT` overrides it, so a
+/// development copy can run next to the Mac app on one machine.
+pub fn listen_port() -> u16 {
+    std::env::var("TERRALINK_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(45001)
+}
+
+/// State shared by commands and core callbacks.
+#[derive(Default)]
+pub struct AppState {
+    pub audio: Mutex<audio::Audio>,
+    pub location: location::Cache,
+}
+
+pub fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open TerraLink", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("TerraLink")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        println!("TerraLink {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    toast::set_app_id();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::start,
+            commands::identity,
+            commands::list_peers,
+            commands::known_peers,
+            commands::set_display_name,
+            commands::set_beacon_interval,
+            commands::register_peer,
+            commands::pin_site,
+            commands::unpin_site,
+            commands::pinned_sites,
+            commands::history,
+            commands::history_before,
+            commands::history_from,
+            commands::search,
+            commands::unread_counts,
+            commands::mark_read,
+            commands::send,
+            commands::retry,
+            commands::set_trusted,
+            commands::set_blocked,
+            commands::set_verified,
+            commands::trusted_only,
+            commands::set_trusted_only,
+            commands::read_receipts,
+            commands::set_read_receipts,
+            commands::peer_details,
+            commands::start_call,
+            commands::accept_call,
+            commands::reject_call,
+            commands::end_call,
+            commands::set_ptt,
+            commands::set_muted,
+            commands::call_stats,
+            commands::relative_time,
+            commands::location_from_you,
+            commands::current_location,
+            commands::connectivity,
+            commands::accent_color,
+            commands::notify_message,
+            commands::clear_notifications,
+            commands::app_version,
+            commands::open_url,
+        ])
+        .setup(|app| {
+            toast::register(app.handle());
+            tray(app)?;
+            system::start(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps TerraLink running in the tray, so messages still arrive.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("TerraLink could not start");
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            app.state::<AppState>().audio.lock().unwrap().stop();
+            terralink_core::stop_node();
+        }
+    });
+}

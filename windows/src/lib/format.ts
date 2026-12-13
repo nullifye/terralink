@@ -1,0 +1,40 @@
+// Small display helpers. Wording about peers comes from the core (PeerInfo.status); these only
+// pick colours and format times the Windows way.
+import type { BatteryLevel, PeerInfo, RouteKind } from './types'
+
+const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+export const formatTime = (epoch: number) => time.format(new Date(epoch * 1000))
+export const formatDateTime = (epoch: number) => dateTime.format(new Date(epoch * 1000))
+
+/** Wi-Fi green, Bluetooth indigo, LoRa amber, mesh relay orange. */
+export function routeColor(route: RouteKind): string {
+  switch (route) {
+    case 'wifi': return 'var(--route-wifi)'
+    case 'bluetooth': return 'var(--route-bluetooth)'
+    case 'lora':
+    case 'meshLora': return 'var(--route-lora)'
+    case 'mesh': return 'var(--route-mesh)'
+  }
+}
+
+export function batteryColor(level: BatteryLevel): string {
+  switch (level) {
+    case 'charging': return 'var(--success)'
+    case 'critical': return 'var(--critical)'
+    case 'low': return 'var(--low)'
+    default: return 'var(--text-2)'
+  }
+}
+
+/** "End-to-end encrypted · Pixel 8 (Android 16) · ~4 m", with the detail from the core. */
+export const chatSubtitle = (p: PeerInfo) => ['End-to-end encrypted', p.status.chatDetail].filter(Boolean).join(' · ')
+
+export const coordinates = (lat: number, lon: number) => `${lat.toFixed(5)}, ${lon.toFixed(5)}`
+
+export const pad2 = (n: number) => (n < 10 ? `0${n}` : `${n}`)
+export const duration = (secs: number) =>
+  secs >= 3600 ? `${Math.floor(secs / 3600)}:${pad2(Math.floor(secs / 60) % 60)}:${pad2(secs % 60)}` : `${pad2(Math.floor(secs / 60))}:${pad2(secs % 60)}`
+
+export const chunked = (s: string, n: number) => (s.match(new RegExp(`.{1,${n}}`, 'g')) ?? []).join(' ')

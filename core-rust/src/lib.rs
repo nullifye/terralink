@@ -69,6 +69,7 @@ pub struct NodeConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct LocalIdentity {
     pub peer_id: String,
     pub display_name: String,
@@ -76,6 +77,7 @@ pub struct LocalIdentity {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct PeerInfo {
     pub peer_id: String,
     pub display_name: String,
@@ -111,6 +113,7 @@ pub struct PeerInfo {
 
 /// How this device reaches a peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum LinkKind {
     /// Direct, over Wi-Fi, a hotspot, Wi-Fi Direct or a LAN.
     Ip,
@@ -124,6 +127,7 @@ pub enum LinkKind {
 
 /// How a device will alert its user to an incoming message or call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum SoundMode {
     Unknown,
     Sound,
@@ -156,6 +160,7 @@ impl SoundMode {
 
 /// One peer on the diagnostics screen: present, or recently lost.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct PeerDiagnostics {
     pub peer_id: String,
     pub display_name: String,
@@ -183,6 +188,7 @@ pub struct PeerDiagnostics {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct NodeDiagnostics {
     pub network_mode: String,
     pub beacon_interval_secs: u32,
@@ -195,6 +201,7 @@ pub struct NodeDiagnostics {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct PeerDetails {
     pub peer_id: String,
     pub safety_number: Option<String>,
@@ -211,6 +218,7 @@ pub struct PeerDetails {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct NetInterface {
     pub name: String,
     pub ip_address: String,
@@ -218,6 +226,7 @@ pub struct NetInterface {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum DeliveryStatus {
     Pending,
     Sent,
@@ -229,6 +238,7 @@ pub enum DeliveryStatus {
 
 /// Unread incoming messages in one conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct UnreadCount {
     /// None = the Emergency Channel.
     pub peer_id: Option<String>,
@@ -236,6 +246,7 @@ pub struct UnreadCount {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct ChatMessage {
     pub message_id: String,
     pub sender_id: String,
@@ -254,6 +265,7 @@ pub struct ChatMessage {
 
 /// A peer this device has seen before (persisted across runs).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct SavedPeerRecord {
     pub peer_id: String,
     pub display_name: String,
@@ -275,6 +287,7 @@ pub struct SavedPeerRecord {
 
 /// How a call ended, from this device's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum CallOutcome {
     /// Connected; `duration_secs` is the talk time.
     Completed,
@@ -291,6 +304,7 @@ pub enum CallOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct CallRecord {
     pub mode: CallMode,
     pub outcome: CallOutcome,
@@ -298,12 +312,14 @@ pub struct CallRecord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum CallMode {
     FullDuplex,
     PushToTalk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum CallState {
     RingingIncoming,
     /// This device is calling; the callee hasn't been reached yet.
@@ -316,6 +332,7 @@ pub enum CallState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct CallStats {
     pub peer_id: String,
     pub mode: CallMode,
@@ -354,6 +371,7 @@ pub trait RadioDelegate: Send + Sync {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct RadioStatus {
     pub radio_id: u32,
     pub name: String,
@@ -364,6 +382,7 @@ pub struct RadioStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct PinnedSite {
     pub address: String,
     pub port: u16,
