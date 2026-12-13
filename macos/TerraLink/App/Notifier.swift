@@ -39,7 +39,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         if let call = m.call {
             content.body = "Missed \(call.mode == .pushToTalk ? "walkie-talkie" : "voice") call"
         } else {
-            content.body = m.text
+            // The location line shows as "📍 Location"; the message itself keeps the coordinates.
+            content.body = locationPreview(text: m.text)
         }
         content.sound = .default
         content.threadIdentifier = channelKey

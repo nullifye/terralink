@@ -30,6 +30,10 @@
 	<string>TerraLink uses the microphone for off-grid voice calls and push-to-talk.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>TerraLink uses Bluetooth to find nearby devices, exchange network addresses, carry encrypted messages when there is no Wi-Fi, and connect to a LoRa radio.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>TerraLink shares your position in the Emergency Channel only when you tap Share my location.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>TerraLink shares your position in the Emergency Channel only when you tap Share my location.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>TerraLink talks directly to nearby devices on your local network, hotspot or Wi-Fi Direct group — no internet needed.</string>
 	<key>NSPrincipalClass</key>

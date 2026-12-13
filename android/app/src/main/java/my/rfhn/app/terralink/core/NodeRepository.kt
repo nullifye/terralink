@@ -436,11 +436,15 @@ object NodeRepository {
         }
     }
 
-    fun send(channel: Channel, text: String) {
-        val t = text.trim()
-        if (t.isEmpty()) return
+    /** Sends a message; a [location] is added as the text's last line (see `with_location` in the core). */
+    fun send(channel: Channel, text: String, location: android.location.Location? = null) {
+        if (text.isBlank() && location == null) return
         scope.launch {
             try {
+                val t = if (location == null) text.trim() else uniffi.terralink_core.withLocation(
+                    text, location.latitude, location.longitude,
+                    if (location.hasAccuracy()) location.accuracy.toDouble() else null,
+                )
                 when (channel) {
                     Channel.Emergency -> uniffi.terralink_core.sendBroadcastMessage(t)
                     is Channel.Peer -> uniffi.terralink_core.sendDirectMessage(channel.peerId, t)

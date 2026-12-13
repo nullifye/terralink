@@ -108,6 +108,13 @@ namespace terralink_core {
     BatteryLevel battery_level(u8 percent, boolean charging);
     string? relative_time(u64 epoch, u64 now_epoch);
 
+    // ---- Shared locations (a last line "📍 lat, lon ±N m" in a message) -------
+    [Throws=TerraLinkError]
+    string with_location(string text, f64 latitude, f64 longitude, f64? accuracy_m);
+    LocatedText split_location(string text);
+    string location_from_you(f64 my_latitude, f64 my_longitude, SharedLocation location);
+    string location_preview(string text);
+
     // ---- Voice calls & Push-To-Talk ----------------------------------------
     [Throws=TerraLinkError]
     void start_call(string peer_id, CallMode mode);
@@ -300,6 +307,17 @@ enum DeliveryStatus {
     "Delivered",
     "Failed",
     "Read", // the recipient opened the conversation (0.5.3+, if they send read receipts)
+};
+
+dictionary SharedLocation {
+    f64 latitude;
+    f64 longitude;
+    u32? accuracy_m;        // horizontal accuracy, when the device reported one
+};
+
+dictionary LocatedText {
+    string body;            // the message without its location line
+    SharedLocation? location;
 };
 
 dictionary UnreadCount {

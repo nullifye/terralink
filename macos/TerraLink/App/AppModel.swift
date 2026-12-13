@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreLocation
 import Foundation
 import Network
 import SwiftUI
@@ -422,10 +423,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func send(_ text: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, let sel = selection else { return }
+    /// Sends a message; a `location` is added as the text's last line (see `with_location` in the core).
+    func send(_ text: String, location: CLLocation? = nil) {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty || location != nil, let sel = selection else { return }
         do {
+            if let l = location {
+                t = try withLocation(text: t, latitude: l.coordinate.latitude, longitude: l.coordinate.longitude,
+                                     accuracyM: l.horizontalAccuracy >= 0 ? l.horizontalAccuracy : nil)
+            }
             switch sel {
             case .emergency: _ = try sendBroadcastMessage(text: t)
             case .peer(let id): _ = try sendDirectMessage(peerId: id, text: t)

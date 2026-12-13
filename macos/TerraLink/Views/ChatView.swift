@@ -1,3 +1,4 @@
+import CoreLocation
 import SwiftUI
 
 /// PRD §5.3 — minimalist message list with sender, timestamp and delivery/hop status.
@@ -12,6 +13,9 @@ struct ChatView: View {
     /// A message to bring into view (a search result), and one to highlight briefly.
     @State private var scrollTarget: String?
     @State private var highlighted: String?
+    /// "Share my location" (Emergency Channel): the fix waits above the field until Send.
+    @State private var share: LocationShare = .idle
+    @State private var locating: Task<Void, Never>?
 
     private var messages: [ChatMessage] { model.messages[channel.key] ?? [] }
 
@@ -38,12 +42,19 @@ struct ChatView: View {
             } else {
                 conversation
             }
+            if channel == .emergency && share != .idle {
+                Divider()
+                LocationChip(share: share, onClear: clearShare)
+            }
             Divider()
             Composer(
                 text: $draft,
                 placeholder: channel == .emergency ? "Broadcast to everyone in range" : "Message",
                 tint: channel == .emergency ? .red : .accentColor,
-                onSend: send
+                onSend: send,
+                canSendEmpty: share.location != nil,
+                onLocation: channel == .emergency ? shareLocation : nil,
+                locationBusy: share == .locating
             )
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -219,9 +230,136 @@ struct ChatView: View {
     }
 
     private func send() {
-        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        model.send(draft)
+        let location = share.location
+        guard location != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.send(draft, location: location)
         draft = ""
+        clearShare()
+    }
+
+    private func shareLocation() {
+        locating?.cancel()
+        share = .locating
+        locating = Task {
+            do {
+                let fix = try await LocationProvider.shared.current()
+                share = .ready(fix)
+            } catch LocationProvider.Failure.cancelled {
+                // Replaced by a newer request, or cancelled from the chip.
+            } catch LocationProvider.Failure.denied {
+                share = .failed("Location is off for TerraLink", settings: true)
+            } catch {
+                share = .failed("Location unavailable: a Mac finds its position from nearby Wi-Fi, which usually needs the internet", settings: false)
+            }
+        }
+    }
+
+    private func clearShare() {
+        locating?.cancel()
+        locating = nil
+        if share == .locating { LocationProvider.shared.cancel() }
+        share = .idle
+    }
+}
+
+enum LocationShare: Equatable {
+    case idle, locating
+    case ready(CLLocation)
+    case failed(String, settings: Bool)
+
+    var location: CLLocation? {
+        if case .ready(let l) = self { return l }
+        return nil
+    }
+}
+
+private func coordinates(_ lat: Double, _ lon: Double) -> String {
+    String(format: "%.5f, %.5f", lat, lon)
+}
+
+/// Above the Emergency composer: finding a fix, the fix to be sent, or why there is none.
+private struct LocationChip: View {
+    let share: LocationShare
+    let onClear: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            switch share {
+            case .locating:
+                ProgressView().controlSize(.small)
+                Text("Getting your location…")
+            case .ready(let l):
+                Image(systemName: "mappin.circle.fill").foregroundColor(.red)
+                Text(coordinates(l.coordinate.latitude, l.coordinate.longitude)
+                     + (l.horizontalAccuracy >= 0 ? " · ±\(Int(l.horizontalAccuracy.rounded())) m" : ""))
+                    .font(.system(size: 12, design: .monospaced))
+            case .failed(let message, let settings):
+                Image(systemName: "mappin.slash").foregroundColor(.secondary)
+                Text(message).foregroundColor(.red).lineLimit(2)
+                if settings {
+                    Button("Open Settings") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.link)
+                }
+            case .idle:
+                EmptyView()
+            }
+            Spacer()
+            Button(action: onClear) { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                .buttonStyle(.plain)
+                .help(share == .locating ? "Cancel" : "Remove location")
+        }
+        .font(.callout)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+}
+
+/// A shared location in a message: coordinates, accuracy, how far from you, and ways to use it.
+struct LocationCard: View {
+    let location: SharedLocation
+    let label: String
+
+    private var coords: String { coordinates(location.latitude, location.longitude) }
+
+    private var detail: String {
+        var parts: [String] = []
+        if let a = location.accuracyM { parts.append("±\(a) m") }
+        // Only from a fix the Mac already has (no prompt, no waiting).
+        if let me = LocationProvider.shared.recent {
+            parts.append(locationFromYou(myLatitude: me.coordinate.latitude, myLongitude: me.coordinate.longitude, location: location))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "mappin.circle.fill").foregroundColor(.red).font(.system(size: 18))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(coords).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
+                    if !detail.isEmpty { Text(detail).font(.caption).foregroundColor(.secondary) }
+                }
+            }
+            HStack(spacing: 14) {
+                Button {
+                    var url = URLComponents()
+                    url.scheme = "maps"
+                    url.queryItems = [URLQueryItem(name: "ll", value: "\(location.latitude),\(location.longitude)"),
+                                      URLQueryItem(name: "q", value: label)]
+                    if let u = url.url { NSWorkspace.shared.open(u) }
+                } label: { Label("Open in Maps", systemImage: "map") }
+                Button { MessageLinks.copy(coords) } label: { Label("Copy", systemImage: "doc.on.doc") }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+        }
+        .padding(8)
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
+        .cornerRadius(8)
     }
 }
 
@@ -297,8 +435,15 @@ struct MessageBubble: View {
             }
             .font(.caption2)
             .foregroundColor(.secondary)
-            let linked = MessageLinks.detect(message.text)
-            bubbleText(linked)
+            // A shared location (the text's last line) shows as a card under the message.
+            let located = splitLocation(text: message.text)
+            let linked = MessageLinks.detect(located.body)
+            VStack(alignment: .leading, spacing: 6) {
+                if !located.body.isEmpty { bubbleText(linked, plain: located.body) }
+                if let loc = located.location {
+                    LocationCard(location: loc, label: message.isOutgoing ? "My location" : message.senderName)
+                }
+            }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 // A search result flashes: the bubble lights up and fades back to its own colour.
@@ -338,9 +483,9 @@ extension MessageBubble {
     /// Links open on click. Selectable text can swallow link clicks on macOS, so messages with links rely
     /// on the context menu for copying instead.
     @ViewBuilder
-    func bubbleText(_ linked: MessageLinks.Result) -> some View {
+    func bubbleText(_ linked: MessageLinks.Result, plain: String) -> some View {
         if linked.links.isEmpty {
-            Text(message.text).textSelection(.enabled)
+            Text(plain).textSelection(.enabled)
         } else {
             Text(linked.text)
         }
@@ -452,12 +597,29 @@ struct Composer: View {
     let placeholder: String
     let tint: Color
     let onSend: () -> Void
+    /// Send is allowed with no text (a location is attached).
+    var canSendEmpty = false
+    /// Shows the "Share my location" pin when set.
+    var onLocation: (() -> Void)?
+    var locationBusy = false
     @State private var editorHeight: CGFloat = 17
 
-    private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool { canSendEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
+            if let onLocation {
+                Button(action: onLocation) {
+                    Image(systemName: "mappin.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundColor(locationBusy ? Color.secondary.opacity(0.35) : .red)
+                        .frame(width: 24, height: bottomBarHeight - 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(locationBusy)
+                .help("Share my location")
+            }
             ZStack(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
@@ -481,7 +643,7 @@ struct Composer: View {
             .disabled(!canSend)
             .help("Send (Return) · new line (Shift-Return)")
         }
-        .padding(.leading, 12)
+        .padding(.leading, onLocation == nil ? 12 : 6)
         .padding(.trailing, 5)
         .frame(minHeight: bottomBarHeight - 16)
         .background(

@@ -34,6 +34,7 @@
 		C4D9D16D75B6B51E34E43C29 /* SetupCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */; };
 		D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */; };
 		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
+		EFAAAA7949395775F8E8E753 /* LocationProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BC499684D2C6BF39478E418 /* LocationProvider.swift */; };
 		F8A1E2783E335C9BF170254E /* MeshMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */; };
 /* End PBXBuildFile section */
 
@@ -56,6 +57,7 @@
 		6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnownPeers.swift; sourceTree = "<group>"; };
 		783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TerraLink-Bridging-Header.h"; sourceTree = "<group>"; };
 		7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateViews.swift; sourceTree = "<group>"; };
+		9BC499684D2C6BF39478E418 /* LocationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationProvider.swift; sourceTree = "<group>"; };
 		ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B0E8BB4A32D02487A770B01E /* Updater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Updater.swift; sourceTree = "<group>"; };
 		B1A0BAFE68D7AB0B61E8CB6C /* IncomingCallPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingCallPanel.swift; sourceTree = "<group>"; };
@@ -111,6 +113,7 @@
 			children = (
 				62E811F95447D681DC819D39 /* AppModel.swift */,
 				1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */,
+				9BC499684D2C6BF39478E418 /* LocationProvider.swift */,
 				E325387BC1A043695C613549 /* Notifier.swift */,
 				32319CC4842A5D7257DCA97B /* Ringback.swift */,
 				783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */,
@@ -308,6 +311,7 @@
 				3F5C20E11920D842E41006A7 /* DiagnosticsView.swift in Sources */,
 				132D5E5DAC2B2609F781DAFE /* IncomingCallPanel.swift in Sources */,
 				A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */,
+				EFAAAA7949395775F8E8E753 /* LocationProvider.swift in Sources */,
 				2214156C035C99A6BD00670E /* LongRangeSettings.swift in Sources */,
 				7EC2E9634278F27331B262E6 /* LoraRadio.swift in Sources */,
 				6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */,

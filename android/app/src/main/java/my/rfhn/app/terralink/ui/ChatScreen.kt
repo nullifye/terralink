@@ -1,6 +1,25 @@
 package my.rfhn.app.terralink.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.content.Intent
+import android.location.Location
+import android.net.Uri
+import android.provider.Settings
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.Job
+import my.rfhn.app.terralink.core.LocationFix
+import uniffi.terralink_core.SharedLocation
+import uniffi.terralink_core.locationFromYou
+import uniffi.terralink_core.splitLocation
+import java.util.Locale
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -235,9 +254,39 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
     var showInfo by rememberSaveable(channel.key) { mutableStateOf(false) }
     if (showInfo && peerId != null) PeerInfoSheet(peerId) { showInfo = false }
 
+    // "Share my location" (Emergency Channel): the fix waits in a chip above the field until Send.
+    val ctx = LocalContext.current
+    var share by remember(channel.key) { mutableStateOf<Share>(Share.Idle) }
+    var locating by remember(channel.key) { mutableStateOf<Job?>(null) }
+    fun locate() {
+        locating?.cancel()
+        share = Share.Locating
+        locating = scope.launch {
+            share = when (val r = LocationFix.current(ctx)) {
+                is LocationFix.Result.Fix -> Share.Ready(r.location)
+                LocationFix.Result.Off -> Share.Failed("Location is off", Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                LocationFix.Result.NoFix -> Share.Failed("Couldn't get a location fix: try outdoors", null)
+                LocationFix.Result.NotAllowed -> Share.Failed("Location isn't allowed for TerraLink", Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+            }
+        }
+    }
+    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted.values.any { it }) locate()
+        else share = Share.Failed("Location isn't allowed for TerraLink", Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+    }
+    fun shareLocation() {
+        if (LocationFix.allowed(ctx)) locate() else askLocation.launch(LocationFix.permissions)
+    }
+    fun clearShare() {
+        locating?.cancel()
+        locating = null
+        share = Share.Idle
+    }
+
     fun send() {
-        NodeRepository.send(channel, draft)
+        NodeRepository.send(channel, draft, (share as? Share.Ready)?.location)
         draft = ""
+        clearShare()
     }
 
     Scaffold(
@@ -319,12 +368,26 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
             Surface(color = tl.card) {
                 Column {
                     HorizontalDivider(thickness = 0.5.dp, color = tl.separator)
+                    if (emergency && share != Share.Idle) LocationChip(share, onClear = ::clearShare)
                     Composer(
                         text = draft,
                         onText = { draft = it.take(2000) },
                         placeholder = if (emergency) "Broadcast to everyone in range" else "Message",
                         tint = if (emergency) tl.red else tl.accent,
                         onSend = ::send,
+                        canSendEmpty = share is Share.Ready,
+                        leading = if (!emergency) null else {
+                            {
+                                IconButton(onClick = ::shareLocation, enabled = share !is Share.Locating, modifier = Modifier.size(32.dp)) {
+                                    MapPinCircle(
+                                        fill = if (share is Share.Locating) tl.card2 else tl.red,
+                                        pin = if (share is Share.Locating) tl.secondary else Color.White,
+                                        label = "Share my location",
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -484,7 +547,9 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
     val linkColor = if (mine) tl.text else tl.accent
-    val linked = remember(m.text, linkColor) { linkify(m.text, linkColor) { openLink(ctx, it) } }
+    // A shared location (the text's last line) shows as a card under the message.
+    val located = remember(m.text) { splitLocation(m.text) }
+    val linked = remember(located.body, linkColor) { linkify(located.body, linkColor) { openLink(ctx, it) } }
     // A search result flashes: the bubble lights up and fades back to its own colour.
     val fill by animateColorAsState(
         if (highlighted) tl.amber.copy(alpha = 0.55f)
@@ -530,7 +595,10 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
                     )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                Text(linked.text, color = tl.text, fontSize = 16.sp)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (linked.text.isNotEmpty()) Text(linked.text, color = tl.text, fontSize = 16.sp)
+                    located.location?.let { LocationCard(it, if (mine) "My location" else m.senderName) }
+                }
             }
             IosMenu(
                 expanded = menu,
@@ -620,8 +688,11 @@ private fun formatDuration(secs: Int): String =
 
 /** iOS Messages-style composer: rounded field that grows upward, send button pinned bottom-right. */
 @Composable
-private fun Composer(text: String, onText: (String) -> Unit, placeholder: String, tint: Color, onSend: () -> Unit) {
-    val canSend = text.isNotBlank()
+private fun Composer(
+    text: String, onText: (String) -> Unit, placeholder: String, tint: Color, onSend: () -> Unit,
+    canSendEmpty: Boolean = false, leading: (@Composable () -> Unit)? = null,
+) {
+    val canSend = text.isNotBlank() || canSendEmpty
     BasicTextField(
         value = text,
         onValueChange = onText,
@@ -636,9 +707,13 @@ private fun Composer(text: String, onText: (String) -> Unit, placeholder: String
                     .clip(RoundedCornerShape(18.dp))
                     .background(tl.bg)
                     .border(0.5.dp, tl.separator, RoundedCornerShape(18.dp))
-                    .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = if (leading != null) 4.dp else 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
+                if (leading != null) {
+                    leading()
+                    Spacer(Modifier.width(4.dp))
+                }
                 Box(Modifier.weight(1f).padding(vertical = 5.dp)) {
                     if (text.isEmpty()) Text(placeholder, color = tl.secondary, fontSize = 17.sp, lineHeight = 22.sp)
                     inner()
@@ -659,4 +734,121 @@ private fun Composer(text: String, onText: (String) -> Unit, placeholder: String
             }
         },
     )
+}
+
+private sealed interface Share {
+    data object Idle : Share
+    data object Locating : Share
+    data class Ready(val location: Location) : Share
+    /** [settings] is the Settings screen that can fix it, if any. */
+    data class Failed(val message: String, val settings: String?) : Share
+}
+
+private fun coordinates(lat: Double, lon: Double) = "%.5f, %.5f".format(Locale.US, lat, lon)
+
+/** Above the Emergency composer: finding a fix, the fix to be sent, or why there is none. */
+@Composable
+private fun LocationChip(share: Share, onClear: () -> Unit) {
+    val ctx = LocalContext.current
+    Row(
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        when (share) {
+            Share.Locating -> CircularProgressIndicator(Modifier.size(16.dp), color = tl.red, strokeWidth = 2.dp)
+            else -> Icon(Icons.Filled.LocationOn, null, tint = if (share is Share.Failed) tl.secondary else tl.red, modifier = Modifier.size(18.dp))
+        }
+        Text(
+            when (share) {
+                Share.Locating -> "Getting your location…"
+                is Share.Ready -> coordinates(share.location.latitude, share.location.longitude) +
+                    if (share.location.hasAccuracy()) " · ±${share.location.accuracy.toInt()} m" else ""
+                is Share.Failed -> share.message
+                Share.Idle -> ""
+            },
+            color = if (share is Share.Failed) tl.red else tl.text,
+            fontSize = 14.sp,
+            fontFamily = if (share is Share.Ready) FontFamily.Monospace else FontFamily.Default,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (share is Share.Failed && share.settings != null) {
+            TextButton(onClick = {
+                val intent = Intent(share.settings).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (share.settings == Settings.ACTION_APPLICATION_DETAILS_SETTINGS) intent.data = Uri.fromParts("package", ctx.packageName, null)
+                runCatching { ctx.startActivity(intent) }
+            }) { Text("Settings", color = tl.accent, fontSize = 14.sp) }
+        }
+        IconButton(onClick = onClear, modifier = Modifier.size(32.dp)) {
+            Icon(Icons.Filled.Close, if (share is Share.Locating) "Cancel" else "Remove location", tint = tl.secondary, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+/** A shared location in a message: coordinates, accuracy, how far from you, and ways to use it. */
+@Composable
+private fun LocationCard(loc: SharedLocation, label: String) {
+    val ctx = LocalContext.current
+    // Only from a fix the phone already has (no prompt, no waiting).
+    val fromYou = remember(loc) { LocationFix.recent(ctx)?.let { locationFromYou(it.latitude, it.longitude, loc) } }
+    val coords = coordinates(loc.latitude, loc.longitude)
+    Column(Modifier.clip(RoundedCornerShape(10.dp)).background(tl.bg.copy(alpha = 0.6f)).padding(start = 10.dp, end = 4.dp, top = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.LocationOn, null, tint = tl.red, modifier = Modifier.size(20.dp))
+            Column {
+                Text(coords, color = tl.text, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+                val detail = listOfNotNull(loc.accuracyM?.let { "±$it m" }, fromYou).joinToString(" · ")
+                if (detail.isNotEmpty()) Text(detail, color = tl.secondary, fontSize = 12.sp)
+            }
+        }
+        Row {
+            TextButton(onClick = {
+                openLink(ctx, "geo:${loc.latitude},${loc.longitude}?q=${loc.latitude},${loc.longitude}(${Uri.encode(label)})")
+            }) {
+                Icon(Icons.Filled.Map, null, tint = tl.accent, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Open in Maps", color = tl.accent, fontSize = 13.sp)
+            }
+            TextButton(onClick = { copyToClipboard(ctx, coords) }) {
+                Icon(Icons.Filled.ContentCopy, null, tint = tl.accent, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Copy", color = tl.accent, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+/**
+ * The Mac's "mappin.circle.fill": a round-headed map pin (with a small hole up and to the left)
+ * on a thin, slightly tapering needle, inside a filled circle. Proportions follow the SF Symbol.
+ */
+@Composable
+private fun MapPinCircle(fill: Color, pin: Color, label: String, modifier: Modifier = Modifier) {
+    androidx.compose.foundation.Canvas(modifier.semantics { contentDescription = label }) {
+        val d = size.minDimension
+        val c = center
+        drawCircle(fill, radius = d / 2, center = c)
+        // Needle: straight from the head's centre, narrowing only near its rounded tip.
+        val top = c.y - 0.19f * d
+        val half = 0.0325f * d
+        val narrowFrom = c.y + 0.22f * d
+        val tipR = 0.022f * d
+        val tipY = c.y + 0.318f * d - tipR
+        val needle = androidx.compose.ui.graphics.Path().apply {
+            moveTo(c.x - half, top)
+            lineTo(c.x + half, top)
+            lineTo(c.x + half, narrowFrom)
+            lineTo(c.x + tipR, tipY)
+            lineTo(c.x - tipR, tipY)
+            lineTo(c.x - half, narrowFrom)
+            close()
+        }
+        drawPath(needle, pin)
+        drawCircle(pin, radius = tipR, center = androidx.compose.ui.geometry.Offset(c.x, tipY))
+        // Head, and the hole in it.
+        drawCircle(pin, radius = 0.115f * d, center = androidx.compose.ui.geometry.Offset(c.x, c.y - 0.1875f * d))
+        drawCircle(fill, radius = 0.032f * d, center = androidx.compose.ui.geometry.Offset(c.x - 0.0475f * d, c.y - 0.2175f * d))
+    }
 }

@@ -195,7 +195,7 @@ fn main() {
         }
     }
     println!(
-        "commands: /peers  /all MSG  /dm PEER MSG  /history [PEER]  /call PEER [ptt]  /accept  /reject\n          /hangup  /ptt on|off  /mute on|off  /stats  /connect IP:PORT  /eco  /emergency\n          /battery N [charging]  /sound on|vibrate|silent|dnd [VOL]  /net MODE  /details PEER  /verify PEER\n          /known  /block PEER  /unblock PEER  /trust PEER  /untrust PEER  /trustedonly on|off  /flood PEER N  /quit\n(PEER = full id, id prefix or display name)"
+        "commands: /peers  /all MSG  /loc LAT LON [MSG]  /dm PEER MSG  /history [PEER]  /call PEER [ptt]  /accept  /reject\n          /hangup  /ptt on|off  /mute on|off  /stats  /connect IP:PORT  /eco  /emergency\n          /battery N [charging]  /sound on|vibrate|silent|dnd [VOL]  /net MODE  /details PEER  /verify PEER\n          /known  /block PEER  /unblock PEER  /trust PEER  /untrust PEER  /trustedonly on|off  /flood PEER N  /quit\n(PEER = full id, id prefix or display name)"
     );
 
     // Simulated audio device: 20 ms tone in, measure what comes out.
@@ -251,6 +251,19 @@ fn main() {
                 Ok(_) => {}
                 Err(e) => println!("error: {e}"),
             },
+            "/loc" => {
+                let mut it = rest.splitn(3, ' ');
+                let (lat, lon) = (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok()));
+                match (lat, lon) {
+                    (Some(lat), Some(lon)) => {
+                        let text = terralink_core::with_location(it.next().unwrap_or("").into(), lat, lon, None);
+                        if let Err(e) = text.and_then(|t| node.send_broadcast_message(&t)) {
+                            println!("error: {e}");
+                        }
+                    }
+                    _ => println!("usage: /loc LAT LON [MESSAGE]"),
+                }
+            }
             "/dm" => match rest.split_once(' ') {
                 Some((who, msg)) => {
                     let target = resolve_peer(&node, who).unwrap_or_else(|| who.to_string());

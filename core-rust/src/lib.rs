@@ -5,6 +5,7 @@ mod audio;
 mod crypto;
 mod discovery;
 mod labels;
+mod location;
 mod lora;
 mod mesh;
 #[doc(hidden)]
@@ -16,6 +17,7 @@ mod transport;
 
 pub use audio::{AudioPipeline, FRAME_SAMPLES, SAMPLE_RATE};
 pub use labels::{BatteryLevel, PeerStatus, RouteKind};
+pub use location::{location_from_you, location_preview, split_location, with_location, LocatedText, SharedLocation};
 pub use node::Node;
 
 use arc_swap::ArcSwapOption;

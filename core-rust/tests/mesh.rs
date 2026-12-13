@@ -129,6 +129,19 @@ fn multi_hop_mesh_chat_broadcast_and_voice() {
     assert_eq!(rb.messages.lock().unwrap().iter().filter(|m| m.message_id == bid).count(), 1);
     assert_eq!(c.history(None, 10).len(), 1);
 
+    // A shared location rides in the signed text and parses on arrival.
+    let text = terralink_core::with_location("Two injured".into(), 3.0738123, 101.5183349, Some(12.0)).unwrap();
+    let lid = a.send_broadcast_message(&text).unwrap();
+    wait_until("C receives the location", Duration::from_secs(10), || {
+        rc.messages.lock().unwrap().iter().any(|m| m.message_id == lid)
+    });
+    let got = rc.messages.lock().unwrap().iter().find(|m| m.message_id == lid).unwrap().text.clone();
+    assert_eq!(got, text);
+    let split = terralink_core::split_location(got);
+    assert_eq!(split.body, "Two injured");
+    let at = split.location.unwrap();
+    assert_eq!((at.latitude, at.longitude, at.accuracy_m), (3.07381, 101.51833, Some(12)));
+
     // Voice needs a direct link.
     assert!(a.start_call(c.peer_id(), CallMode::FullDuplex).is_err());
 

@@ -136,10 +136,12 @@ object Notifications {
         val emergency = m.recipientId == null
         val missed = m.call != null
         val text = if (missed) "Missed ${if (m.call?.mode == CallMode.PUSH_TO_TALK) "walkie-talkie" else "voice"} call" else m.text
+        // The location line shows as "📍 Location" in the one-line view; the expanded view keeps the coordinates.
+        val line = if (missed) text else uniffi.terralink_core.locationPreview(text)
         val n = NotificationCompat.Builder(ctx, if (emergency) CH_EMERGENCY else CH_MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_radio)
             .setContentTitle(if (emergency) "Emergency · ${m.senderName}" else m.senderName)
-            .setContentText(text)
+            .setContentText(line)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setCategory(if (missed) NotificationCompat.CATEGORY_MISSED_CALL else NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
