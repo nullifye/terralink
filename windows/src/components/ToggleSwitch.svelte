@@ -11,7 +11,7 @@
 </label>
 
 <style>
-  .toggle { display: inline-flex; align-items: center; gap: 12px; }
+  .toggle { position: relative; display: inline-flex; align-items: center; gap: 12px; }
   input { position: absolute; opacity: 0; pointer-events: none; }
   .track {
     position: relative;

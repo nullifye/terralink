@@ -1,15 +1,21 @@
 // TerraLink for Windows: a Tauri shell around the shared Rust core. The core does the mesh,
 // crypto, storage and calls; this crate supplies the window, call audio, system status
-// (network, battery, sound), notifications and location. It also runs on macOS for development,
-// where the Windows-only services are stubs.
+// (network, battery, sound), notifications, location, the Bluetooth beacon, LoRa radios and
+// updates. It also runs on macOS for development, where the Windows-only services are stubs.
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod audio;
+// The beacon codec is used only by the Windows beacon (and the tests) elsewhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ble;
 mod commands;
 mod events;
 mod location;
+mod lora;
+mod setup;
 mod system;
 mod toast;
+mod updater;
 
 use std::sync::Mutex;
 use tauri::{
@@ -69,6 +75,7 @@ fn main() {
         println!("TerraLink {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    updater::after_update();
     toast::set_app_id();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
@@ -116,6 +123,20 @@ fn main() {
             commands::clear_notifications,
             commands::app_version,
             commands::open_url,
+            commands::diagnostics,
+            commands::radio_status,
+            commands::lora_state,
+            commands::lora_scan,
+            commands::lora_connect,
+            commands::lora_forget,
+            commands::lora_pin,
+            commands::bluetooth_state,
+            commands::setup_status,
+            commands::update_check,
+            commands::update_downloaded,
+            commands::update_download,
+            commands::update_cancel,
+            commands::update_install,
         ])
         .setup(|app| {
             toast::register(app.handle());
@@ -135,6 +156,8 @@ fn main() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             app.state::<AppState>().audio.lock().unwrap().stop();
+            ble::stop();
+            lora::stop();
             terralink_core::stop_node();
         }
     });

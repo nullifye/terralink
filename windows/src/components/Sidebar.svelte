@@ -8,6 +8,7 @@
   import KnownRow from './KnownRow.svelte'
   import MenuFlyout, { type MenuItem } from './MenuFlyout.svelte'
   import PeerRow from './PeerRow.svelte'
+  import { updater } from '../lib/updater.svelte'
 
   let showAllKnown = $state(false)
   let context = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
@@ -55,6 +56,12 @@
   <header class="head">
     <div class="app-title">
       <span class="name">TerraLink</span><sup class="caption tertiary">{app.version}</sup>
+      {#if updater.visible}
+        <button class="btn accent update" title="A new version of TerraLink is available" onclick={() => (updater.showDialog = true)}>
+          <Icon name="history" size={14} />
+          {updater.state.kind === 'downloading' ? `${Math.round(updater.state.progress * 100)}%` : updater.state.kind === 'downloaded' ? 'Install update' : updater.state.kind === 'failed' ? 'Update failed' : 'Update'}
+        </button>
+      {/if}
     </div>
     <div class="net caption" title="This PC's network">
       <span class="dot" style="background:{dot}"></span>
@@ -87,6 +94,14 @@
         <div class="caption secondary">All reachable nodes</div>
       </div>
       {#if app.unread[EMERGENCY]}<span class="info-badge critical">{app.unread[EMERGENCY]}</span>{/if}
+    </div>
+    <div class="item" class:selected={app.view.kind === 'map'} role="button" tabindex="0"
+      onclick={() => app.openMap()} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), app.openMap())}>
+      <div class="row-icon" style="color:var(--accent-text)"><Icon name="mesh" size={18} /></div>
+      <div class="text">
+        <div class="body-strong">Mesh Map</div>
+        <div class="caption secondary">Who's reachable and how</div>
+      </div>
     </div>
 
     <div class="section caption body-strong">Nearby ({app.sortedPeers.length})</div>
@@ -165,6 +180,15 @@
   .head {
     padding: 14px 16px 8px;
   }
+  .app-title { display: flex; align-items: baseline; }
+  .update {
+    margin-left: auto;
+    align-self: center;
+    min-height: 26px;
+    padding: 2px 10px;
+    gap: 6px;
+    font-size: 12px;
+  }
   .app-title .name {
     font: 600 18px/24px var(--font-display);
   }
@@ -211,7 +235,12 @@
     color: #fff;
     border-color: transparent;
   }
+  /* Stay green on hover and press, like an accent button, so the label keeps its contrast. */
+  .toggle-btn.on:hover:not(:disabled) { background: color-mix(in srgb, var(--success) 90%, #000); }
+  .toggle-btn.on:active:not(:disabled) { background: color-mix(in srgb, var(--success) 80%, #000); }
   :root[data-theme='dark'] .toggle-btn.on { color: #000; }
+  :root[data-theme='dark'] .toggle-btn.on:hover:not(:disabled) { background: color-mix(in srgb, var(--success) 90%, #fff); }
+  :root[data-theme='dark'] .toggle-btn.on:active:not(:disabled) { background: color-mix(in srgb, var(--success) 80%, #000); }
   .toggle-btn:disabled { color: var(--text-disabled); }
   .list {
     flex: 1;

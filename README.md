@@ -83,12 +83,20 @@ handler itself; there is no generated binding layer. Windows parts:
 - network changes from `NotifyIpInterfaceChange`;
 - battery from `GetSystemPowerStatus`, sound from the default speaker's volume and mute;
 - toasts with Answer and Decline for calls, a tray icon (closing the window keeps TerraLink running);
-- location from Windows location services, for *Share my location* in the Emergency Channel.
+- location from Windows location services, for *Share my location* in the Emergency Channel;
+- the Bluetooth beacon: Windows scans for TerraLink beacons and advertises its own through a GATT service
+  (Windows 10 2004 or later, on adapters with the peripheral role; otherwise it only listens);
+- LoRa radios: a Meshtastic board over Bluetooth, found and paired from *Settings › Long range* (enter the
+  radio's PIN when asked; boards without a screen use 123456), plus pinned sites;
+- the mesh map, diagnostics and a setup check (network, Windows Firewall rule, Bluetooth, microphone,
+  notifications, location), shown once on first run and later from *Settings › Troubleshooting*;
+- in-app updates: TerraLink checks GitHub Releases at most every 12 hours (it can be turned off), downloads the new
+  exe next to the running one and restarts into it.
 
-Limits, for now:
-- Wi-Fi, Ethernet, hotspot and Wi-Fi Direct only. Windows has no public API for Bluetooth LE L2CAP channels, so
-  it cannot carry messages over Bluetooth. The Bluetooth beacon, LoRa radios, mesh map, setup check and in-app
-  updates come in a later version.
+Limits:
+- Messages travel over Wi-Fi, Ethernet, hotspot, Wi-Fi Direct and LoRa only. Windows has no public API for
+  Bluetooth LE L2CAP channels, so it cannot carry messages over Bluetooth itself; its beacon says so, and phones
+  and Macs reach it over the network instead.
 - The exe is unsigned. SmartScreen warns the first time: choose *More info › Run anyway*.
 - When Windows Firewall asks, allow TerraLink on **Private** networks, or nearby devices can't reach it.
 - Location needs *Settings › Privacy & security › Location › Let desktop apps access your location*.

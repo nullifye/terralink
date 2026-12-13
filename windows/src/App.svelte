@@ -8,9 +8,16 @@
   import BlockConfirm from './components/BlockConfirm.svelte'
   import CallView from './components/CallView.svelte'
   import Chat from './components/Chat.svelte'
+  import Diagnostics from './components/Diagnostics.svelte'
   import InfoBar from './components/InfoBar.svelte'
+  import LoraPin from './components/LoraPin.svelte'
+  import MeshMap from './components/MeshMap.svelte'
   import Onboarding from './components/Onboarding.svelte'
   import PeerInfo from './components/PeerInfo.svelte'
+  import PinSite from './components/PinSite.svelte'
+  import SetupCheck from './components/SetupCheck.svelte'
+  import UpdateDialog from './components/UpdateDialog.svelte'
+  import { updater } from './lib/updater.svelte'
   import Settings from './components/Settings.svelte'
   import Sidebar from './components/Sidebar.svelte'
 
@@ -60,6 +67,8 @@
       {/if}
       {#if app.view.kind === 'settings'}
         <Settings />
+      {:else if app.view.kind === 'map'}
+        <MeshMap />
       {:else}
         {#key app.view.key}
           <Chat channelKey={app.view.key} />
@@ -71,6 +80,11 @@
   {#if app.showAddPeer}<AddPeer />{/if}
   {#if app.infoPeer}<PeerInfo peerId={app.infoPeer} />{/if}
   {#if app.blockCandidate}<BlockConfirm peerId={app.blockCandidate} />{/if}
+  {#if app.showPinSite}<PinSite />{/if}
+  {#if app.showDiagnostics}<Diagnostics />{/if}
+  {#if app.showSetupCheck}<SetupCheck />{/if}
+  {#if updater.showDialog}<UpdateDialog />{/if}
+  {#if app.lora.pinNeeded}<LoraPin />{/if}
   {#if app.call}<CallView call={app.call} />{/if}
 {/if}
 

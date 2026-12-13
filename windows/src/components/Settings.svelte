@@ -2,6 +2,7 @@
 <script lang="ts">
   import { app, beaconLabel, type BeaconMode } from '../lib/app.svelte'
   import { call } from '../lib/api'
+  import { releaseOf, statusText, updater } from '../lib/updater.svelte'
   import Icon, { type IconName } from './Icon.svelte'
   import ToggleSwitch from './ToggleSwitch.svelte'
 
@@ -19,6 +20,37 @@
 
   const network = $derived([app.connectivity.mode, app.connectivity.address].filter(Boolean).join(' · '))
   const modes: BeaconMode[] = ['emergency', 'eco']
+
+  // Radio and pinned-site status come from the core; refresh them while this page shows.
+  $effect(() => {
+    app.refreshLongRange()
+    const t = setInterval(() => app.refreshLongRange(), 2000)
+    return () => clearInterval(t)
+  })
+
+  const radio = $derived(app.radios[0])
+  const loraLine = $derived.by(() => {
+    const l = app.lora
+    switch (l.phase) {
+      case 'none': return l.detail || 'Not connected'
+      case 'connecting': return l.detail || 'Connecting…'
+      case 'waiting': return l.detail || 'Reconnecting…'
+      case 'connected': {
+        if (!radio?.ready) return 'Connected · setting up'
+        const n = radio.loraPeers
+        return `Connected · ${n} TerraLink ${n === 1 ? 'peer' : 'peers'} via LoRa` + (radio.queued > 0 ? ` · ${radio.queued} waiting for airtime` : '')
+      }
+    }
+  })
+
+  const btLine = $derived.by(() => {
+    const b = app.bluetooth
+    if (!b?.available) return 'No Bluetooth LE on this PC'
+    if (!b.on) return 'Bluetooth is off'
+    if (b.advertising) return 'Finding nearby devices; they can find this PC'
+    if (b.listenOnly) return 'Finding nearby devices (this adapter can\'t send a beacon)'
+    return b.scanning ? 'Finding nearby devices' : 'Starts with the radio'
+  })
 </script>
 
 {#snippet card(icon: IconName, title: string, description: string, control: import('svelte').Snippet)}
@@ -82,13 +114,95 @@
   {/snippet}
   {@render card('location', 'Location', 'Needed to share your location in the Emergency Channel. Turn on "Let desktop apps access your location".', locControl)}
 
+  <h2 class="body-strong">Long range</h2>
+  <div class="card group">
+    <div class="setting flat">
+      <span class="lead" style="color:{radio?.ready ? 'var(--route-lora)' : 'var(--text)'}"><Icon name="antenna" size={20} /></span>
+      <div class="text">
+        <div>{app.lora.phase !== 'none' && app.lora.name ? app.lora.name : 'LoRa radio'}</div>
+        <div class="caption" style="color:{app.lora.phase === 'none' && app.lora.detail ? 'var(--caution)' : 'var(--text-2)'}">
+          {app.running ? loraLine : 'Start TerraLink to use a LoRa radio'}
+        </div>
+      </div>
+      <div class="control">
+        {#if app.lora.phase === 'none'}
+          <button class="btn" disabled={!app.running || app.lora.scanning} onclick={() => call('lora_scan')}>
+            {app.lora.scanning ? 'Looking…' : 'Find radios'}
+          </button>
+        {:else}
+          <button class="btn" onclick={() => call('lora_forget')}>Forget</button>
+        {/if}
+      </div>
+    </div>
+    {#if app.lora.phase === 'none'}
+      {#each app.lora.found as f (f.address)}
+        <div class="setting flat sub">
+          <span class="lead" style="color:var(--route-lora)"><Icon name="antenna" size={16} /></span>
+          <div class="text"><div>{f.name}</div><div class="caption secondary">{f.rssi} dBm</div></div>
+          <div class="control"><button class="btn" onclick={() => call('lora_connect', { address: f.address, name: f.name })}>Connect</button></div>
+        </div>
+      {/each}
+    {/if}
+  </div>
+  <p class="note caption secondary">
+    A LoRa board running the open Meshtastic firmware reaches 2–10 km per hop. Give every radio the same private channel
+    (its own key) in the Meshtastic app first. LoRa carries short, encrypted text only, slowly: voice needs Wi-Fi.
+  </p>
+
+  <div class="card group">
+    <div class="setting flat">
+      <span class="lead"><Icon name="mesh" size={20} /></span>
+      <div class="text">
+        <div>Pinned sites</div>
+        <div class="caption secondary">{app.pinned.length ? `${app.pinned.length} kept connected` : 'None'}</div>
+      </div>
+      <div class="control"><button class="btn" disabled={!app.running} onclick={() => (app.showPinSite = true)}>Pin a site…</button></div>
+    </div>
+    {#each app.pinned as site (`${site.address}:${site.port}`)}
+      {@const status = !site.connected ? 'Not answering' : site.peerName && site.peerName !== site.label ? `Connected to ${site.peerName}` : 'Connected'}
+      <div class="setting flat sub">
+        <span class="lead"><span class="dot" style="background:{site.connected ? 'var(--success)' : 'var(--caution)'}"></span></span>
+        <div class="text">
+          <div>{site.label || 'Site'} <span class="mono caption secondary">{site.address}:{site.port}</span></div>
+          <div class="caption" style="color:{site.connected ? 'var(--success)' : 'var(--caution)'}">{status}</div>
+        </div>
+        <div class="control"><button class="btn" onclick={() => app.unpinSite(site)}>Remove</button></div>
+      </div>
+    {/each}
+  </div>
+  <p class="note caption secondary">
+    TerraLink keeps re-dialling pinned addresses. Use it for an always-on device at another site that a routed
+    point-to-point Wi-Fi link reaches; pin each other on both sides. Bridged links need nothing.
+  </p>
+
+  {#snippet btControl()}<span class="secondary caption">{app.bluetooth?.on ? 'On' : 'Off'}</span>{/snippet}
+  {@render card('bluetooth', 'Bluetooth beacon', btLine, btControl)}
+
+  <h2 class="body-strong">Updates</h2>
+  {#snippet updateControl()}
+    {#if releaseOf(updater.state)}
+      <button class="btn accent" onclick={() => (updater.showDialog = true)}>{updater.state.kind === 'downloaded' ? 'Install…' : 'Update…'}</button>
+    {:else}
+      <button class="btn" disabled={updater.state.kind === 'checking'} onclick={() => { updater.check(); updater.showDialog = true }}>Check now</button>
+    {/if}
+  {/snippet}
+  {@render card('history', `TerraLink ${app.version}`, statusText(updater.state), updateControl)}
+  {#snippet autoControl()}
+    <ToggleSwitch checked={updater.autoCheck} showState label="Check for updates automatically" onchange={(v) => updater.setAutoCheck(v)} />
+  {/snippet}
+  {@render card('clock', 'Check automatically',
+    'Updates come from github.com/nullifye/terralink releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.',
+    autoControl)}
+
+  <h2 class="body-strong">Troubleshooting</h2>
+  {#snippet setupControl()}<button class="btn" onclick={() => (app.showSetupCheck = true)}>Open</button>{/snippet}
+  {@render card('check', 'Setup check', 'What TerraLink needs on this PC, and how to fix what isn\'t ready.', setupControl)}
+  {#snippet diagControl()}<button class="btn" disabled={!app.running} onclick={() => (app.showDiagnostics = true)}>Open</button>{/snippet}
+  {@render card('info', 'Diagnostics', 'Every peer\'s route, recently lost peers and link trouble, with a report to copy.', diagControl)}
+
   <h2 class="body-strong">About</h2>
   {#snippet aboutControl()}<span class="mono secondary">{app.version}</span>{/snippet}
   {@render card('info', 'TerraLink', 'Off-grid messaging and voice. No internet, no accounts.', aboutControl)}
-  {#snippet linkControl()}
-    <button class="btn" onclick={() => call('open_url', { url: 'https://github.com/nullifye/terralink/releases' })}>Releases</button>
-  {/snippet}
-  {@render card('history', 'Updates', 'New versions are published on GitHub.', linkControl)}
 </div>
 
 <style>
@@ -114,6 +228,11 @@
   .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .control { display: flex; align-items: center; gap: 8px; flex: none; max-width: 50%; }
   .name { width: 220px; }
+  .group { margin-bottom: 4px; overflow: hidden; }
+  .setting.flat { margin: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+  .setting.sub { min-height: 52px; padding-left: 56px; border-top: 1px solid var(--divider); }
+  .note { margin: 4px 2px 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .id { max-width: 260px; }
   .icon-btn { padding: 6px; }
 </style>

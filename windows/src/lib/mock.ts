@@ -1,7 +1,7 @@
 // A stand-in for the Rust shell when the UI runs in a browser: sample peers, messages and calls,
 // enough to preview every screen. Not part of the Windows app's behaviour.
 
-import type { CallMode, KnownPeer, Message, PeerInfo, PeerStatus } from './types'
+import type { CallMode, KnownPeer, LoraState, Message, PeerInfo, PeerStatus, PinnedSite, Release } from './types'
 import { EMERGENCY } from './types'
 
 type Handler = (payload: any) => void
@@ -118,6 +118,35 @@ const history: Record<string, Message[]> = {
 }
 history[EMERGENCY].concat(history[aina.peerId]).forEach((m) => (m.text = m.body))
 
+// Phase 2 sample state: one pinned site, a LoRa radio to find, and a newer release.
+const pinned: PinnedSite[] = [
+  { address: '10.20.0.5', port: 45001, label: 'Relief HQ', peerId: '', peerName: '', connected: false },
+]
+let lora: LoraState = { phase: 'none', name: '', detail: '', scanning: false, found: [], pinNeeded: false }
+const setLora = (p: Partial<LoraState>) => { lora = { ...lora, ...p }; emit('lora', lora) }
+const release: Release = {
+  version: '0.5.5', notes: '- Mesh map on Windows\n- LoRa radios over Bluetooth\n- In-app updates',
+  pageUrl: 'https://github.com/nullifye/terralink/releases/tag/v0.5.5',
+  url: 'https://github.com/nullifye/terralink/releases/download/v0.5.5/TerraLink-0.5.5-windows-x64.exe',
+  name: 'TerraLink-0.5.5-windows-x64.exe', size: 11_534_336, newer: true,
+}
+let cancelled = false
+
+function diagnostics() {
+  const rows = peers.map((p, i) => ({
+    peerId: p.peerId, displayName: p.displayName, present: true,
+    route: p.status.route === 'lora' ? 'LoRa radio 1, node !9e1c2a40' : p.hopCount > 1 ? `via ${peers[0].displayName} (${p.hopCount} hops)` : `Wi-Fi 192.168.1.${20 + i}:45001`,
+    heardSecsAgo: 2 + i * 3, ipHeardSecsAgo: p.status.route === 'lora' ? null : 2 + i * 3,
+    loraHeardSecsAgo: p.status.route === 'lora' ? 40 : null, signalBars: p.signalBars,
+    rttMs: p.status.route === 'lora' ? null : 12 + i * 9, rssiDbm: p.rssiDbm, queuedMessages: i === 2 ? 1 : 0,
+    linkRestarts: 0, connectFailures: i, refused: 0, bluetoothDrops: 0, note: '',
+  }))
+  const report = ['TerraLink 0.5.4 (Windows)', 'Network: Wi-Fi 192.168.1.14', 'Beacon: every 5 s', '']
+    .concat(rows.map((r) => `${r.displayName.padEnd(16)} ${r.route.padEnd(9)} heard ${r.heardSecsAgo}s ago  rtt ${r.rttMs ?? '-'} ms`))
+    .join('\n')
+  return { networkMode: 'Wi-Fi', beaconIntervalSecs: 5, fastBeacons: false, bluetoothLinks: 0, peers: rows, report }
+}
+
 const key = (id: string | null) => id ?? EMERGENCY
 let call: { peerId: string; mode: CallMode; since: number } | null = null
 
@@ -191,6 +220,68 @@ export function invoke(cmd: string, a: any): unknown {
       return null
     case 'call_stats':
       return call && { peerId: call.peerId, mode: call.mode, durationSecs: now() - call.since, packetLossPct: 0.4, bitrateKbps: 18.6, bufferMs: 60, packetsSent: 900, packetsReceived: 897, transmitting: false, muted: false }
+    case 'diagnostics':
+      return diagnostics()
+    case 'radio_status':
+      return lora.phase === 'connected' ? [{ radioId: 1, name: lora.name, nodeNum: 0x9e1c2a40, ready: true, loraPeers: 1, queued: 0 }] : []
+    case 'pinned_sites':
+      return pinned
+    case 'pin_site':
+      pinned.push({ address: a.ip, port: a.port, label: a.label ?? '', peerId: '', peerName: '', connected: false })
+      return null
+    case 'unpin_site': {
+      const i = pinned.findIndex((p) => p.address === a.ip && p.port === a.port)
+      if (i >= 0) pinned.splice(i, 1)
+      return null
+    }
+    case 'lora_state':
+      return lora
+    case 'lora_scan':
+      setLora({ scanning: true, found: [] })
+      setTimeout(() => setLora({ found: [{ address: 'e4b06a1c2f30', name: 'Meshtastic_2f30', rssi: -64 }] }), 1200)
+      setTimeout(() => setLora({ scanning: false }), 4000)
+      return null
+    case 'lora_connect':
+      setLora({ phase: 'connecting', name: a.name, detail: 'Connecting…', scanning: false })
+      setTimeout(() => setLora({ pinNeeded: true, detail: 'Pairing…' }), 900)
+      return null
+    case 'lora_pin':
+      if (a.pin) setTimeout(() => setLora({ phase: 'connected', detail: 'Ready', pinNeeded: false }), 700)
+      else setLora({ phase: 'waiting', detail: 'Pairing cancelled', pinNeeded: false })
+      return null
+    case 'lora_forget':
+      setLora({ phase: 'none', name: '', detail: '', pinNeeded: false })
+      return null
+    case 'bluetooth_state':
+      return { available: true, on: true, scanning: true, advertising: true, listenOnly: false }
+    case 'setup_status':
+      return {
+        network: { mode: 'Wi-Fi', address: '192.168.1.14' },
+        bluetooth: { available: true, on: true, scanning: true, advertising: true, listenOnly: false },
+        firewall: 'missing', microphone: true, location: false, notifications: true,
+      }
+    case 'update_check':
+      return new Promise((r) => setTimeout(() => r(release), 600))
+    case 'update_downloaded':
+      return null
+    case 'update_download':
+      cancelled = false
+      return new Promise((resolve, reject) => {
+        let got = 0
+        const tick = () => {
+          if (cancelled) return reject('Download cancelled')
+          got = Math.min(release.size, got + release.size / 12)
+          emit('update-progress', got / release.size)
+          if (got >= release.size) resolve({ path: 'C:\\Tools\\TerraLink\\' + release.name, installable: true })
+          else setTimeout(tick, 150)
+        }
+        tick()
+      })
+    case 'update_cancel':
+      cancelled = true
+      return null
+    case 'update_install':
+      return null
     default:
       return null
   }

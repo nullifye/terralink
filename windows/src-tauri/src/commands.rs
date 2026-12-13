@@ -1,13 +1,13 @@
 //! The UI's calls into the core, one command each. Errors come back as text for the InfoBar.
 
-use crate::{events::{ui_messages, Bridge, UiMessage}, location, system, toast, AppState};
+use crate::{ble, events::{ui_messages, Bridge, UiMessage}, location, lora, setup, system, toast, updater, AppState};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 use terralink_core as core;
 use terralink_core::{
-    CallMode, CallStats, LocalIdentity, NodeConfig, PeerDetails, PeerInfo, PinnedSite, SavedPeerRecord,
-    SharedLocation, TerraLinkError, UnreadCount,
+    CallMode, CallStats, LocalIdentity, NodeConfig, NodeDiagnostics, PeerDetails, PeerInfo, PinnedSite, RadioStatus,
+    SavedPeerRecord, SharedLocation, TerraLinkError, UnreadCount,
 };
 
 type Res<T> = Result<T, String>;
@@ -64,7 +64,10 @@ pub fn start(app: AppHandle, name: String, beacon_secs: u32) -> Res<LocalIdentit
         Box::new(Bridge { app: app.clone() }),
     )
     .map_err(|e| format!("Could not start the radio node: {}", describe(e)))?;
-    // Report the network, battery and sound now that the core can take them.
+    // Bluetooth beacon and LoRa radio, then the network, battery and sound (which also puts this
+    // PC's address in the beacon) now that the core can take them.
+    ble::start(&app);
+    lora::start(&app);
     system::node_started(&app);
     core::local_identity().ok_or_else(|| "The radio node did not start".into())
 }
@@ -320,9 +323,89 @@ pub fn clear_notifications(app: AppHandle, channel_key: String) {
 /// Opens a link, a maps location or a Settings page with the default handler.
 #[tauri::command]
 pub fn open_url(url: String) -> Res<()> {
-    let allowed = ["http://", "https://", "mailto:", "tel:", "bingmaps:", "ms-settings:", "geo:"];
+    let allowed = ["http://", "https://", "mailto:", "tel:", "bingmaps:", "ms-settings:", "geo:", "windowsdefender:"];
     if !allowed.iter().any(|p| url.starts_with(p)) {
         return Err("This link can't be opened".into());
     }
     system::open(&url).map_err(|e| format!("Couldn't open the link: {e}"))
+}
+
+// ---- Long range, diagnostics and setup (phase 2) ----
+
+#[tauri::command]
+pub fn diagnostics() -> Option<NodeDiagnostics> {
+    core::get_diagnostics()
+}
+
+#[tauri::command]
+pub fn radio_status() -> Vec<RadioStatus> {
+    core::radio_status()
+}
+
+#[tauri::command]
+pub fn lora_state() -> lora::LoraState {
+    lora::state()
+}
+
+#[tauri::command]
+pub fn lora_scan() {
+    lora::scan()
+}
+
+#[tauri::command]
+pub fn lora_connect(address: String, name: String) {
+    lora::connect(address, name)
+}
+
+#[tauri::command]
+pub fn lora_forget() {
+    lora::forget()
+}
+
+/// The PIN the radio asked for (None = the user cancelled).
+#[tauri::command]
+pub fn lora_pin(pin: Option<String>) {
+    lora::provide_pin(pin)
+}
+
+#[tauri::command]
+pub fn bluetooth_state() -> ble::BluetoothState {
+    ble::state()
+}
+
+/// Slow-ish (it walks the firewall rules), so off the main thread.
+#[tauri::command]
+pub async fn setup_status() -> Res<setup::SetupStatus> {
+    tauri::async_runtime::spawn_blocking(setup::status).await.map_err(|e| e.to_string())
+}
+
+// ---- Updates ----
+
+#[tauri::command]
+pub async fn update_check() -> Res<Option<updater::Release>> {
+    tauri::async_runtime::spawn_blocking(updater::check).await.map_err(|e| e.to_string())?
+}
+
+/// The release's exe when it is already downloaded.
+#[tauri::command]
+pub fn update_downloaded(release: updater::Release) -> Option<updater::Downloaded> {
+    updater::downloaded(&release)
+}
+
+#[tauri::command]
+pub async fn update_download(app: AppHandle, release: updater::Release) -> Res<updater::Downloaded> {
+    tauri::async_runtime::spawn_blocking(move || updater::download(&app, &release)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn update_cancel() {
+    updater::cancel()
+}
+
+/// Swaps in the downloaded exe, starts it and quits.
+#[tauri::command]
+pub fn update_install(app: AppHandle, path: String) -> Res<()> {
+    updater::install(&path)?;
+    app.exit(0);
+    Ok(())
 }

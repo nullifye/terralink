@@ -164,3 +164,98 @@ export interface ActiveCall {
 
 /** The Emergency Channel's key; a peer's conversation uses the peer id. */
 export const EMERGENCY = '#emergency'
+
+// ---- Phase 2: diagnostics, long range, Bluetooth, setup check, updates ----
+
+export interface PeerDiagnostics {
+  peerId: string
+  displayName: string
+  present: boolean
+  route: string
+  heardSecsAgo: number
+  ipHeardSecsAgo: number | null
+  loraHeardSecsAgo: number | null
+  signalBars: number
+  rttMs: number | null
+  rssiDbm: number
+  queuedMessages: number
+  linkRestarts: number
+  connectFailures: number
+  refused: number
+  bluetoothDrops: number
+  note: string
+}
+
+export interface NodeDiagnostics {
+  networkMode: string
+  beaconIntervalSecs: number
+  fastBeacons: boolean
+  bluetoothLinks: number
+  peers: PeerDiagnostics[]
+  report: string
+}
+
+export interface RadioStatus {
+  radioId: number
+  name: string
+  nodeNum: number
+  ready: boolean
+  loraPeers: number
+  queued: number
+}
+
+export interface PinnedSite {
+  address: string
+  port: number
+  label: string
+  peerId: string
+  peerName: string
+  connected: boolean
+}
+
+export interface FoundRadio {
+  address: string
+  name: string
+  rssi: number
+}
+
+export interface LoraState {
+  phase: 'none' | 'connecting' | 'connected' | 'waiting'
+  name: string
+  detail: string
+  scanning: boolean
+  found: FoundRadio[]
+  pinNeeded: boolean
+}
+
+export interface BluetoothState {
+  available: boolean
+  on: boolean
+  scanning: boolean
+  advertising: boolean
+  listenOnly: boolean
+}
+
+export interface SetupStatus {
+  network: Connectivity
+  bluetooth: BluetoothState
+  firewall: 'allowed' | 'blocked' | 'missing' | 'off' | 'unknown'
+  microphone: boolean
+  location: boolean
+  notifications: boolean
+}
+
+export interface Release {
+  version: string
+  notes: string
+  pageUrl: string
+  url: string
+  name: string
+  size: number
+  newer: boolean
+}
+
+export interface Downloaded {
+  path: string
+  installable: boolean
+}

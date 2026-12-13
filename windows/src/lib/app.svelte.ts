@@ -3,16 +3,18 @@
 
 import { attention, call, on, windowFocused } from './api'
 import type {
-  ActiveCall, CallMode, CallStats, Connectivity, Fix, KnownPeer, LocalIdentity, Message, PeerInfo, UnreadCount,
+  ActiveCall, BluetoothState, CallMode, CallStats, Connectivity, Fix, KnownPeer, LocalIdentity, LoraState, Message,
+  PeerInfo, PinnedSite, RadioStatus, UnreadCount,
 } from './types'
 import { EMERGENCY } from './types'
+import { updater } from './updater.svelte'
 
 export type BeaconMode = 'emergency' | 'eco'
 export const beaconSeconds = (m: BeaconMode) => (m === 'emergency' ? 5 : 30)
 export const beaconLabel = (m: BeaconMode) => (m === 'emergency' ? 'Emergency (5 s)' : 'Eco (30 s)')
 
-/** What the content pane shows: a conversation (Emergency or a peer) or Settings. */
-export type View = { kind: 'channel'; key: string } | { kind: 'settings' }
+/** What the content pane shows: a conversation (Emergency or a peer), the mesh map or Settings. */
+export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'settings' }
 
 const PAGE = 200
 
@@ -42,6 +44,14 @@ class App {
   /** Peer whose info dialog is open. */
   infoPeer = $state<string | null>(null)
   showAddPeer = $state(false)
+  showDiagnostics = $state(false)
+  showSetupCheck = $state(false)
+  showPinSite = $state(false)
+  bluetooth = $state<BluetoothState | null>(null)
+  lora = $state<LoraState>({ phase: 'none', name: '', detail: '', scanning: false, found: [], pinNeeded: false })
+  /** The core's view of attached LoRa radios, and pinned sites (refreshed while Settings shows them). */
+  radios = $state<RadioStatus[]>([])
+  pinned = $state<PinnedSite[]>([])
 
   private statsTimer: ReturnType<typeof setInterval> | null = null
   private knownTimer: ReturnType<typeof setInterval> | null = null
@@ -101,6 +111,9 @@ class App {
     await on('error', (e: string) => (this.lastError = e))
     await on('open-channel', (key: string) => this.open(key))
     await on('call-action', (a: string) => (a === 'answer' ? this.acceptIncoming() : a === 'decline' ? this.declineIncoming() : null))
+    await on('bluetooth', (b: BluetoothState) => (this.bluetooth = b))
+    await on('lora', (l: LoraState) => (this.lora = l))
+    updater.init()
     // The open conversation is read once the window is back in front.
     window.addEventListener('focus', () => this.markSeenIfVisible())
     document.addEventListener('visibilitychange', () => this.markSeenIfVisible())
@@ -119,6 +132,13 @@ class App {
       this.peers = Object.fromEntries(list.map((p) => [p.peerId, p]))
       this.trustedOnly = await call<boolean>('trusted_only')
       this.readReceipts = await call<boolean>('read_receipts')
+      this.bluetooth = await call<BluetoothState>('bluetooth_state')
+      this.lora = await call<LoraState>('lora_state')
+      // The first time the radio starts, show what is ready and what still needs a hand.
+      if (!localStorage.getItem('setupCheckShown')) {
+        localStorage.setItem('setupCheckShown', '1')
+        this.showSetupCheck = true
+      }
       await this.refreshKnown()
       await this.refreshUnread()
       await this.loadView()
@@ -204,6 +224,34 @@ class App {
     }
   }
 
+  // ---- Long range ----
+
+  async refreshLongRange() {
+    if (!this.running) {
+      this.radios = []
+      this.pinned = []
+      return
+    }
+    this.radios = await call<RadioStatus[]>('radio_status')
+    this.pinned = await call<PinnedSite[]>('pinned_sites')
+  }
+
+  async pinSite(ip: string, port: number, label: string): Promise<boolean> {
+    try {
+      await call('pin_site', { ip, port, label })
+      await this.refreshLongRange()
+      return true
+    } catch (e) {
+      this.lastError = `Could not pin ${ip}: ${e}`
+      return false
+    }
+  }
+
+  async unpinSite(site: PinnedSite) {
+    await call('unpin_site', { ip: site.address, port: site.port })
+    await this.refreshLongRange()
+  }
+
   private peerUpserted(p: PeerInfo) {
     const isNew = !this.peers[p.peerId]
     this.peers[p.peerId] = p
@@ -224,6 +272,10 @@ class App {
 
   openSettings() {
     this.view = { kind: 'settings' }
+  }
+
+  openMap() {
+    this.view = { kind: 'map' }
   }
 
   private async loadView() {

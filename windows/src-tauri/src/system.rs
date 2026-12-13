@@ -110,6 +110,8 @@ fn refresh(app: &AppHandle) {
     if previous.as_ref().map(|p| &p.net) != Some(&now.net) {
         // Mode or address: either change makes the core beacon fast for a while.
         terralink_core::set_network_mode(now.net.mode.clone());
+        // The Bluetooth beacon carries this PC's address.
+        crate::ble::update(now.net.address.clone());
     }
     if previous.as_ref().map(|p| p.battery) != Some(now.battery) {
         terralink_core::set_battery_status(now.battery.0, now.battery.1);
