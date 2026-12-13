@@ -42,7 +42,7 @@ pub enum TerraLinkError {
     StorageFailure,
     #[error("Peer not found")]
     PeerNotFound,
-    #[error("Peer is not directly reachable (voice needs a direct link)")]
+    #[error("Peer is out of call range (up to 3 Wi-Fi or Bluetooth hops, every device on 0.7.0 or later)")]
     PeerNotDirect,
     #[error("Voice calls need Wi-Fi or Bluetooth")]
     VoiceNeedsWifi,

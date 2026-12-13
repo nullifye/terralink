@@ -161,7 +161,8 @@ publishes the release, and the apps find it on their next check.
   and port 45001.
 - **No Wi-Fi at all, Bluetooth on:** messages and calls still work over Bluetooth links (see below).
 - **Kilometres apart:** see [Reaching 5 km](#reaching-5-km).
-- Voice calls need a direct (1-hop) Wi-Fi or Bluetooth link. Text messages travel up to 5 hops.
+- Voice calls and walkie-talkie reach up to 3 hops over Wi-Fi or Bluetooth (never LoRa), when every device on the
+  way runs 0.7.0 or later. Text messages travel up to 5 hops.
 - **Network changes** (joining Wi-Fi, starting a hotspot, losing a network) are picked up within about a second,
   and the device beacons fast for half a minute so others find it quickly.
 

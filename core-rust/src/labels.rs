@@ -78,7 +78,7 @@ pub const VOICE_NEEDS_WIFI: &str = "Voice calls need Wi-Fi or Bluetooth";
 pub const VOICE_NEEDS_UPDATE: &str = "Bluetooth calls need TerraLink 0.6.0 or later on both devices";
 pub const VOICE_RELAY_NEEDS_UPDATE: &str = "Calls through relays need TerraLink 0.7.0 or later on every device";
 pub const VOICE_TOO_FAR: &str = "Too far for a call (more than 3 hops)";
-const VOICE_NEEDS_DIRECT: &str = "Voice calls need a direct link";
+const VOICE_NEEDS_RELAY_LINKS: &str = "Calls through relays need Wi-Fi or Bluetooth on every hop";
 const NO_RSSI: i16 = -127;
 
 /// Works out what the apps show about `p` (whose own `status` is ignored), for a peer whose
@@ -107,7 +107,7 @@ pub fn peer_status_with(p: &PeerInfo, relay: RelayCall) -> PeerStatus {
         _ if can_call => "Call",
         RouteKind::Mesh if relay == RelayCall::TooFar => VOICE_TOO_FAR,
         RouteKind::Mesh if relay == RelayCall::NeedsUpdate => VOICE_RELAY_NEEDS_UPDATE,
-        RouteKind::Mesh => VOICE_NEEDS_DIRECT,
+        RouteKind::Mesh => VOICE_NEEDS_RELAY_LINKS,
         RouteKind::Bluetooth => VOICE_NEEDS_UPDATE,
         _ => VOICE_NEEDS_WIFI,
     }
@@ -432,7 +432,7 @@ mod tests {
         let s = peer_status(&p);
         assert_eq!(s.route, RouteKind::Mesh);
         assert!(!s.is_direct && !s.can_call);
-        assert_eq!(s.call_hint, "Voice calls need a direct link");
+        assert_eq!(s.call_hint, VOICE_NEEDS_RELAY_LINKS);
         assert_eq!(s.subtitle, "realme · Android 16 · via mesh relay");
         assert_eq!(s.map_caption, "3 hops");
         assert_eq!(s.distance_label, "3 hops · out of direct range");
