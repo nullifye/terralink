@@ -7,11 +7,7 @@ struct MainView: View {
     @State private var showNewGroup = false
 
     var body: some View {
-        NavigationView {
-            RadarSidebar(showAddPeer: $showAddPeer, showNewGroup: $showNewGroup)
-                .frame(minWidth: 270)
-            detail
-        }
+        split
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 HStack(spacing: 10) {
@@ -47,6 +43,36 @@ struct MainView: View {
         .background(EmptyView().sheet(isPresented: $showNewGroup) { NewGroupSheet().environmentObject(model) })
         .modifier(BlockConfirmation())
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
+    }
+
+    /// The sidebar and the chat. On macOS 13+ a NavigationSplitView: the older NavigationView's
+    /// sidebar no longer lines up with the toolbar on recent macOS (the toolbar's sidebar section
+    /// ended a few points short of the divider below it).
+    @ViewBuilder
+    private var split: some View {
+        if #available(macOS 14, *) {
+            NavigationSplitView {
+                sidebar.navigationSplitViewColumnWidth(min: 270, ideal: 300)
+            } detail: {
+                detail
+            }
+            .toolbar(removing: .sidebarToggle)
+        } else if #available(macOS 13, *) {
+            NavigationSplitView {
+                sidebar.navigationSplitViewColumnWidth(min: 270, ideal: 300)
+            } detail: {
+                detail
+            }
+        } else {
+            NavigationView {
+                sidebar.frame(minWidth: 270)
+                detail
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        RadarSidebar(showAddPeer: $showAddPeer, showNewGroup: $showNewGroup)
     }
 
     @ViewBuilder

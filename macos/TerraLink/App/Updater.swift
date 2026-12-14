@@ -205,7 +205,8 @@ final class Updater: NSObject, ObservableObject {
         switch result {
         case .success(let file):
             state = .downloaded(release, file)
-            openInstaller()
+            // Show the install steps; "Quit & Open Installer" there opens the DMG and quits.
+            showSheet = true
         case .failure(let error):
             state = .failed(Self.describe(error), release)
         }
