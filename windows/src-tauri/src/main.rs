@@ -160,6 +160,7 @@ fn main() {
             commands::bluetooth_state,
             commands::setup_status,
             commands::update_check,
+            commands::update_is_newer,
             commands::update_downloaded,
             commands::update_download,
             commands::update_cancel,

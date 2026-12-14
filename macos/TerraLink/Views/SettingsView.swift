@@ -103,10 +103,11 @@ struct GeneralSettings: View {
                         get: { model.mailbox?.enabled ?? true },
                         set: { model.setMailbox($0) }
                     ))
-                    .toggleStyle(.checkbox)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
                     .disabled(!model.isRunning)
                 }
-                settingsNote("When this device can reach someone whose messages are waiting for a person who is away, it keeps those messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It can't read them.")
+                settingsNote("Holds messages for people who are away. When this device can reach someone whose messages are waiting for a person who is away, it keeps those messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It can't read them.")
                 if let usage = mailboxUsage {
                     settingsNote(usage)
                 }
@@ -125,8 +126,10 @@ struct GeneralSettings: View {
                             .disabled(updater.state == .checking)
                     }
                 }
-                settingsRow("Automatically") {
-                    Toggle("Check for updates daily", isOn: $updater.autoCheck).toggleStyle(.checkbox)
+                settingsRow("Check Daily") {
+                    Toggle("Check for updates daily", isOn: $updater.autoCheck)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
                 }
                 settingsNote("Updates come from github.com/\(Updater.repo) releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.")
             }

@@ -94,7 +94,7 @@ handler itself; there is no generated binding layer. Windows parts:
   radio's PIN when asked; boards without a screen use 123456), plus pinned sites;
 - the mesh map, diagnostics and a setup check (network, Windows Firewall rule, Bluetooth, microphone,
   notifications, location), shown once on first run and later from *Settings › Troubleshooting*;
-- in-app updates: TerraLink checks GitHub Releases at most every 12 hours (it can be turned off), downloads the new
+- in-app updates: TerraLink checks GitHub Releases at most every 24 hours (it can be turned off), downloads the new
   exe next to the running one and restarts into it.
 
 Limits:
@@ -128,7 +128,7 @@ also publishes a GitHub Release with the APKs, DMG and exe.
 ### Updates
 
 All three apps check the latest GitHub Release
-([nullifye/terralink](https://github.com/nullifye/terralink/releases)) when they open, at most every 12 hours.
+([nullifye/terralink](https://github.com/nullifye/terralink/releases)) when they open, at most every 24 hours.
 You can turn this off in Settings, or check by hand (Settings, or *TerraLink › Check for Updates…* on the Mac). The
 check is one plain HTTPS request to the GitHub API, and nothing about you or your peers is sent. Off-grid it fails
 silently; messaging never needs internet.

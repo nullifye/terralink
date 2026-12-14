@@ -33,7 +33,7 @@ object Updater {
     const val REPO = "nullifye/terralink"
     private const val TAG = "TerraLinkUpdater"
     private const val API = "https://api.github.com/repos/$REPO/releases/latest"
-    private const val CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
+    private const val CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000L
     private const val PREFS = "updater"
 
     data class Release(
@@ -90,7 +90,7 @@ object Updater {
         prefs.edit().putString("dismissed", version).apply()
     }
 
-    /** Quiet background check, at most every 12 h; failures (e.g. off-grid) are ignored. */
+    /** Quiet background check, at most every 24 h; failures (e.g. off-grid) are ignored. */
     fun checkIfDue() {
         if (!_autoCheck.value || job?.isActive == true) return
         if (_state.value !is State.Idle && _state.value !is State.UpToDate && _state.value !is State.Failed) return

@@ -480,6 +480,8 @@ export function invoke(cmd: string, a: any): unknown {
       }
     case 'update_check':
       return new Promise((r) => setTimeout(() => r(release), 600))
+    case 'update_is_newer':
+      return release.newer
     case 'update_downloaded':
       return null
     case 'update_download':

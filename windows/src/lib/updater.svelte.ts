@@ -1,4 +1,4 @@
-// Software updates from GitHub Releases (as the Mac's Updater): a quiet check at most every 12 h
+// Software updates from GitHub Releases (as the Mac's Updater): a quiet check at most every 24 h
 // when TerraLink opens, or by hand from Settings. The download lands next to the exe, and
 // "Restart to update" swaps it in. Off-grid the check fails silently; messaging never needs it.
 
@@ -14,7 +14,7 @@ export type UpdateState =
   | { kind: 'downloaded'; release: Release; file: Downloaded }
   | { kind: 'failed'; message: string; release: Release | null }
 
-const CHECK_INTERVAL = 12 * 60 * 60 * 1000
+const CHECK_INTERVAL = 24 * 60 * 60 * 1000
 
 export function releaseOf(s: UpdateState): Release | null {
   return 'release' in s ? s.release : null
@@ -97,6 +97,9 @@ class Updater {
   }
 
   private async settle(release: Release | null) {
+    // The cached release says whether it was newer than the exe that checked, which an update
+    // since then may have replaced: ask this exe.
+    if (release) release = { ...release, newer: await call<boolean>('update_is_newer', { version: release.version }) }
     if (!release || !release.newer) {
       this.state = { kind: 'upToDate', latest: release?.version ?? '' }
       return

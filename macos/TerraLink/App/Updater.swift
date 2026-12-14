@@ -8,7 +8,7 @@ import Foundation
 final class Updater: NSObject, ObservableObject {
     static let repo = "nullifye/terralink"
     private static let api = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
-    private static let checkInterval: TimeInterval = 12 * 60 * 60
+    private static let checkInterval: TimeInterval = 24 * 60 * 60
 
     struct Release: Equatable, Codable {
         let version: String
@@ -56,7 +56,7 @@ final class Updater: NSObject, ObservableObject {
 
     // MARK: - Checking
 
-    /// Quiet check at most every 12 h; failures (e.g. off-grid) are ignored.
+    /// Quiet check at most every 24 h; failures (e.g. off-grid) are ignored.
     func checkIfDue() {
         guard autoCheck, task == nil, download == nil else { return }
         switch state {

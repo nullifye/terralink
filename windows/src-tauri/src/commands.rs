@@ -582,6 +582,13 @@ pub async fn update_check() -> Res<Option<updater::Release>> {
     tauri::async_runtime::spawn_blocking(updater::check).await.map_err(|e| e.to_string())?
 }
 
+/// Whether `version` is newer than this app. The UI asks again for a cached release: its own
+/// `newer` was worked out by whichever exe checked, maybe the one this update replaced.
+#[tauri::command]
+pub fn update_is_newer(version: String) -> bool {
+    updater::compare(&version, env!("CARGO_PKG_VERSION")).is_gt()
+}
+
 /// The release's exe when it is already downloaded.
 #[tauri::command]
 pub fn update_downloaded(release: updater::Release) -> Option<updater::Downloaded> {
