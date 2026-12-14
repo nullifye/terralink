@@ -26,6 +26,8 @@ struct TerraLinkApp: App {
         // The title is drawn in the toolbar (with its superscript version) instead.
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
+            // View › Toggle Sidebar (⌃⌘S).
+            SidebarCommands()
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {

@@ -7,35 +7,14 @@ struct MainView: View {
     @State private var showNewGroup = false
 
     var body: some View {
-        split
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                HStack(spacing: 10) {
-                    // Matches the badge's trailing inset inside the toolbar's rounded item.
-                    AppTitle(size: 15).padding(.leading, 8)
-                    ConnectivityBadge(connectivity: model.connectivity)
-                }
-            }
-            // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
-            ToolbarItem { Spacer() }
-            ToolbarItem {
-                Toggle(isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) })) {
-                    Label { Text("Trusted Peers Only") } icon: { TrustShield(on: model.trustedOnly) }
-                }
-                .toggleStyle(.button)
-                .tint(.green)
-                .disabled(!model.isRunning)
-                .help(model.trustedOnly
-                      ? "Trusted Peers Only is on: strangers' messages arrive silently as requests and their calls are declined"
-                      : "Trusted Peers Only: turn on to silence messages and calls from peers you haven't trusted")
-            }
-            ToolbarItem {
-                Picker("Beacons", selection: $model.beaconMode) {
-                    ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.menu)
-                .help("Discovery beacon interval: Emergency for fastest discovery, Eco to save battery")
-            }
+        NavigationView {
+            RadarSidebar(showAddPeer: $showAddPeer, showNewGroup: $showNewGroup)
+                .frame(minWidth: 270)
+                // On the sidebar itself, so the toggle sits in the sidebar's part of the toolbar,
+                // pushed to its right edge (also View › Toggle Sidebar, ⌃⌘S).
+                .modifier(SidebarToggleToolbar(action: toggleSidebar))
+            // The chat pane's own toolbar, so its flexible space spans only the chat pane's part.
+            withToolbar(detail)
         }
         .background(UpdateToolbarHost())
         .sheet(isPresented: $showAddPeer) { AddPeerSheet() }
@@ -45,34 +24,63 @@ struct MainView: View {
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
     }
 
-    /// The sidebar and the chat. On macOS 13+ a NavigationSplitView: the older NavigationView's
-    /// sidebar no longer lines up with the toolbar on recent macOS (the toolbar's sidebar section
-    /// ended a few points short of the divider below it).
+    /// On macOS 26+ the flexible spaces are the system's own (`ToolbarSpacer`), so the sidebar's
+    /// space stays inside the sidebar's part of the toolbar and the shield and Beacons picker
+    /// sit at the window's right edge. Older macOS uses a stretching view as the space.
     @ViewBuilder
-    private var split: some View {
-        if #available(macOS 14, *) {
-            NavigationSplitView {
-                sidebar.navigationSplitViewColumnWidth(min: 270, ideal: 300)
-            } detail: {
-                detail
-            }
-            .toolbar(removing: .sidebarToggle)
-        } else if #available(macOS 13, *) {
-            NavigationSplitView {
-                sidebar.navigationSplitViewColumnWidth(min: 270, ideal: 300)
-            } detail: {
-                detail
+    private func withToolbar<Content: View>(_ content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.toolbar {
+                titleItem
+                ToolbarSpacer(.flexible)
+                trailingItems
             }
         } else {
-            NavigationView {
-                sidebar.frame(minWidth: 270)
-                detail
+            content.toolbar {
+                titleItem
+                // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
+                ToolbarItem { Spacer() }
+                trailingItems
             }
         }
     }
 
-    private var sidebar: some View {
-        RadarSidebar(showAddPeer: $showAddPeer, showNewGroup: $showNewGroup)
+    @ToolbarContentBuilder
+    private var titleItem: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            HStack(spacing: 10) {
+                // Matches the badge's trailing inset inside the toolbar's rounded item.
+                AppTitle(size: 15).padding(.leading, 8)
+                ConnectivityBadge(connectivity: model.connectivity)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var trailingItems: some ToolbarContent {
+        ToolbarItem {
+            Toggle(isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) })) {
+                Label { Text("Trusted Peers Only") } icon: { TrustShield(on: model.trustedOnly) }
+            }
+            .toggleStyle(.button)
+            .tint(.green)
+            .disabled(!model.isRunning)
+            .help(model.trustedOnly
+                  ? "Trusted Peers Only is on: strangers' messages arrive silently as requests and their calls are declined"
+                  : "Trusted Peers Only: turn on to silence messages and calls from peers you haven't trusted")
+        }
+        ToolbarItem {
+            Picker("Beacons", selection: $model.beaconMode) {
+                ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .help("Discovery beacon interval: Emergency for fastest discovery, Eco to save battery")
+        }
+    }
+
+    /// The window's split view collapses or expands its sidebar (the same action as the menu item).
+    private func toggleSidebar() {
+        NSApp.keyWindow?.firstResponder?.tryToPerform(#selector(NSSplitViewController.toggleSidebar(_:)), with: nil)
     }
 
     @ViewBuilder
@@ -83,6 +91,34 @@ struct MainView: View {
         } else {
             MeshMapView()
         }
+    }
+}
+
+/// The sidebar's toolbar: a flexible space, then the hide/show sidebar button. On macOS 26+
+/// the button is drawn bare, without the toolbar's round glass shape behind it.
+private struct SidebarToggleToolbar: ViewModifier {
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.toolbar {
+                ToolbarSpacer(.flexible)
+                ToolbarItem { button }
+                    .sharedBackgroundVisibility(.hidden)
+            }
+        } else {
+            content.toolbar {
+                ToolbarItem { Spacer() }
+                ToolbarItem { button }
+            }
+        }
+    }
+
+    private var button: some View {
+        Button(action: action) {
+            Label("Toggle Sidebar", systemImage: "sidebar.left")
+        }
+        .help("Hide or show the sidebar")
     }
 }
 
