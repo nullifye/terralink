@@ -4,6 +4,7 @@
   import { call } from '../lib/api'
   import { releaseOf, statusText, updater } from '../lib/updater.svelte'
   import { AVATAR_COLORS, AVATAR_ICONS, avatarParts, avatarValue } from '../lib/avatars'
+  import ProfileGlyph from './ProfileGlyph.svelte'
   import Icon, { type IconName } from './Icon.svelte'
   import ProfileAvatar from './ProfileAvatar.svelte'
   import ToggleSwitch from './ToggleSwitch.svelte'
@@ -112,7 +113,7 @@
           {@const on = picked?.icon === i}
           <button class="pick" class:on role="radio" aria-checked={on} aria-label={ic.label} title={ic.label} disabled={!app.running}
             style={on ? `background:${AVATAR_COLORS[picked!.color].color}` : ''} onclick={() => choose(i, picked?.color ?? 0)}>
-            <Icon name={ic.icon} size={18} />
+            <ProfileGlyph icon={i} size={18} />
           </button>
         {/each}
       </div>

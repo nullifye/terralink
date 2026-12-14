@@ -4,33 +4,22 @@ import SwiftUI
 /// Profile icons (0.8.0): `avatar` = 1 + icon * 16 + colour, with icon 0–15 and colour 0–9;
 /// 0 = not set. The same tables as the Android and Windows apps.
 enum ProfileIcon {
-    /// SF Symbols in index order, with a stand-in for those newer than macOS 12.
-    private static let symbols: [(name: String, fallback: String?)] = [
-        ("person.fill", nil),
-        ("star.fill", nil),
-        ("heart.fill", nil),
-        ("bolt.fill", nil),
-        ("leaf.fill", nil),
-        ("flame.fill", nil),
-        ("mountain.2.fill", "triangle.fill"),   // macOS 13
-        ("tent.fill", "flag.fill"),             // macOS 13
-        ("bicycle", nil),
-        ("car.fill", nil),
-        ("sailboat.fill", "ferry.fill"),        // macOS 13
-        ("airplane", nil),
-        ("cross.case.fill", nil),
-        ("shield.fill", nil),
-        ("antenna.radiowaves.left.and.right", nil),
-        ("house.fill", nil),
-    ]
+    /// Material icons in index order (asset catalog "profile-…"), the same glyphs as Android.
+    static let glyphs = [
+        "person", "star", "favorite", "bolt", "eco", "local_fire_department", "landscape", "festival",
+        "pedal_bike", "directions_car", "sailing", "flight", "medical_services", "laptop", "cell_tower", "home",
+    ].map { "profile-" + $0 }
 
     static let names = ["Person", "Star", "Heart", "Bolt", "Leaf", "Flame", "Mountain", "Tent",
-                        "Bicycle", "Car", "Sailboat", "Airplane", "First aid", "Shield", "Antenna", "House"]
+                        "Bicycle", "Car", "Boat", "Plane", "Medical", "Laptop", "Antenna", "House"]
 
-    /// The symbol to draw for each icon on this system.
-    static let glyphs: [String] = symbols.map { s in
-        if let f = s.fallback, NSImage(systemSymbolName: s.name, accessibilityDescription: nil) == nil { return f }
-        return s.name
+    /// Glyph `i`, tinted by `foregroundColor`.
+    static func glyph(_ i: Int, size: CGFloat) -> some View {
+        Image(glyphs[i])
+            .renderingMode(.template)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
     }
 
     private static func hex(_ v: UInt32) -> Color {
@@ -74,8 +63,8 @@ struct ProfileAvatar<Fallback: View>: View {
             Circle()
                 .fill(ProfileIcon.colors[a.color])
                 .overlay(
-                    Image(systemName: ProfileIcon.glyphs[a.icon])
-                        .font(.system(size: size * 0.48, weight: .semibold))
+                    // As on Android: the glyph's 24-unit box is 56 % of the circle.
+                    ProfileIcon.glyph(a.icon, size: size * 0.56)
                         .foregroundColor(.white)
                 )
                 .frame(width: size, height: size)
@@ -121,8 +110,7 @@ struct ProfileIconPicker: View {
                         Circle()
                             .fill(on ? tint : Color.secondary.opacity(0.15))
                             .overlay(
-                                Image(systemName: ProfileIcon.glyphs[i])
-                                    .font(.system(size: 13, weight: .semibold))
+                                ProfileIcon.glyph(i, size: cell * 0.56)
                                     .foregroundColor(on ? .white : .primary)
                             )
                             .frame(width: cell, height: cell)

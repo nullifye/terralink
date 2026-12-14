@@ -52,7 +52,8 @@ struct MainView: View {
     @ViewBuilder
     private var detail: some View {
         if let sel = model.selection {
-            ChatView(channel: sel)
+            // One view per chat: each opens at its newest message, with its own draft.
+            ChatView(channel: sel).id(sel.key)
         } else {
             MeshMapView()
         }

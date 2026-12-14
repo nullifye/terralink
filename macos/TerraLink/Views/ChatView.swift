@@ -124,59 +124,65 @@ struct ChatView: View {
     private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if model.hasEarlier[channel.key] == true {
-                        Button("Show earlier messages") {
-                            // Keep the message that was at the top in view.
-                            if let first = model.loadEarlier(channel) {
-                                DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) }
+                VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if model.hasEarlier[channel.key] == true {
+                            Button("Show earlier messages") {
+                                // Keep the message that was at the top in view.
+                                if let first = model.loadEarlier(channel) {
+                                    DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) }
+                                }
                             }
+                            .buttonStyle(.link)
+                            .frame(maxWidth: .infinity)
+                            .padding(.bottom, 4)
                         }
-                        .buttonStyle(.link)
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 4)
-                    }
-                    ForEach(messages, id: \.messageId) { msg in
-                        Group {
-                            if let record = msg.call {
-                                CallNotice(message: msg, record: record, peerName: peerName,
-                                           highlighted: highlighted == msg.messageId)
-                                    .contextMenu {
-                                        Button { infoFor = MessageRef(id: msg.messageId) } label: {
-                                            Label("Info", systemImage: "info.circle")
+                        ForEach(messages, id: \.messageId) { msg in
+                            Group {
+                                if let record = msg.call {
+                                    CallNotice(message: msg, record: record, peerName: peerName,
+                                               highlighted: highlighted == msg.messageId)
+                                        .contextMenu {
+                                            Button { infoFor = MessageRef(id: msg.messageId) } label: {
+                                                Label("Info", systemImage: "info.circle")
+                                            }
+                                            Button(role: .destructive) { deleting = msg } label: {
+                                                Label("Delete", systemImage: "trash")
+                                            }
                                         }
-                                        Button(role: .destructive) { deleting = msg } label: {
-                                            Label("Delete", systemImage: "trash")
-                                        }
-                                    }
-                            } else {
-                                MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
-                                              highlighted: highlighted == msg.messageId,
-                                              showStatus: msg.groupId == nil,
-                                              onAction: { action in
-                                                  switch action {
-                                                  case .info: infoFor = MessageRef(id: msg.messageId)
-                                                  case .delete: deleting = msg
-                                                  case .cancelSending: cancelling = msg
-                                                  }
-                                              })
+                                } else {
+                                    MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
+                                                  highlighted: highlighted == msg.messageId,
+                                                  showStatus: msg.groupId == nil,
+                                                  onAction: { action in
+                                                      switch action {
+                                                      case .info: infoFor = MessageRef(id: msg.messageId)
+                                                      case .delete: deleting = msg
+                                                      case .cancelSending: cancelling = msg
+                                                      }
+                                                  })
+                                }
                             }
+                            .id(msg.messageId)
                         }
-                        .id(msg.messageId)
                     }
+                    .padding(14)
+                    // After the padding, so "the bottom" is the very end of the list.
+                    Color.clear.frame(height: 1).id(Self.bottomID)
                 }
-                .padding(14)
             }
             // Only a new last message scrolls down: loading earlier ones keeps the place.
             .onChange(of: messages.last?.messageId) { _ in
-                guard scrollTarget == nil, let last = messages.last else { return }
-                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(last.messageId, anchor: .bottom) }
+                guard scrollTarget == nil else { return }
+                DispatchQueue.main.async {
+                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                }
             }
             .onAppear {
                 if let target = scrollTarget {
                     show(target, proxy)
-                } else if let last = messages.last {
-                    proxy.scrollTo(last.messageId, anchor: .bottom)
+                } else {
+                    toBottom(proxy)
                 }
             }
         }
@@ -198,6 +204,17 @@ struct ChatView: View {
         } message: { _ in
             Text("If it's already in a mailbox on another device, it may still arrive.")
         })
+    }
+
+    private static let bottomID = "chat-bottom"
+
+    /// Opens at the newest message. The lazy list measures rows as they come into view, so the
+    /// first jump can land short of the end: it goes again once those rows are laid out.
+    private func toBottom(_ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+        for delay in [0.15, 0.4] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+        }
     }
 
     /// Scrolls to a search result and highlights it for a moment.

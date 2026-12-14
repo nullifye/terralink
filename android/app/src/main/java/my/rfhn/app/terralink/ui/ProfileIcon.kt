@@ -34,7 +34,7 @@ import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.PedalBike
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Sailing
-import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Laptop
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -63,7 +63,7 @@ import my.rfhn.app.terralink.core.NodeRepository
  * on every platform.
  */
 object ProfileIcon {
-    /** person, star, heart, bolt, leaf, flame, mountain, tent, bicycle, car, boat, plane, medical, shield, antenna, house. */
+    /** person, star, heart, bolt, leaf, flame, mountain, tent, bicycle, car, boat, plane, medical, laptop, antenna, house. */
     val icons: List<Pair<ImageVector, String>> = listOf(
         Icons.Filled.Person to "Person",
         Icons.Filled.Star to "Star",
@@ -78,7 +78,7 @@ object ProfileIcon {
         Icons.Filled.Sailing to "Boat",
         Icons.Filled.Flight to "Plane",
         Icons.Filled.MedicalServices to "Medical",
-        Icons.Filled.Shield to "Shield",
+        Icons.Filled.Laptop to "Laptop",
         Icons.Filled.CellTower to "Antenna",
         Icons.Filled.Home to "House",
     )
