@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
@@ -265,7 +266,7 @@ fun ConnectivityBadge(conn: ConnectivityInfo) {
     }
 }
 
-/** Queued (clock), then / sent, // delivered, /// read, or failed. */
+/** Queued (clock), then / sent, // delivered, /// read; failed; or kept in a mailbox (tray). */
 @Composable
 fun StatusMark(status: DeliveryStatus) {
     when (status) {
@@ -274,7 +275,18 @@ fun StatusMark(status: DeliveryStatus) {
         DeliveryStatus.DELIVERED -> Slashes(2, tl.green, "Delivered")
         DeliveryStatus.READ -> Slashes(3, tl.accent, "Read")
         DeliveryStatus.FAILED -> Icon(Icons.Filled.Error, "Not delivered", tint = tl.red, modifier = Modifier.size(14.dp))
+        DeliveryStatus.HELD -> Icon(Icons.Filled.Inbox, statusLabel(status), tint = tl.secondary, modifier = Modifier.size(14.dp))
     }
+}
+
+/** A delivery status in words. */
+fun statusLabel(status: DeliveryStatus): String = when (status) {
+    DeliveryStatus.PENDING -> "Queued"
+    DeliveryStatus.SENT -> "Sent"
+    DeliveryStatus.DELIVERED -> "Delivered"
+    DeliveryStatus.READ -> "Read"
+    DeliveryStatus.FAILED -> "Not delivered"
+    DeliveryStatus.HELD -> "In a mailbox"
 }
 
 /** Slash heights, left to right: each one is taller than the one before. */

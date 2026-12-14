@@ -4,7 +4,8 @@ export type RouteKind = 'wifi' | 'bluetooth' | 'lora' | 'mesh' | 'meshLora'
 export type BatteryLevel = 'unknown' | 'charging' | 'critical' | 'low' | 'normal'
 export type SoundMode = 'unknown' | 'sound' | 'vibrate' | 'silent' | 'doNotDisturb'
 export type LinkKind = 'ip' | 'bluetooth' | 'lora' | 'relayed'
-export type DeliveryStatus = 'pending' | 'sent' | 'delivered' | 'failed' | 'read'
+/** `held`: another device keeps it in its mailbox for a recipient who is away (0.8.0). */
+export type DeliveryStatus = 'pending' | 'sent' | 'delivered' | 'failed' | 'read' | 'held'
 export type CallMode = 'fullDuplex' | 'pushToTalk'
 export type CallState = 'ringingIncoming' | 'ringingOutgoing' | 'ringingRemote' | 'connected' | 'ended' | 'rejected'
 export type CallOutcome = 'completed' | 'declined' | 'missed' | 'cancelled' | 'noAnswer' | 'failed'
@@ -56,6 +57,8 @@ export interface PeerInfo {
   volumePercent: number
   signalBars: number
   status: PeerStatus
+  /** Profile icon: 0 = not set, else 1 + icon * 16 + colour (see avatars.ts). */
+  avatar: number
 }
 
 export interface KnownPeer {
@@ -73,6 +76,8 @@ export interface KnownPeer {
   batteryCharging: boolean
   soundMode: SoundMode
   volumePercent: number
+  /** Last known profile icon (0 = not set). */
+  avatar: number
   /** "5 min ago", worded by the core when the list was fetched. */
   lastSeenLabel: string
 }
@@ -87,6 +92,12 @@ export interface SharedLocation {
   latitude: number
   longitude: number
   accuracyM: number | null
+}
+
+export interface VoiceInfo {
+  durationMs: number
+  /** 40 bars, 0–255, relative to the loudest. */
+  waveform: number[]
 }
 
 export interface Message {
@@ -106,6 +117,43 @@ export interface Message {
   /** The text without its location line, and the location (split by the core). */
   body: string
   location: SharedLocation | null
+  /** A voice message (`text` is then empty); its audio comes from `voice_clip`. */
+  voice: VoiceInfo | null
+}
+
+/** What a ping found; `rttMs` null = no reply in time. */
+export interface PingResult {
+  rttMs: number | null
+  hopsThere: number
+  hopsBack: number
+  /** "Wi-Fi via Aina's Pixel", "Bluetooth, direct" … */
+  route: string
+  /** "−62 dBm" for a direct Bluetooth or LoRa link. */
+  signal: string | null
+}
+
+/** The Message Info dialog's facts (times in epoch seconds). */
+export interface MessageInfo {
+  messageId: string
+  isOutgoing: boolean
+  sentAt: number
+  receivedAt: number | null
+  deliveredAt: number | null
+  readAt: number | null
+  hops: number
+  arrival: string | null
+  signal: string | null
+  attempts: number
+  fromMailbox: boolean
+  mailboxHolders: number
+}
+
+/** Mail this PC keeps for others. */
+export interface MailboxUsage {
+  enabled: boolean
+  messages: number
+  recipients: number
+  bytes: number
 }
 
 export interface LocalIdentity {

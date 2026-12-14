@@ -27,7 +27,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>TerraLink — off-grid P2P communication</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>TerraLink uses the microphone for off-grid voice calls and push-to-talk.</string>
+	<string>TerraLink uses the microphone for off-grid voice calls, push-to-talk and voice messages.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>TerraLink uses Bluetooth to find nearby devices, exchange network addresses, carry encrypted messages when there is no Wi-Fi, and connect to a LoRa radio.</string>
 	<key>NSLocationUsageDescription</key>

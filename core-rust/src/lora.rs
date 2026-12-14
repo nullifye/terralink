@@ -62,8 +62,9 @@ pub enum Priority {
 pub enum RadioEvent {
     /// Configuration finished: the radio can carry traffic. Say hello.
     Ready,
-    /// A complete TerraLink frame (MessagePack `Wire`, without the length prefix) from `node`.
-    Frame { node: u32, wire: Vec<u8> },
+    /// A complete TerraLink frame (MessagePack `Wire`, without the length prefix) from `node`,
+    /// with the signal of its last fragment (dBm; 0 when the radio didn't say).
+    Frame { node: u32, wire: Vec<u8>, rssi: i32 },
     /// `node` doesn't know us yet and asks for our hello.
     HelloRequest { node: u32 },
     /// The radio restarted: configuration starts again, and LoRa neighbours are stale.
@@ -311,7 +312,7 @@ impl Radios {
                 if p.portnum == PRIVATE_APP && p.from != r.node_num {
                     if let Some((kind, body)) = r.reasm.push(p.from, &p.payload, now) {
                         match kind {
-                            KIND_FRAME => events.push(RadioEvent::Frame { node: p.from, wire: body }),
+                            KIND_FRAME => events.push(RadioEvent::Frame { node: p.from, wire: body, rssi: p.rx_rssi }),
                             KIND_HELLO_REQUEST => events.push(RadioEvent::HelloRequest { node: p.from }),
                             _ => {}
                         }
@@ -492,7 +493,7 @@ mod tests {
         let frags = fragment(3, KIND_FRAME, b"wire bytes").unwrap();
         let ev = radios.input(1, &radio::packet(0x20, BROADCAST, &frags[0]), Instant::now());
         match ev.as_slice() {
-            [RadioEvent::Frame { node: 0x20, wire }] => assert_eq!(wire, b"wire bytes"),
+            [RadioEvent::Frame { node: 0x20, wire, .. }] => assert_eq!(wire, b"wire bytes"),
             other => panic!("{other:?}"),
         }
         // Our own echo is ignored.

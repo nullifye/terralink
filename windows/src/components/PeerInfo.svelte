@@ -3,11 +3,12 @@
   import { call } from '../lib/api'
   import { app } from '../lib/app.svelte'
   import { batteryColor, chunked, formatDateTime } from '../lib/format'
-  import type { PeerDetails } from '../lib/types'
+  import type { PeerDetails, PingResult } from '../lib/types'
   import Battery from './Battery.svelte'
   import Dialog from './Dialog.svelte'
   import HopBadge from './HopBadge.svelte'
   import Icon from './Icon.svelte'
+  import ProfileAvatar from './ProfileAvatar.svelte'
   import Sound from './Sound.svelte'
   import ToggleSwitch from './ToggleSwitch.svelte'
   let { peerId }: { peerId: string } = $props()
@@ -45,6 +46,33 @@
   const trusted = $derived(details?.trusted ?? app.knownPeer(peerId)?.isTrusted ?? false)
   const groups = $derived(details?.safetyNumber?.split(' ') ?? [])
 
+  // ---- Ping ----
+  let pinging = $state(false)
+  let pingRows = $state<[string, string][]>([])
+
+  /** Round trip, hops each way, route and signal, one row each (empty ones left out). */
+  function rowsOf(r: PingResult): [string, string][] {
+    if (r.rttMs == null) return [['Result', 'No reply']]
+    const ms = r.rttMs < 10 ? r.rttMs.toFixed(1) : `${Math.round(r.rttMs)}`
+    const rows: [string, string][] = [['Round trip', `${ms} ms`]]
+    if (r.hopsThere || r.hopsBack) rows.push(['Hops', `${r.hopsThere} there · ${r.hopsBack} back`])
+    if (r.route) rows.push(['Route', r.route])
+    if (r.signal) rows.push(['Signal', r.signal])
+    return rows
+  }
+
+  async function ping() {
+    pinging = true
+    try {
+      pingRows = rowsOf(await call<PingResult>('ping_peer', { peerId }))
+    } catch (e) {
+      pingRows = [['Result', String(e)]]
+    } finally {
+      pinging = false
+    }
+    reload()
+  }
+
   async function verify(v: boolean) {
     if (details && (await app.setVerified(peerId, v))) details.verified = v
   }
@@ -52,7 +80,9 @@
 
 <Dialog width={480} onclose={() => (app.infoPeer = null)}>
   <div class="header">
-    <span class="avatar"><Icon name="person" size={40} /></span>
+    <ProfileAvatar value={peer?.avatar ?? app.knownPeer(peerId)?.avatar} size={72}>
+      <span class="avatar"><Icon name="person" size={40} /></span>
+    </ProfileAvatar>
     <div class="subtitle name">
       {app.peerName(peerId)}
       {#if details?.verified}<span style="color:var(--success)" title="Verified"><Icon name="shieldCheck" size={18} /></span>{/if}
@@ -89,12 +119,28 @@
       <div class="row"><span>Route</span><span class="v">{peer.status.routeLabel}</span></div>
       <div class="row"><span>Route quality</span><span class="v">{peer.status.routeQuality}</span></div>
       <div class="row"><span>Their network</span><span class="v">{peer.networkMode || 'Unknown'}</span></div>
-      <div class="row"><span>Latency</span><span class="v">{details?.rttMs != null ? `~${Math.round(details.rttMs)} ms` : '— (send a message)'}</span></div>
+      <div class="row"><span>Latency</span><span class="v">{details?.rttMs != null ? `~${Math.round(details.rttMs)} ms` : '— (send a message or ping)'}</span></div>
       <div class="row"><span>Relay reach</span><span class="v">{peer.reachablePeers === 0 ? '—' : `${peer.directNeighbors} direct · reaches ${peer.reachablePeers}`}</span></div>
       <div class="row"><span>Beacon</span><span class="v">{peer.status.beaconLabel}</span></div>
       <div class="row"><span>Last seen</span><span class="v">{lastSeen}</span></div>
       <div class="row"><span>Nearby since</span><span class="v">{nearbySince}</span></div>
     </div>
+    <h3 class="caption body-strong">Ping</h3>
+    <div class="card group">
+      {#each pingRows as [label, value] (label)}
+        <div class="row"><span>{label}</span><span class="v selectable">{value}</span></div>
+      {/each}
+      <div class="row">
+        <span class="ping">
+          {#if pinging}
+            <span class="spinner" aria-hidden="true"></span><span class="secondary">Pinging…</span>
+          {:else}
+            <button class="btn" onclick={ping}>{pingRows.length ? 'Ping again' : 'Ping'}</button>
+          {/if}
+        </span>
+      </div>
+    </div>
+    <p class="foot caption secondary">Sends an encrypted ping and times the answer.</p>
   {/if}
 
   <h3 class="caption body-strong">Security</h3>
@@ -187,4 +233,15 @@
   .safety { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px; }
   .number { font-size: 17px; line-height: 24px; text-align: center; }
   .foot { margin: 6px 2px 0; }
+  .ping { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .spinner {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    border: 2px solid var(--accent);
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
 </style>

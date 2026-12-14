@@ -1,5 +1,6 @@
-<!-- A message: who, when and its marks above; the text (links clickable) and any shared location
-     inside. Right-click for Retry (a failed direct message), Copy and Copy link. -->
+<!-- A message: who, when and its marks above; the text (links clickable), a voice clip or a shared
+     location inside. Right-click for Retry (a failed direct message), Copy, Copy link, Info, and
+     Delete (or Cancel sending, for a direct message still on its way). -->
 <script lang="ts">
   import { call } from '../lib/api'
   import { app } from '../lib/app.svelte'
@@ -9,6 +10,8 @@
   import LocationCard from './LocationCard.svelte'
   import MenuFlyout, { type MenuItem } from './MenuFlyout.svelte'
   import StatusMark from './StatusMark.svelte'
+  import VoiceClip from './VoiceClip.svelte'
+  import { player } from '../lib/voice.svelte'
   let { message: m, showSender, highlighted = false }: { message: Message; showSender: boolean; highlighted?: boolean } = $props()
 
   const parts = $derived(linkify(m.body))
@@ -25,9 +28,27 @@
     if (m.isOutgoing && m.status === 'failed' && m.recipientId) {
       items.push({ label: 'Retry', icon: 'retry', action: () => app.retry(m.messageId) })
     }
-    items.push({ label: 'Copy', icon: 'copy', action: () => navigator.clipboard.writeText(m.text) })
+    if (!m.voice) items.push({ label: 'Copy', icon: 'copy', action: () => navigator.clipboard.writeText(m.text) })
     for (const l of links) items.push({ label: `Copy link (${l})`, icon: 'copy', action: () => navigator.clipboard.writeText(l) })
+    items.push({ label: 'Info', icon: 'info', action: () => (app.infoMessage = m.messageId) })
+    if (m.isOutgoing && m.recipientId && (m.status === 'pending' || m.status === 'held')) {
+      items.push({ label: 'Cancel sending', icon: 'dismiss', danger: true, action: () => confirm(
+        "Cancel sending? If it's already in a mailbox on another device, it may still arrive.", 'Cancel sending', 'Keep') })
+    } else {
+      items.push({ label: 'Delete', icon: 'trash', danger: true, action: () => confirm(
+        "Delete this message? It's removed from this device only.", 'Delete') })
+    }
     menu = { x: e.clientX, y: e.clientY, items }
+  }
+
+  function confirm(message: string, label: string, dismiss?: string) {
+    app.confirmation = {
+      message, confirm: label, dismiss,
+      run: () => {
+        player.forget(m.messageId)
+        app.deleteMessage(m)
+      },
+    }
   }
 </script>
 
@@ -40,6 +61,9 @@
     {#if m.isOutgoing && !m.groupId}<StatusMark status={m.status} />{/if}
   </div>
   <div class="bubble" class:lit={highlighted} role="article" oncontextmenu={context}>
+    {#if m.voice}
+      <VoiceClip id={m.messageId} voice={m.voice} />
+    {/if}
     {#if m.body}
       <div class="text selectable">{#each parts as p}{#if p.url}<button class="link inline" onclick={() => open(p.url!)}>{p.text}</button>{:else}{p.text}{/if}{/each}</div>
     {/if}

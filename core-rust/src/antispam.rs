@@ -49,6 +49,10 @@ pub const VOICE_RELAY: Rate = Rate { capacity: 120.0, per_sec: 60.0 };
 pub const GROUPS: Rate = Rate { capacity: 20.0, per_sec: 1.0 };
 /// Unicast envelopes from one source relayed through this node.
 pub const RELAY: Rate = Rate { capacity: 60.0, per_sec: 10.0 };
+/// Mail deposited here by one device for others (a voice message is up to 7 pieces).
+pub const MAIL: Rate = Rate { capacity: 40.0, per_sec: 0.5 };
+/// Pings answered for one device.
+pub const PINGS: Rate = Rate { capacity: 10.0, per_sec: 1.0 };
 
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
@@ -113,6 +117,8 @@ pub struct AntiSpamGuard {
     relays: Mutex<LruCache<String, Bucket>>,
     voice_relays: Mutex<LruCache<String, Bucket>>,
     groups: Mutex<LruCache<String, Bucket>>,
+    mail: Mutex<LruCache<String, Bucket>>,
+    pings: Mutex<LruCache<String, Bucket>>,
 }
 
 fn lru<V>() -> Mutex<LruCache<String, V>> {
@@ -131,6 +137,8 @@ impl AntiSpamGuard {
             relays: lru(),
             voice_relays: lru(),
             groups: lru(),
+            mail: lru(),
+            pings: lru(),
         }
     }
 
@@ -250,6 +258,16 @@ impl AntiSpamGuard {
             return true;
         }
         self.with_peer(src, now_ms, |s| s.handshake.take(HANDSHAKES, now_ms)).unwrap_or(true)
+    }
+
+    /// Mail `src` deposits here for someone else.
+    pub fn allow_mail(&self, src: &str, now_ms: u64) -> bool {
+        self.is_trusted(src) || take(&self.mail, src, MAIL, now_ms)
+    }
+
+    /// A ping from `src` that this node answers.
+    pub fn allow_ping(&self, src: &str, now_ms: u64) -> bool {
+        take(&self.pings, src, PINGS, now_ms)
     }
 
     /// Any frame received over a neighbour's link (mesh limit; applies to everyone).

@@ -46,3 +46,19 @@ enum class BeaconMode(val seconds: UInt, val label: String) {
 }
 
 data class ConnectivityInfo(val mode: String, val address: String?)
+
+/** "0:12": a voice message's length (or what is left of it while it plays). */
+fun clipDuration(ms: Long): String {
+    val secs = ((ms + 500) / 1000).coerceAtLeast(0)
+    return "%d:%02d".format(secs / 60, secs % 60)
+}
+
+/**
+ * A message's one-line preview (conversation lists, notifications): "Voice message (0:12)" for a
+ * voice message, else its text with a location line shortened to "📍 Location".
+ */
+fun messagePreview(m: uniffi.terralink_core.ChatMessage): String {
+    val voice = m.voice
+    return if (voice != null) "Voice message (${clipDuration(voice.durationMs.toLong())})"
+    else uniffi.terralink_core.locationPreview(m.text)
+}

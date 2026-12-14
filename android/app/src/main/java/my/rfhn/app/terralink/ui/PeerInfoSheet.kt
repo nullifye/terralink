@@ -14,7 +14,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -54,6 +57,8 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
     val peers by NodeRepository.peers.collectAsStateWithLifecycle()
     val messages by NodeRepository.messages.collectAsStateWithLifecycle()
     val peer = peers[peerId]
+    val known by NodeRepository.known.collectAsStateWithLifecycle()
+    val k = known.firstOrNull { it.peerId == peerId }
     var details by remember { mutableStateOf<PeerDetails?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -77,7 +82,7 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
             // Header
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Filled.AccountCircle, null, tint = tl.accent, modifier = Modifier.size(72.dp))
+                ProfileAvatar(peer?.avatar?.takeIf { it.toInt() != 0 } ?: k?.avatar ?: 0u, 72.dp, fraction = 20f / 24f)
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -131,7 +136,7 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                     RowDivider(16.dp)
                     InfoRow("Their network", peer.networkMode.ifBlank { "Unknown" })
                     RowDivider(16.dp)
-                    InfoRow("Latency", details?.rttMs?.let { "~${it.roundToInt()} ms" } ?: "— (send a message)")
+                    InfoRow("Latency", details?.rttMs?.let { "~${it.roundToInt()} ms" } ?: "— (send a message or ping)")
                     RowDivider(16.dp)
                     InfoRow(
                         "Relay reach",
@@ -145,6 +150,8 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                     RowDivider(16.dp)
                     InfoRow("Nearby since", PeerTelemetry.relativeTime(peer.firstSeenEpoch, now))
                 }
+
+                PingSection(peerId)
             }
 
             SectionHeader("Security")
@@ -196,8 +203,6 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                 else "Appears after the first encrypted message or emergency broadcast from this peer.",
             )
 
-            val known by NodeRepository.known.collectAsStateWithLifecycle()
-            val k = known.firstOrNull { it.peerId == peerId }
             TrustCard(peerId, trusted = k?.isTrusted ?: (details?.trusted == true), blocked = k?.isBlocked ?: (details?.blocked == true))
 
             SectionHeader("History")
@@ -220,7 +225,7 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
 
 
 @Composable
-private fun InfoRow(label: String, value: String, valueColor: Color = tl.text) {
+fun InfoRow(label: String, value: String, valueColor: Color = tl.text) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -232,4 +237,40 @@ private fun InfoRow(label: String, value: String, valueColor: Color = tl.text) {
             textAlign = TextAlign.End, modifier = Modifier.weight(1f),
         )
     }
+}
+
+/** "Ping": a round trip to the peer, one row each for the time, the hops each way, the route and signal. */
+@Composable
+private fun PingSection(peerId: String) {
+    val scope = rememberCoroutineScope()
+    var pinging by remember(peerId) { mutableStateOf(false) }
+    var rows by remember(peerId) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    SectionHeader("Ping")
+    GroupCard {
+        rows.forEach { (label, value) ->
+            InfoRow(label, value)
+            RowDivider(16.dp)
+        }
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(enabled = !pinging) {
+                    pinging = true
+                    scope.launch {
+                        rows = withContext(Dispatchers.IO) { NodeRepository.ping(peerId) }
+                        pinging = false
+                    }
+                }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (pinging) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = tl.secondary)
+                Spacer(Modifier.width(8.dp))
+                Text("Pinging…", color = tl.secondary, fontSize = 15.sp)
+            } else {
+                Text(if (rows.isEmpty()) "Ping" else "Ping again", color = tl.accent, fontSize = 15.sp)
+            }
+        }
+    }
+    SectionFooter("Sends an encrypted ping and times the answer.")
 }

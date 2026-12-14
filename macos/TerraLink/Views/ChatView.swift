@@ -16,6 +16,14 @@ struct ChatView: View {
     /// "Share my location" (Emergency Channel): the fix waits above the field until Send.
     @State private var share: LocationShare = .idle
     @State private var locating: Task<Void, Never>?
+    /// Voice messages (direct and group chats): the recorder, and a short note under the list.
+    @StateObject private var recorder = VoiceRecorder()
+    @State private var voiceHint: String?
+    /// The message whose Message Info sheet is open, and those awaiting a confirmation.
+    @State private var infoFor: MessageRef?
+    @State private var deleting: ChatMessage?
+    @State private var cancelling: ChatMessage?
+    @State private var confirmDeleteChat = false
 
     private var messages: [ChatMessage] { model.messages[channel.key] ?? [] }
 
@@ -58,11 +66,27 @@ struct ChatView: View {
                 Divider()
                 LocationChip(share: share, onClear: clearShare)
             }
+            if let hint = voiceHint {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.slash").foregroundColor(.secondary)
+                    Text(hint)
+                    Spacer()
+                }
+                .font(.callout)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+            }
             Divider()
             if readOnly {
                 Text("You're no longer in this group")
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, minHeight: bottomBarHeight)
+            } else if recorder.isRecording {
+                RecordingBar(recorder: recorder, tint: .accentColor, onCancel: { recorder.cancel() }, onSend: finishRecording)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: bottomBarHeight)
             } else {
                 Composer(
                     text: $draft,
@@ -71,13 +95,22 @@ struct ChatView: View {
                     onSend: send,
                     canSendEmpty: share.location != nil,
                     onLocation: channel == .emergency ? shareLocation : nil,
-                    locationBusy: share == .locating
+                    locationBusy: share == .locating,
+                    onMic: channel == .emergency ? nil : startRecording,
+                    micHelp: model.call != nil ? "You can't record a voice message during a call" : nil
                 )
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(minHeight: bottomBarHeight)
             }
         }
+        // A recording belongs to the conversation it was started in, and stops for a call.
+        .onChange(of: channel) { _ in
+            recorder.cancel()
+            voiceHint = nil
+        }
+        .onChange(of: model.call != nil) { inCall in if inCall { recorder.cancel() } }
+        .onDisappear { recorder.cancel() }
     }
 
     private var placeholder: String {
@@ -108,10 +141,25 @@ struct ChatView: View {
                             if let record = msg.call {
                                 CallNotice(message: msg, record: record, peerName: peerName,
                                            highlighted: highlighted == msg.messageId)
+                                    .contextMenu {
+                                        Button { infoFor = MessageRef(id: msg.messageId) } label: {
+                                            Label("Info", systemImage: "info.circle")
+                                        }
+                                        Button(role: .destructive) { deleting = msg } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
+                                    }
                             } else {
                                 MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
                                               highlighted: highlighted == msg.messageId,
-                                              showStatus: msg.groupId == nil)
+                                              showStatus: msg.groupId == nil,
+                                              onAction: { action in
+                                                  switch action {
+                                                  case .info: infoFor = MessageRef(id: msg.messageId)
+                                                  case .delete: deleting = msg
+                                                  case .cancelSending: cancelling = msg
+                                                  }
+                                              })
                             }
                         }
                         .id(msg.messageId)
@@ -132,6 +180,24 @@ struct ChatView: View {
                 }
             }
         }
+        .background(EmptyView().sheet(item: $infoFor) { ref in
+            MessageInfoView(messageId: ref.id).environmentObject(model)
+        })
+        .alert("Delete this message?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+               presenting: deleting) { m in
+            Button("Delete", role: .destructive) { model.delete(m) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("It's removed from this device only.")
+        }
+        .background(EmptyView().alert("Cancel sending?",
+                                      isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
+                                      presenting: cancelling) { m in
+            Button("Cancel Sending", role: .destructive) { model.delete(m) }
+            Button("Keep", role: .cancel) {}
+        } message: { _ in
+            Text("If it's already in a mailbox on another device, it may still arrive.")
+        })
     }
 
     /// Scrolls to a search result and highlights it for a moment.
@@ -206,7 +272,9 @@ struct ChatView: View {
             case .peer(let id):
                 Button { showInfo = true } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "person.crop.circle.fill").font(.title2).foregroundColor(.accentColor)
+                        ProfileAvatar(avatar: model.avatar(of: id), size: 24) {
+                            Image(systemName: "person.crop.circle.fill").font(.title2).foregroundColor(.accentColor)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(model.peerName(id)).font(.headline)
@@ -257,9 +325,37 @@ struct ChatView: View {
                 .keyboardShortcut("f", modifiers: .command)
                 .help("Search messages (⌘F)")
             }
+            chatMenu
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
+    }
+
+    /// "Delete chat" (with a confirmation) for every kind of conversation.
+    private var chatMenu: some View {
+        Menu {
+            Button(role: .destructive) { confirmDeleteChat = true } label: {
+                Label("Delete chat…", systemImage: "trash")
+            }
+            .disabled(messages.isEmpty && model.hasEarlier[channel.key] != true)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More")
+        .alert(channel == .emergency ? "Delete the Emergency Channel history?" : "Delete this chat?",
+               isPresented: $confirmDeleteChat) {
+            Button("Delete", role: .destructive) { model.deleteChat(channel) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            switch channel {
+            case .emergency: Text("Every broadcast is removed from this device only.")
+            case .group: Text("The group's messages are removed from this device only. You stay in the group.")
+            case .peer: Text("All messages and calls in this chat are removed from this device only.")
+            }
+        }
     }
 
     @ViewBuilder
@@ -313,6 +409,45 @@ struct ChatView: View {
         model.send(draft, location: location)
         draft = ""
         clearShare()
+    }
+
+    private func startRecording() {
+        guard model.call == nil else {
+            showVoiceHint("You can't record a voice message during a call.")
+            return
+        }
+        guard !recorder.isRecording else { return }
+        let target = channel
+        let model = self.model
+        let recorder = self.recorder
+        model.withMicrophone(purpose: "voice messages") {
+            // The conversation may have changed, or a call started, while macOS asked.
+            guard model.selection == target, model.call == nil else { return }
+            model.player.stop()
+            recorder.onLimit = { pcm in model.sendVoice(pcm, to: target) }
+            do {
+                try recorder.start()
+                voiceHint = nil
+            } catch {
+                model.lastError = "Can't record: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func finishRecording() {
+        let pcm = recorder.stop()
+        guard Double(pcm.count) >= VoiceClip.minSeconds * Double(VoiceClip.sampleRate) else {
+            showVoiceHint("Too short to send. Record for at least half a second.")
+            return
+        }
+        model.sendVoice(pcm, to: channel)
+    }
+
+    private func showVoiceHint(_ text: String) {
+        voiceHint = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if voiceHint == text { voiceHint = nil }
+        }
     }
 
     private func shareLocation() {
@@ -485,6 +620,10 @@ struct MessageBubble: View {
     var highlighted = false
     /// Delivery marks; group messages have none (they are flooded without confirmations).
     var showStatus = true
+    /// Info, Delete and Cancel sending in the context menu, when set.
+    var onAction: ((MessageAction) -> Void)?
+
+    enum MessageAction { case info, delete, cancelSending }
 
     static let timeFormat: DateFormatter = {
         let f = DateFormatter()
@@ -519,9 +658,13 @@ struct MessageBubble: View {
             let located = splitLocation(text: message.text)
             let linked = MessageLinks.detect(located.body)
             VStack(alignment: .leading, spacing: 6) {
-                if !located.body.isEmpty { bubbleText(linked, plain: located.body) }
-                if let loc = located.location {
-                    LocationCard(location: loc, label: message.isOutgoing ? "My location" : message.senderName)
+                if let voice = message.voice {
+                    VoiceClipView(player: model.player, messageId: message.messageId, voice: voice)
+                } else {
+                    if !located.body.isEmpty { bubbleText(linked, plain: located.body) }
+                    if let loc = located.location {
+                        LocationCard(location: loc, label: message.isOutgoing ? "My location" : message.senderName)
+                    }
                 }
             }
                 .padding(.horizontal, 11)
@@ -540,18 +683,30 @@ struct MessageBubble: View {
                             Label("Retry", systemImage: "arrow.clockwise")
                         }
                     }
-                    Button {
-                        MessageLinks.copy(message.text)
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                    }
-                    // One entry per link (up to 3), e.g. "Copy Phone Number (+60 12-345 6789)".
-                    ForEach(linked.links.prefix(3), id: \.url) { link in
+                    // A voice message has no text to copy.
+                    if message.voice == nil {
                         Button {
-                            MessageLinks.copy(link.value)
+                            MessageLinks.copy(message.text)
                         } label: {
-                            Label("\(link.kind.copyLabel) (\(link.value))", systemImage: link.kind.symbol)
+                            Label("Copy", systemImage: "doc.on.doc")
                         }
+                        // One entry per link (up to 3), e.g. "Copy Phone Number (+60 12-345 6789)".
+                        ForEach(linked.links.prefix(3), id: \.url) { link in
+                            Button {
+                                MessageLinks.copy(link.value)
+                            } label: {
+                                Label("\(link.kind.copyLabel) (\(link.value))", systemImage: link.kind.symbol)
+                            }
+                        }
+                    }
+                    if let onAction {
+                        Divider()
+                        Button { onAction(.info) } label: { Label("Info", systemImage: "info.circle") }
+                        // Still waiting to go out (queued, or kept in a mailbox for the recipient).
+                        if message.isOutgoing && (message.status == .pending || message.status == .held) {
+                            Button { onAction(.cancelSending) } label: { Label("Cancel sending", systemImage: "xmark.circle") }
+                        }
+                        Button(role: .destructive) { onAction(.delete) } label: { Label("Delete", systemImage: "trash") }
                     }
                 }
         }
@@ -637,6 +792,10 @@ struct StatusMark: View {
             Slashes(count: 3, color: .accentColor).help("Read").accessibilityLabel("Read")
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red).help("Not delivered")
+        case .held:
+            Image(systemName: "tray.and.arrow.down")
+                .help("In a mailbox — another device keeps it until the recipient is back")
+                .accessibilityLabel("In a mailbox")
         }
     }
 }
@@ -682,6 +841,10 @@ struct Composer: View {
     /// Shows the "Share my location" pin when set.
     var onLocation: (() -> Void)?
     var locationBusy = false
+    /// Records a voice message: shown instead of Send while there is nothing to send.
+    var onMic: (() -> Void)?
+    /// Why recording isn't possible right now (disables the mic).
+    var micHelp: String?
     @State private var editorHeight: CGFloat = 17
 
     private var canSend: Bool { canSendEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -711,17 +874,31 @@ struct Composer: View {
                     .frame(height: editorHeight)
             }
             .padding(.vertical, (bottomBarHeight - 16 - 17) / 2)
-            Button(action: onSend) {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 24))
-                    .foregroundColor(canSend ? tint : Color.secondary.opacity(0.35))
-                    // One-line-tall slot: centred when the box is one line, then stays on the last line.
-                    .frame(width: 28, height: bottomBarHeight - 16)
-                    .contentShape(Rectangle())
+            if let onMic, !canSend {
+                Button(action: onMic) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 17))
+                        .foregroundColor(micHelp == nil ? tint : Color.secondary.opacity(0.35))
+                        .frame(width: 28, height: bottomBarHeight - 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(micHelp != nil)
+                .help(micHelp ?? "Record a voice message")
+                .accessibilityLabel("Record a voice message")
+            } else {
+                Button(action: onSend) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 24))
+                        .foregroundColor(canSend ? tint : Color.secondary.opacity(0.35))
+                        // One-line-tall slot: centred when the box is one line, then stays on the last line.
+                        .frame(width: 28, height: bottomBarHeight - 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .help("Send (Return) · new line (Shift-Return)")
             }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
-            .help("Send (Return) · new line (Shift-Return)")
         }
         .padding(.leading, onLocation == nil ? 12 : 6)
         .padding(.trailing, 5)

@@ -9,6 +9,8 @@ struct PeerInfoView: View {
     @State private var details: PeerDetails?
     @State private var now = Date()
     @State private var confirmBlock = false
+    @State private var pinging = false
+    @State private var pingRows: [(String, String)] = []
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var peer: PeerInfo? { model.peers[peerId] }
@@ -53,7 +55,9 @@ struct PeerInfoView: View {
 
     private var header: some View {
         VStack(spacing: 6) {
-            Image(systemName: "person.crop.circle.fill").font(.system(size: 64)).foregroundColor(.accentColor)
+            ProfileAvatar(avatar: model.avatar(of: peerId), size: 60) {
+                Image(systemName: "person.crop.circle.fill").font(.system(size: 64)).foregroundColor(.accentColor)
+            }
             HStack(spacing: 6) {
                 Text(model.peerName(peerId)).font(.title2.weight(.semibold)).lineLimit(1)
                 if details?.verified == true {
@@ -99,11 +103,38 @@ struct PeerInfoView: View {
             InfoRow("Route", p.status.routeLabel)
             InfoRow("Route quality", p.status.routeQuality)
             InfoRow("Their network", p.networkMode.isEmpty ? "Unknown" : p.networkMode)
-            InfoRow("Latency", details?.rttMs.map { "~\(Int($0.rounded())) ms" } ?? "— (send a message)")
+            InfoRow("Latency", details?.rttMs.map { "~\(Int($0.rounded())) ms" } ?? "— (send a message or ping)")
             InfoRow("Relay reach", p.reachablePeers == 0 ? "—" : "\(p.directNeighbors) direct · reaches \(p.reachablePeers)")
             InfoRow("Beacon", p.status.beaconLabel)
             InfoRow("Last seen", PeerTelemetry.relativeTime(p.lastSeenEpoch, now: now))
             InfoRow("Nearby since", PeerTelemetry.relativeTime(p.firstSeenEpoch, now: now))
+        }
+        pingSection
+    }
+
+    /// Ping: a round trip through the mesh, with how it went there and back.
+    private var pingSection: some View {
+        InfoSection("Ping", footer: "Sends an encrypted ping and times the answer.") {
+            ForEach(pingRows, id: \.0) { r in InfoRow(r.0, r.1) }
+            HStack(spacing: 8) {
+                if pinging {
+                    ProgressView().controlSize(.small)
+                    Text("Pinging…").foregroundColor(.secondary)
+                } else {
+                    Button(pingRows.isEmpty ? "Ping" : "Ping Again") {
+                        pinging = true
+                        model.ping(peerId) { rows in
+                            pinging = false
+                            pingRows = rows
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(.accentColor)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
@@ -204,7 +235,11 @@ struct InfoSection<Content: View>: View {
             if !title.isEmpty {
                 Text(title.uppercased()).font(.caption).foregroundColor(.secondary).padding(.leading, 12)
             }
+            // Rows draw a divider under themselves; the last one's is cut off so it doesn't
+            // double the card's bottom edge.
             VStack(spacing: 0) { content }
+                .padding(.bottom, -1)
+                .clipped()
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
             if let footer {
@@ -216,7 +251,7 @@ struct InfoSection<Content: View>: View {
     }
 }
 
-private struct InfoRow: View {
+struct InfoRow: View {
     let label: String
     let value: String
     var color: Color = .secondary

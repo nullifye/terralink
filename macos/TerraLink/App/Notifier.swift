@@ -43,7 +43,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content.body = groupName != nil ? "Missed group \(kind) call from \(m.senderName)" : "Missed \(kind) call"
         } else {
             // The location line shows as "📍 Location"; the message itself keeps the coordinates.
-            let text = locationPreview(text: m.text)
+            // A voice message shows as "Voice message (0:12)".
+            let text = messagePreview(m)
             content.body = groupName != nil ? "\(m.senderName): \(text)" : text
         }
         content.sound = .default

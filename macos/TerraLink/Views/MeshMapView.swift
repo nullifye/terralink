@@ -327,7 +327,12 @@ private struct MeshPeerNode: View {
             Circle()
                 .fill(Color(nsColor: .controlBackgroundColor))
                 .overlay(Circle().stroke(MeshLayout.color(peer), lineWidth: 2.5))
-                .overlay(Text(MeshLayout.initials(peer.displayName)).font(.system(size: 15, weight: .bold)))
+                .overlay(
+                    // A profile icon inside the route ring, or the initials.
+                    ProfileAvatar(avatar: peer.avatar, size: r * 2 - 7) {
+                        Text(MeshLayout.initials(peer.displayName)).font(.system(size: 15, weight: .bold))
+                    }
+                )
                 .frame(width: r * 2, height: r * 2)
                 .overlay(alignment: .topTrailing) {
                     UnreadBadge(count: unread, color: .red).offset(x: 8, y: -4)

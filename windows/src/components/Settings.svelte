@@ -3,7 +3,9 @@
   import { app, beaconLabel, type BeaconMode } from '../lib/app.svelte'
   import { call } from '../lib/api'
   import { releaseOf, statusText, updater } from '../lib/updater.svelte'
+  import { AVATAR_COLORS, AVATAR_ICONS, avatarParts, avatarValue } from '../lib/avatars'
   import Icon, { type IconName } from './Icon.svelte'
+  import ProfileAvatar from './ProfileAvatar.svelte'
   import ToggleSwitch from './ToggleSwitch.svelte'
 
   let name = $state(app.displayName)
@@ -21,11 +23,28 @@
   const network = $derived([app.connectivity.mode, app.connectivity.address].filter(Boolean).join(' · '))
   const modes: BeaconMode[] = ['emergency', 'eco']
 
-  // Radio and pinned-site status come from the core; refresh them while this page shows.
+  // Radio, pinned-site and mailbox status come from the core; refresh them while this page shows.
   $effect(() => {
-    app.refreshLongRange()
-    const t = setInterval(() => app.refreshLongRange(), 2000)
+    const refresh = () => {
+      app.refreshLongRange()
+      app.refreshMailbox()
+    }
+    refresh()
+    const t = setInterval(refresh, 2000)
     return () => clearInterval(t)
+  })
+
+  // ---- Profile icon ----
+  const picked = $derived(avatarParts(app.avatar))
+  const choose = (icon: number, color: number) => app.setAvatar(avatarValue(icon, color))
+
+  // ---- Mailbox ----
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+  const mailboxLine = $derived.by(() => {
+    const m = app.mailbox
+    if (!m?.enabled || m.messages === 0) return ''
+    const kb = Math.max(1, Math.round(m.bytes / 1024))
+    return `Holding ${plural(m.messages, 'message', 'messages')} for ${plural(m.recipients, 'person', 'people')} (${kb.toLocaleString()} KB)`
   })
 
   const radio = $derived(app.radios[0])
@@ -74,6 +93,39 @@
   {/snippet}
   {@render card('person', 'Display name', 'Nearby devices see the new name within a few seconds.', nameControl)}
 
+  <div class="card group">
+    <div class="setting flat">
+      <span class="lead">
+        <ProfileAvatar value={app.avatar} size={24}><Icon name="person" size={20} /></ProfileAvatar>
+      </span>
+      <div class="text">
+        <div>Profile icon</div>
+        <div class="caption secondary">Nearby devices show it next to your name (TerraLink 0.8.0 or later).</div>
+      </div>
+      <div class="control">
+        <button class="btn" disabled={!app.running || !app.avatar} onclick={() => app.setAvatar(0)}>None</button>
+      </div>
+    </div>
+    <div class="picker">
+      <div class="icons" role="radiogroup" aria-label="Icon">
+        {#each AVATAR_ICONS as ic, i}
+          {@const on = picked?.icon === i}
+          <button class="pick" class:on role="radio" aria-checked={on} aria-label={ic.label} title={ic.label} disabled={!app.running}
+            style={on ? `background:${AVATAR_COLORS[picked!.color].color}` : ''} onclick={() => choose(i, picked?.color ?? 0)}>
+            <Icon name={ic.icon} size={18} />
+          </button>
+        {/each}
+      </div>
+      <div class="swatches" role="radiogroup" aria-label="Colour">
+        {#each AVATAR_COLORS as c, i}
+          {@const on = picked?.color === i}
+          <button class="swatch" class:on role="radio" aria-checked={on} aria-label={c.label} title={c.label} disabled={!app.running}
+            style="background:{c.color}" onclick={() => choose(picked?.icon ?? 0, i)}></button>
+        {/each}
+      </div>
+    </div>
+  </div>
+
   {#snippet idControl()}
     <span class="mono selectable caption ellipsis id">{app.identity?.peerId ?? '—'}</span>
     <button class="btn subtle icon-btn" title="Copy" disabled={!app.identity} onclick={() => navigator.clipboard.writeText(app.identity?.peerId ?? '')}>
@@ -103,6 +155,24 @@
   {@render card('check', 'Read receipts',
     'Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.',
     receiptsControl)}
+
+  <div class="card group">
+    <div class="setting flat">
+      <span class="lead"><Icon name="mailbox" size={20} /></span>
+      <div class="text">
+        <div>Hold messages for others</div>
+        <div class="caption secondary">
+          When this device can reach someone whose messages are waiting for a person who is away, it keeps those
+          messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It can't read them.
+        </div>
+        {#if mailboxLine}<div class="caption usage">{mailboxLine}</div>{/if}
+      </div>
+      <div class="control">
+        <ToggleSwitch checked={app.mailbox?.enabled ?? true} disabled={!app.running || !app.mailbox} showState
+          label="Hold messages for others" onchange={(v) => app.setMailboxEnabled(v)} />
+      </div>
+    </div>
+  </div>
 
   <h2 class="body-strong">Network</h2>
   {#snippet netControl()}<span class="secondary selectable">{network}</span>{/snippet}
@@ -235,4 +305,38 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .id { max-width: 260px; }
   .icon-btn { padding: 6px; }
+  .usage { margin-top: 4px; color: var(--text); }
+  .picker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 16px 32px;
+    padding: 12px 16px 16px 56px;
+    border-top: 1px solid var(--divider);
+  }
+  .icons { display: grid; grid-template-columns: repeat(8, 36px); gap: 6px; }
+  .pick {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 1px solid var(--control-stroke);
+    border-radius: 50%;
+    background: var(--control);
+    color: var(--text);
+  }
+  .pick:hover:not(:disabled):not(.on) { background: var(--control-hover); }
+  .pick.on { border-color: transparent; color: #fff; box-shadow: 0 0 0 2px var(--solid-bg), 0 0 0 4px var(--text); }
+  .swatches { display: grid; grid-template-columns: repeat(5, 28px); gap: 8px; }
+  .swatch {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+  }
+  .swatch.on { box-shadow: 0 0 0 2px var(--solid-bg), 0 0 0 4px var(--text); }
+  .pick:disabled, .swatch:disabled { opacity: 0.45; }
+  .pick:focus-visible, .swatch:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 </style>

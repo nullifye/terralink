@@ -7,6 +7,7 @@
   import HopBadge from './HopBadge.svelte'
   import Icon from './Icon.svelte'
   import MenuFlyout from './MenuFlyout.svelte'
+  import ProfileAvatar from './ProfileAvatar.svelte'
   import RouteIcon from './RouteIcon.svelte'
   import SignalBars from './SignalBars.svelte'
   import Sound from './Sound.svelte'
@@ -25,7 +26,12 @@
   }
 </script>
 
-<div class="row-icon"><RouteIcon route={peer.status.route} /></div>
+<div class="row-icon">
+  <ProfileAvatar value={peer.avatar} size={28}>
+    <RouteIcon route={peer.status.route} />
+  </ProfileAvatar>
+  {#if peer.avatar}<span class="route-badge"><RouteIcon route={peer.status.route} size={12} /></span>{/if}
+</div>
 <div class="text">
   <div class="line">
     <span class="name body-strong">{peer.displayName}</span>
@@ -57,7 +63,19 @@
 {/if}
 
 <style>
-  .row-icon { width: 20px; display: flex; justify-content: center; }
+  .row-icon { position: relative; min-width: 20px; display: flex; justify-content: center; }
+  /* With a profile icon, the route shows as a small badge on its corner. */
+  .route-badge {
+    position: absolute;
+    right: -4px;
+    bottom: -3px;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--solid-bg);
+  }
   .text { flex: 1; min-width: 0; }
   .line { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

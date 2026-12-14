@@ -1,7 +1,7 @@
 // TerraLink for Windows: a Tauri shell around the shared Rust core. The core does the mesh,
-// crypto, storage and calls; this crate supplies the window, call audio, system status
-// (network, battery, sound), notifications, location, the Bluetooth beacon, LoRa radios and
-// updates. It also runs on macOS for development, where the Windows-only services are stubs.
+// crypto, storage and calls; this crate supplies the window, call audio and voice-message
+// recording, system status (network, battery, sound), notifications, location, the Bluetooth
+// beacon, LoRa radios and updates. It also runs on macOS for development, where the Windows-only services are stubs.
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod audio;
@@ -16,6 +16,7 @@ mod setup;
 mod system;
 mod toast;
 mod updater;
+mod voice;
 
 use std::sync::Mutex;
 use tauri::{
@@ -126,6 +127,20 @@ fn main() {
             commands::set_ptt,
             commands::set_muted,
             commands::call_stats,
+            commands::voice_start,
+            commands::voice_cancel,
+            commands::voice_send,
+            commands::voice_clip,
+            commands::delete_message,
+            commands::delete_conversation,
+            commands::delete_group_history,
+            commands::delete_emergency_history,
+            commands::message_info,
+            commands::ping_peer,
+            commands::mailbox_usage,
+            commands::set_mailbox_enabled,
+            commands::avatar,
+            commands::set_avatar,
             commands::relative_time,
             commands::location_from_you,
             commands::current_location,
@@ -168,6 +183,7 @@ fn main() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             app.state::<AppState>().audio.lock().unwrap().stop();
+            voice::cancel();
             ble::stop();
             lora::stop();
             terralink_core::stop_node();

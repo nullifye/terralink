@@ -1,7 +1,7 @@
 // A stand-in for the Rust shell when the UI runs in a browser: sample peers, messages and calls,
 // enough to preview every screen. Not part of the Windows app's behaviour.
 
-import type { CallMode, GroupInfo, KnownPeer, LoraState, Message, PeerInfo, PeerStatus, PinnedSite, Release } from './types'
+import type { CallMode, GroupInfo, KnownPeer, LoraState, MailboxUsage, Message, PeerInfo, PeerStatus, PinnedSite, Release } from './types'
 import { EMERGENCY } from './types'
 
 type Handler = (payload: any) => void
@@ -35,13 +35,13 @@ function peer(p: Partial<PeerInfo>): PeerInfo {
     linkKind: 'ip', slowRoute: false, lastSeenEpoch: now(), firstSeenEpoch: now() - 3600, deviceBrand: '',
     deviceModel: '', osVersion: '', appVersion: '0.5.4', rssiDbm: -58, estimatedMeters: 4, batteryPercent: 255,
     batteryCharging: false, beaconIntervalSecs: 5, networkMode: 'Local LAN', directNeighbors: 2, reachablePeers: 4,
-    soundMode: 'sound', volumePercent: 70, signalBars: 3, status: status({}), ...p,
+    soundMode: 'sound', volumePercent: 70, signalBars: 3, status: status({}), avatar: 0, ...p,
   }
 }
 
 const peers: PeerInfo[] = [
   peer({
-    peerId: 'b81e4f0c9a2d47e6b1c3d5f7a9e0c2b4', displayName: 'Aina’s Pixel', ipAddress: '192.168.1.23',
+    peerId: 'b81e4f0c9a2d47e6b1c3d5f7a9e0c2b4', displayName: 'Aina’s Pixel', ipAddress: '192.168.1.23', avatar: 1 + 4 * 16 + 2,
     deviceBrand: 'Google', deviceModel: 'Pixel 8', osVersion: 'Android 16', batteryPercent: 62,
     status: status({
       subtitle: 'Google Pixel 8 · Android 16 · ~4 m', chatDetail: 'Pixel 8 (Android 16) · ~4 m (-58 dBm)',
@@ -59,7 +59,7 @@ const peers: PeerInfo[] = [
     }),
   }),
   peer({
-    peerId: 'd9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4', displayName: 'Siti', hopCount: 2, linkKind: 'relayed', signalBars: 2,
+    peerId: 'd9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4', displayName: 'Siti', hopCount: 2, avatar: 1 + 12 * 16 + 5, linkKind: 'relayed', signalBars: 2,
     status: status({
       route: 'mesh', isDirect: false, canCall: true, callHint: 'Call', subtitle: '2 hops via Aina’s Pixel',
       chatDetail: '2 hops away', routeLabel: 'Via mesh · 2 hops · calls work', routeQuality: 'Fair · 2 hops', distanceLabel: '2 hops · out of direct range',
@@ -80,25 +80,25 @@ const known: KnownPeer[] = [
     peerId: peers[0].peerId, displayName: peers[0].displayName, lastIp: '192.168.1.23', lastPort: 45001,
     firstSeenEpoch: now() - 86400 * 3, lastSeenEpoch: now(), connectionCount: 5, isTrusted: true,
     isBlocked: false, hasRequest: false, batteryPercent: 62, batteryCharging: false, soundMode: 'sound',
-    volumePercent: 70, lastSeenLabel: 'just now',
+    volumePercent: 70, avatar: 0, lastSeenLabel: 'just now',
   },
   {
     peerId: peers[2].peerId, displayName: 'Siti', lastIp: '', lastPort: 0,
     firstSeenEpoch: now() - 86400, lastSeenEpoch: now(), connectionCount: 2, isTrusted: true,
     isBlocked: false, hasRequest: false, batteryPercent: 255, batteryCharging: false, soundMode: 'sound',
-    volumePercent: 70, lastSeenLabel: 'just now',
+    volumePercent: 70, avatar: 0, lastSeenLabel: 'just now',
   },
   {
     peerId: 'f0e1d2c3b4a5968778695a4b3c2d1e0f', displayName: 'Zul', lastIp: '192.168.1.40', lastPort: 45001,
     firstSeenEpoch: now() - 86400 * 9, lastSeenEpoch: now() - 3 * 3600, connectionCount: 6, isTrusted: true,
     isBlocked: false, hasRequest: false, batteryPercent: 81, batteryCharging: true, soundMode: 'sound',
-    volumePercent: 60, lastSeenLabel: '3 h ago',
+    volumePercent: 60, avatar: 1 + 7 * 16 + 4, lastSeenLabel: '3 h ago',
   },
   {
     peerId: '0a1b2c3d4e5f60718293a4b5c6d7e8f9', displayName: 'Unknown Phone', lastIp: '192.168.1.77', lastPort: 45001,
     firstSeenEpoch: now() - 7200, lastSeenEpoch: now() - 1800, connectionCount: 1, isTrusted: false,
     isBlocked: false, hasRequest: true, batteryPercent: 255, batteryCharging: false, soundMode: 'unknown',
-    volumePercent: 255, lastSeenLabel: '30 min ago',
+    volumePercent: 255, avatar: 0, lastSeenLabel: '30 min ago',
   },
 ]
 
@@ -106,7 +106,7 @@ function msg(m: Partial<Message>): Message {
   return {
     messageId: crypto.randomUUID(), senderId: me.peerId, senderName: me.displayName, recipientId: null, text: '',
     timestampEpoch: now(), hops: 0, isOutgoing: true, status: 'sent', call: null, isRequest: false, groupId: null,
-    body: '', location: null, ...m,
+    body: '', location: null, voice: null, ...m,
   }
 }
 
@@ -125,7 +125,9 @@ const history: Record<string, Message[]> = {
     msg({ recipientId: aina.peerId, timestampEpoch: now() - 4000, body: '', status: 'read', call: { mode: 'fullDuplex', outcome: 'completed', durationSecs: 184 } }),
     msg({ senderId: aina.peerId, senderName: aina.displayName, recipientId: me.peerId, isOutgoing: false, status: 'delivered', hops: 1, timestampEpoch: now() - 600, body: 'Bring the radio when you come. https://meshtastic.org has the channel settings.' }),
     msg({ recipientId: aina.peerId, timestampEpoch: now() - 420, body: 'Will do. Leaving in 10 minutes.', status: 'delivered' }),
-    msg({ recipientId: aina.peerId, timestampEpoch: now() - 60, body: 'Is the road by the river open?', status: 'sent' }),
+    msg({ recipientId: aina.peerId, timestampEpoch: now() - 60, body: 'Is the road by the river open?', status: 'held' }),
+    msg({ senderId: aina.peerId, senderName: aina.displayName, recipientId: me.peerId, isOutgoing: false, status: 'delivered', hops: 1, timestampEpoch: now() - 30,
+      voice: { durationMs: 12_400, waveform: Array.from({ length: 40 }, (_, i) => Math.round(128 + 110 * Math.sin(i / 2.3) * Math.cos(i / 7))) } }),
   ],
 }
 
@@ -190,6 +192,31 @@ function diagnostics() {
 }
 
 const key = (id: string | null) => id ?? EMERGENCY
+let avatar = 0
+let mailbox: MailboxUsage = { enabled: true, messages: 3, recipients: 2, bytes: 14_336 }
+let recordingSince = 0
+const voiceDurations = new Map<string, number>()
+
+/** A 16 kHz mono WAV: a soft tone that wavers, as long as the clip. */
+function wav(ms: number): ArrayBuffer {
+  const n = Math.round((ms / 1000) * 16000)
+  const buf = new ArrayBuffer(44 + n * 2)
+  const v = new DataView(buf)
+  const text = (o: number, t: string) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)))
+  text(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); text(8, 'WAVEfmt ')
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true)
+  text(36, 'data'); v.setUint32(40, n * 2, true)
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(4000 * Math.sin(i / 16) * Math.abs(Math.sin(i / 4000))), true)
+  return buf
+}
+
+function removeMessage(id: string) {
+  for (const list of Object.values(history)) {
+    const i = list.findIndex((m) => m.messageId === id)
+    if (i >= 0) list.splice(i, 1)
+  }
+}
 let call: { peerId: string; mode: CallMode; since: number; groupId: string | null } | null = null
 let participants: string[] = []
 
@@ -234,6 +261,68 @@ export function invoke(cmd: string, a: any): unknown {
       }
       return m.messageId
     }
+    case 'voice_start':
+      recordingSince = Date.now()
+      setTimeout(() => recordingSince && Date.now() - recordingSince >= 60_000 && emit('voice-limit', null), 60_000)
+      return null
+    case 'voice_cancel':
+      recordingSince = 0
+      return null
+    case 'voice_send': {
+      const ms = Math.min(60_000, Date.now() - recordingSince)
+      recordingSince = 0
+      if (ms < 500) return null
+      const waveform = Array.from({ length: 40 }, () => Math.round(40 + Math.random() * 215))
+      const m = msg({ recipientId: a.groupId ? null : a.peerId, groupId: a.groupId, voice: { durationMs: ms, waveform }, status: a.groupId ? 'sent' : 'pending' })
+      voiceDurations.set(m.messageId, ms)
+      ;(history[a.groupId ?? key(a.peerId)] ??= []).push(m)
+      setTimeout(() => emit('message', m), 50)
+      if (!a.groupId) setTimeout(() => emit('status', { messageId: m.messageId, status: 'delivered' }), 1200)
+      return m.messageId
+    }
+    case 'voice_clip': {
+      const m = Object.values(history).flat().find((x) => x.messageId === a.messageId)
+      return wav(m?.voice?.durationMs ?? voiceDurations.get(a.messageId) ?? 3000)
+    }
+    case 'delete_message':
+      removeMessage(a.messageId)
+      return true
+    case 'delete_conversation':
+    case 'delete_emergency_history':
+      history[key(a?.peerId ?? null)] = []
+      return null
+    case 'delete_group_history':
+      history[a.groupId] = []
+      return null
+    case 'message_info': {
+      const m = Object.values(history).flat().find((x) => x.messageId === a.messageId)
+      if (!m) return null
+      return {
+        messageId: m.messageId, isOutgoing: m.isOutgoing, sentAt: m.timestampEpoch, receivedAt: m.isOutgoing ? null : m.timestampEpoch + 2,
+        deliveredAt: m.isOutgoing && (m.status === 'delivered' || m.status === 'read') ? m.timestampEpoch + 3 : null,
+        readAt: m.status === 'read' ? m.timestampEpoch + 40 : null, hops: m.hops, arrival: m.isOutgoing ? null : 'Wi-Fi, direct',
+        signal: null, attempts: m.isOutgoing ? 1 : 0, fromMailbox: false, mailboxHolders: m.status === 'held' ? 1 : 0,
+      }
+    }
+    case 'ping_peer': {
+      const p = peers.find((x) => x.peerId === a.peerId)
+      return new Promise((resolve, reject) => setTimeout(() => {
+        if (!p) reject('Not reachable')
+        else if (p.slowRoute) resolve({ rttMs: null, hopsThere: 0, hopsBack: 0, route: '', signal: null })
+        else resolve({ rttMs: 18.4 + p.hopCount * 21, hopsThere: p.hopCount, hopsBack: p.hopCount,
+          route: p.hopCount > 1 ? `Wi-Fi via ${peers[0].displayName}` : 'Wi-Fi, direct', signal: p.hopCount > 1 ? null : '−58 dBm' })
+      }, 900))
+    }
+    case 'mailbox_usage':
+      return mailbox
+    case 'set_mailbox_enabled':
+      mailbox = a.enabled ? { ...mailbox, enabled: true } : { enabled: false, messages: 0, recipients: 0, bytes: 0 }
+      return mailbox
+    case 'avatar':
+      return avatar
+    case 'set_avatar':
+      avatar = a.avatar
+      return avatar
     case 'list_groups':
       return groups
     case 'get_group':

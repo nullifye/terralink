@@ -6,6 +6,7 @@
   import { app } from './lib/app.svelte'
   import AddPeer from './components/AddPeer.svelte'
   import BlockConfirm from './components/BlockConfirm.svelte'
+  import Confirm from './components/Confirm.svelte'
   import CallView from './components/CallView.svelte'
   import Chat from './components/Chat.svelte'
   import Diagnostics from './components/Diagnostics.svelte'
@@ -13,6 +14,7 @@
   import InfoBar from './components/InfoBar.svelte'
   import LoraPin from './components/LoraPin.svelte'
   import MeshMap from './components/MeshMap.svelte'
+  import MessageInfo from './components/MessageInfo.svelte'
   import NewGroup from './components/NewGroup.svelte'
   import Onboarding from './components/Onboarding.svelte'
   import PeerInfo from './components/PeerInfo.svelte'
@@ -84,6 +86,8 @@
   {#if app.showNewGroup}<NewGroup />{/if}
   {#if app.infoGroup}<GroupInfo groupId={app.infoGroup} />{/if}
   {#if app.blockCandidate}<BlockConfirm peerId={app.blockCandidate} />{/if}
+  {#if app.infoMessage}<MessageInfo messageId={app.infoMessage} />{/if}
+  {#if app.confirmation}<Confirm confirmation={app.confirmation} />{/if}
   {#if app.showPinSite}<PinSite />{/if}
   {#if app.showDiagnostics}<Diagnostics />{/if}
   {#if app.showSetupCheck}<SetupCheck />{/if}

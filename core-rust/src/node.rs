@@ -12,32 +12,35 @@ use crate::{
         mix_into, AudioPipeline, VoiceEncoder, BLE_BITRATE, BLE_SLOW_BITRATE, FRAME_SAMPLES, MAX_OPUS_BYTES, MAX_STREAMS,
         OPUS_BITRATE,
     },
+    clip::{self, CLIP_PART_BYTES, MAX_CLIP_PARTS, WAVEFORM_BARS},
     crypto::{
-        broadcast_signing_input, group_open, group_seal, group_signing_input, random_bytes, verify_broadcast,
-        verify_group_msg, CryptoEngine, DecryptError, HsStep, Identity, VoiceCipher, TAG_LEN,
+        broadcast_signing_input, digest_hex, group_open, group_seal, group_signing_input, mail_seal, mail_signing_input,
+        random_bytes, verify_broadcast, verify_group_msg, verify_mail, CryptoEngine, DecryptError, HsStep, Identity,
+        VoiceCipher, TAG_LEN,
     },
     groups::{Group, MAX_MEMBERS},
     discovery::{self, now_epoch},
     lora::{self, Priority, RadioEvent},
     mesh::{
-        clean_meta, clean_name, understands_groups, valid_peer_id, BatchedChat, Body, BroadcastMsg, CallSignal, DeviceMeta,
-        DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope, GroupMsg, Hello, PeerStatus, RelayCall,
+        clean_avatar, clean_meta, clean_name, understands_groups, understands_v8, valid_peer_id, BatchedChat, Body,
+        BroadcastMsg, CallSignal, ClipPart, DeviceMeta, DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope,
+        GroupMsg, Hello, MailInner, MailItem, MailOp, PeerStatus, RelayCall,
         RelayedVoice, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
         RELAY_HEADER, RELAY_MAGIC,
     },
-    storage::{MessageStore, OutboxItem},
+    storage::{Arrival, MessageStore, OutboxItem},
     telemetry::safety_number,
     transport::{self, LinkEvent, LinkManager, LinkTarget, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, LocalIdentity,
-    LinkDelegate, LinkKind, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics, PeerInfo, PinnedSite, RadioDelegate, RadioStatus,
-    SavedPeerRecord, SoundMode, TerraLinkError,
+    LinkDelegate, LinkKind, MailboxUsage, MessageInfo, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics,
+    PeerInfo, PingResult, PinnedSite, RadioDelegate, RadioStatus, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     thread::{JoinHandle, ThreadId},
@@ -159,6 +162,45 @@ const SETTING_TRUSTED_ONLY: &str = "trusted_only";
 const SETTING_READ_RECEIPTS: &str = "read_receipts";
 /// Read receipts per message.
 const MAX_RECEIPTS: u32 = 64;
+/// "0" when this device doesn't keep mail for others (on by default).
+const SETTING_MAILBOX: &str = "mailbox";
+/// This device's profile icon (see `PeerStatus::avatar`).
+const SETTING_AVATAR: &str = "avatar";
+/// A message waits this long for its recipient before it goes to other devices' mailboxes.
+const MAIL_AFTER_SECS: u64 = 60;
+/// Mail is kept this long, and a message held in a mailbox stays "held" this long.
+const MAIL_EXPIRY_SECS: u64 = 7 * 24 * 3600;
+/// Devices a message is left with.
+const MAIL_HOLDERS: usize = 2;
+/// Mail handed to the recipient in one go.
+const MAIL_BATCH_BYTES: usize = 48 * 1024;
+/// A holder offers waiting mail to a recipient again after this.
+const MAIL_REOFFER: Duration = Duration::from_secs(60);
+/// A voice message that hasn't fully arrived is dropped after this.
+const CLIP_PARTIAL_TTL: Duration = Duration::from_secs(600);
+/// Voice messages from one sender that may be arriving at once, and their bytes so far.
+const MAX_PARTIAL_CLIPS: usize = 2;
+const MAX_PARTIAL_BYTES: usize = 256 * 1024;
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A voice message arriving in parts.
+struct PartialClip {
+    sender: String,
+    group_id: Option<String>,
+    parts: Vec<Option<Vec<u8>>>,
+    /// From part 0: (sent at, sender name, waveform).
+    meta: Option<(u64, String, Vec<u8>)>,
+    hops: u8,
+    arrival: Arrival,
+    created: Instant,
+    bytes: usize,
+}
+
+/// What a pong tells the pinger: (hops there, hops back, how it came in).
+/// Battery, charging, sound, volume and avatar, as saved for a known peer.
+type KnownStatus = (u8, bool, u8, u8, u16);
+
+type PongReply = (u8, u8, Arrival);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -351,8 +393,8 @@ pub struct Inner {
     clock: Instant,
     /// Last known-peers write per present peer: (when, name, ip, port). Bounds DB writes.
     known_written: Mutex<HashMap<String, (Instant, String, String, u16)>>,
-    /// Battery, charging, sound and volume last written to `known_peers`, per peer.
-    known_status: Mutex<HashMap<String, (u8, bool, u8, u8)>>,
+    /// Battery, charging, sound, volume and avatar last written to `known_peers`, per peer.
+    known_status: Mutex<HashMap<String, KnownStatus>>,
     /// Neighbour addresses whose TCP port refused a connection, and when.
     refused_at: Mutex<HashMap<SocketAddr, Instant>>,
     /// Outcomes of our TCP connections, per neighbour address.
@@ -366,6 +408,18 @@ pub struct Inner {
     radio_tx: mpsc::UnboundedSender<(u32, RadioInput)>,
     lora: Mutex<LoraState>,
     pinned: Mutex<Vec<Pin>>,
+    /// This device's profile icon, sent to 0.8.0+ neighbours in announces.
+    avatar: AtomicU16,
+    /// Keep mail for peers who are away.
+    mailbox_on: AtomicBool,
+    /// How long a recipient must be away before its messages go to a mailbox (tests shorten it).
+    mail_after: AtomicU64,
+    /// Voice messages arriving in parts, by "sender|message id".
+    clips_in: Mutex<HashMap<String, PartialClip>>,
+    /// Pings waiting for their pong: nonce → (peer, reply).
+    pings: Mutex<HashMap<u64, (String, oneshot::Sender<PongReply>)>>,
+    /// When waiting mail was last offered to each recipient.
+    mail_offered: Mutex<HashMap<String, Instant>>,
 }
 
 /// Input from the platform's radio driver, handled in order on the runtime.
@@ -465,6 +519,8 @@ impl Node {
         let (blocked, trusted) = store.load_blocked_and_trusted_sets();
         let trusted_only = store.get_setting(SETTING_TRUSTED_ONLY).as_deref() == Some("1");
         let read_receipts = store.get_setting(SETTING_READ_RECEIPTS).as_deref() != Some("0");
+        let mailbox_on = store.get_setting(SETTING_MAILBOX).as_deref() != Some("0");
+        let avatar = clean_avatar(store.get_setting(SETTING_AVATAR).and_then(|v| v.parse().ok()).unwrap_or(0));
         let guard = AntiSpamGuard::new(blocked, trusted, trusted_only);
         let (interval_tx, _) = watch::channel(config.beacon_interval_secs.clamp(2, 300));
         let (session_events, _) = broadcast::channel(64);
@@ -529,6 +585,12 @@ impl Node {
             radio_tx,
             lora: Mutex::new(LoraState::default()),
             pinned: Mutex::new(pinned),
+            avatar: AtomicU16::new(avatar),
+            mailbox_on: AtomicBool::new(mailbox_on),
+            mail_after: AtomicU64::new(MAIL_AFTER_SECS),
+            clips_in: Mutex::new(HashMap::new()),
+            pings: Mutex::new(HashMap::new()),
+            mail_offered: Mutex::new(HashMap::new()),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -1085,6 +1147,133 @@ impl Node {
     }
 }
 
+impl Node {
+    pub fn send_voice_message(&self, peer_id: &str, pcm: &[i16]) -> Result<ChatMessage, TerraLinkError> {
+        self.inner.send_voice(peer_id, pcm)
+    }
+
+    pub fn send_group_voice_message(&self, group_id: &str, pcm: &[i16]) -> Result<ChatMessage, TerraLinkError> {
+        self.inner.send_group_voice(group_id, pcm)
+    }
+
+    /// A voice message's clip, decoded to 16 kHz mono PCM.
+    pub fn voice_clip(&self, message_id: &str) -> Result<Vec<i16>, TerraLinkError> {
+        let data = self.inner.store.voice_clip(message_id).ok_or(TerraLinkError::InvalidInput)?;
+        clip::decode(&data).ok_or(TerraLinkError::AudioCodecFailure)
+    }
+
+    /// Deletes one message; one still waiting to go out is cancelled with it.
+    pub fn delete_message(&self, message_id: &str) -> bool {
+        self.inner.forget_rtt(&[message_id.to_string()]);
+        self.inner.store.delete_message(message_id)
+    }
+
+    pub fn delete_conversation(&self, peer_id: &str) {
+        let ids = self.inner.store.delete_conversation(peer_id);
+        self.inner.forget_rtt(&ids);
+    }
+
+    pub fn delete_group_history(&self, group_id: &str) {
+        self.inner.store.delete_group_history(group_id);
+    }
+
+    pub fn delete_emergency_history(&self) {
+        self.inner.store.delete_emergency_history();
+    }
+
+    /// Pings `peer_id` and waits for the answer (up to `PING_TIMEOUT` after encryption is set
+    /// up). Must not be called on the core's own thread (from inside a callback).
+    pub fn ping_peer(&self, peer_id: &str) -> Result<PingResult, TerraLinkError> {
+        let on_core = self.control.lock().ok().and_then(|c| c.as_ref().map(|c| c.thread_id)) == Some(std::thread::current().id());
+        if on_core {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        let inner = &self.inner;
+        if inner.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        if !valid_peer_id(peer_id) || peer_id == inner.id {
+            return Err(TerraLinkError::PeerNotFound);
+        }
+        let app = inner.routes.lock().ok().and_then(|r| r.app_of(peer_id).map(str::to_string));
+        match app {
+            None => return Err(TerraLinkError::PeerNotFound),
+            Some(a) if !understands_v8(&a) => return Err(TerraLinkError::PeerNeedsUpdate),
+            _ => {}
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = inner.clone();
+        let peer = peer_id.to_string();
+        inner.rt.spawn(async move {
+            let _ = tx.send(me.ping(&peer).await);
+        });
+        rx.recv_timeout(SLOW_SESSION_TIMEOUT + PING_TIMEOUT + Duration::from_secs(5))
+            .unwrap_or(Err(TerraLinkError::NetworkFailure))
+    }
+
+    pub fn message_info(&self, message_id: &str) -> Option<MessageInfo> {
+        let r = self.inner.store.message_info(message_id)?;
+        let a = &r.arrival;
+        Some(MessageInfo {
+            message_id: message_id.to_string(),
+            is_outgoing: r.is_outgoing,
+            sent_at: r.sent_at,
+            received_at: r.received_at,
+            delivered_at: r.delivered_at,
+            read_at: r.read_at,
+            hops: r.hops,
+            arrival: (!r.is_outgoing && !a.link.is_empty()).then(|| arrival_label(a)),
+            signal: a.rssi.filter(|_| !r.is_outgoing).map(dbm_label),
+            attempts: if r.is_outgoing { r.attempts } else { 0 },
+            from_mailbox: a.from_mailbox,
+            mailbox_holders: r.holders,
+        })
+    }
+
+    /// Turning the mailbox off also drops the mail kept here for others.
+    pub fn set_mailbox_enabled(&self, enabled: bool) {
+        self.inner.mailbox_on.store(enabled, Ordering::Relaxed);
+        self.inner.store.set_setting(SETTING_MAILBOX, if enabled { "1" } else { "0" });
+        if !enabled {
+            self.inner.store.clear_mailbox();
+        }
+    }
+
+    /// Test hook: how long a recipient must be away before its messages go to a mailbox.
+    #[doc(hidden)]
+    pub fn set_mail_delay_secs(&self, secs: u64) {
+        self.inner.mail_after.store(secs, Ordering::Relaxed);
+    }
+
+    pub fn mailbox_usage(&self) -> MailboxUsage {
+        let (messages, recipients, bytes) = self.inner.store.mailbox_usage(now_epoch());
+        MailboxUsage { enabled: self.inner.mailbox_on.load(Ordering::Relaxed), messages, recipients, bytes }
+    }
+
+    pub fn set_avatar(&self, avatar: u16) {
+        let v = clean_avatar(avatar);
+        self.inner.avatar.store(v, Ordering::Relaxed);
+        self.inner.store.set_setting(SETTING_AVATAR, &v.to_string());
+        self.inner.push_status();
+    }
+
+    pub fn avatar(&self) -> u16 {
+        self.inner.avatar.load(Ordering::Relaxed)
+    }
+}
+
+/// "Bluetooth via MBA-RFHN", "Wi-Fi, direct".
+fn arrival_label(a: &Arrival) -> String {
+    match &a.via {
+        Some(v) => format!("{} via {v}", a.link),
+        None => format!("{}, direct", a.link),
+    }
+}
+
+fn dbm_label(rssi: i16) -> String {
+    format!("{} dBm", rssi).replacen('-', "\u{2212}", 1)
+}
+
 impl Drop for Node {
     fn drop(&mut self) {
         self.stop();
@@ -1133,6 +1322,8 @@ impl Inner {
             reach,
             sound: self.sound.load(Ordering::Relaxed),
             volume: self.volume.load(Ordering::Relaxed),
+            // Sent only to 0.8.0+ neighbours, in announces (see `send_announce_to`).
+            avatar: 0,
         }
     }
 
@@ -1189,6 +1380,10 @@ impl Inner {
         if before != Some(shown) {
             self.store.retry_now(&info.peer_id);
             self.outbox_kick.notify_one();
+            // Mail kept here for it goes at the next outbox run.
+            if let Ok(mut m) = self.mail_offered.lock() {
+                m.remove(&info.peer_id);
+            }
         }
     }
 
@@ -1301,8 +1496,9 @@ impl Inner {
     /// and its battery and ring status whenever they change.
     fn record_known(&self, info: &PeerInfo) {
         self.record_known_sighting(info);
-        let status = (info.battery_percent, info.battery_charging, info.sound_mode.to_wire(), info.volume_percent);
-        if status.0 > 100 && status.2 == 0 {
+        let status =
+            (info.battery_percent, info.battery_charging, info.sound_mode.to_wire(), info.volume_percent, info.avatar);
+        if status.0 > 100 && status.2 == 0 && status.4 == 0 {
             return;
         }
         let changed = self
@@ -1311,7 +1507,7 @@ impl Inner {
             .map(|mut m| m.insert(info.peer_id.clone(), status) != Some(status))
             .unwrap_or(false);
         if changed {
-            self.store.set_known_status(&info.peer_id, status.0, status.1, status.2, status.3);
+            self.store.set_known_status(&info.peer_id, status.0, status.1, status.2, status.3, status.4);
         }
     }
 
@@ -1589,14 +1785,14 @@ impl Inner {
                         // Configuration starts again; Ready follows.
                         RadioEvent::Rebooted => {}
                         RadioEvent::HelloRequest { node } => self.answer_lora(radio, node, now),
-                        RadioEvent::Frame { node, wire, .. } => self.on_lora_frame(radio, node, &wire, now),
+                        RadioEvent::Frame { node, wire, rssi } => self.on_lora_frame(radio, node, &wire, rssi, now),
                     }
                 }
             }
         }
     }
 
-    fn on_lora_frame(self: &Arc<Self>, radio: u32, node: u32, wire: &[u8], now: Instant) {
+    fn on_lora_frame(self: &Arc<Self>, radio: u32, node: u32, wire: &[u8], rssi: i32, now: Instant) {
         let Ok(wire) = rmp_serde::from_slice::<Wire>(wire) else { return };
         if let Ok(mut r) = self.routes.lock() {
             r.touch_lora(radio, node, now);
@@ -1619,7 +1815,8 @@ impl Inner {
                 if let Ok(mut r) = self.routes.lock() {
                     r.touch_direct(&peer, false, now);
                 }
-                self.handle_envelope_via(env, Some(peer), Some(radio));
+                let rssi = (rssi != 0).then(|| rssi.clamp(-200, 50) as i16);
+                self.handle_envelope_via(env, Some(peer), Some(radio), rssi);
             }
         }
     }
@@ -1797,8 +1994,11 @@ impl Inner {
         };
         // LoRa neighbours share one announce per radio (see `lora_timers`).
         let Some(link) = link.filter(|l| l.radio().is_none()) else { return };
-        let status = Some(self.status());
-        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers, status });
+        let mut status = self.status();
+        if self.routes.lock().ok().and_then(|r| r.app_of(neighbor).map(understands_v8)).unwrap_or(false) {
+            status.avatar = self.avatar.load(Ordering::Relaxed);
+        }
+        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers, status: Some(status) });
         self.mark_seen(&env.id);
         if let Some(frame) = transport::encode_wire(&Wire::Env(env)) {
             self.links.send(link, frame, Priority::Low);
@@ -1873,11 +2073,34 @@ impl Inner {
     }
 
     fn handle_envelope(self: &Arc<Self>, env: Envelope, from: Option<String>) {
-        self.handle_envelope_via(env, from, None);
+        self.handle_envelope_via(env, from, None, None);
     }
 
-    /// `handle_envelope` for an envelope that arrived on LoRa radio `radio`.
-    fn handle_envelope_via(self: &Arc<Self>, env: Envelope, from: Option<String>, radio: Option<u32>) {
+    /// How an envelope from neighbour `from` came in, for the message info view.
+    fn arrival(&self, from: Option<&str>, radio: Option<u32>, lora_rssi: Option<i16>, relayed: bool) -> Arrival {
+        let Ok(r) = self.routes.lock() else { return Arrival::default() };
+        let info = from.and_then(|f| r.info(f));
+        let link = match (radio, from.and_then(|f| r.direct_link(f))) {
+            (Some(_), _) | (None, Some(LinkTarget::Lora { .. } | LinkTarget::LoraCast(_))) => "LoRa",
+            (None, Some(LinkTarget::Ble(_))) => "Bluetooth",
+            (None, Some(LinkTarget::Tcp(_))) => "Wi-Fi",
+            (None, None) => "",
+        };
+        let rssi = match radio {
+            Some(_) => lora_rssi,
+            None if link == "Bluetooth" => info.as_ref().map(|i| i.rssi_dbm).filter(|&v| v > -127),
+            None => None,
+        };
+        Arrival {
+            link: link.to_string(),
+            via: if relayed { info.map(|i| i.display_name) } else { None },
+            rssi,
+            from_mailbox: false,
+        }
+    }
+
+    /// `handle_envelope` for an envelope that arrived on LoRa radio `radio` (with its signal).
+    fn handle_envelope_via(self: &Arc<Self>, env: Envelope, from: Option<String>, radio: Option<u32>, lora_rssi: Option<i16>) {
         if !self.mark_seen(&env.id) || env.src == self.id || !valid_peer_id(&env.src) {
             return;
         }
@@ -1912,7 +2135,8 @@ impl Inner {
             // Personal block: nothing from a blocked peer reaches this user.
             Some(d) if d == self.id => {
                 if !blocked {
-                    self.deliver(env);
+                    let arr = self.arrival(from.as_deref(), radio, lora_rssi, env.hops > 0);
+                    self.deliver(env, &arr);
                 }
             }
             Some(_) => {
@@ -1922,7 +2146,8 @@ impl Inner {
             }
             None => {
                 if !blocked {
-                    self.deliver(env.clone());
+                    let arr = self.arrival(from.as_deref(), radio, lora_rssi, env.hops > 0);
+                    self.deliver(env.clone(), &arr);
                 }
                 self.forward(env, from, radio);
             }
@@ -1938,7 +2163,7 @@ impl Inner {
         self.dispatch(&env, from.as_deref(), from_radio);
     }
 
-    fn deliver(self: &Arc<Self>, env: Envelope) {
+    fn deliver(self: &Arc<Self>, env: Envelope, arr: &Arrival) {
         let src = env.src;
         let hops = env.hops.saturating_add(1);
         match env.body {
@@ -1951,7 +2176,7 @@ impl Inner {
             Body::Secure { data } => match self.crypto.decrypt(&src, &data) {
                 Ok(plain) => {
                     if let Ok(p) = rmp_serde::from_slice::<SecurePayload>(&plain) {
-                        self.on_secure(src, hops, p);
+                        self.on_secure(src, hops, p, arr);
                     }
                 }
                 Err(DecryptError::Replay) => {}
@@ -1961,8 +2186,8 @@ impl Inner {
                 self.crypto.drop_session(&src);
                 self.outbox_kick.notify_one();
             }
-            Body::Broadcast(b) => self.on_broadcast(src, hops, b),
-            Body::Group(g) => self.on_group_envelope(src, hops, g),
+            Body::Broadcast(b) => self.on_broadcast(src, hops, b, arr),
+            Body::Group(g) => self.on_group_envelope(src, hops, g, arr),
             Body::Announce { peers, status } => {
                 let changed = match self.routes.lock() {
                     Ok(mut r) => r.apply_announce(&src, &peers, status.as_ref(), Instant::now()),
@@ -2113,6 +2338,7 @@ impl Inner {
             call: None,
             is_request: false,
             group_id: None,
+            voice: None,
         };
         self.store.insert_message(&msg)?;
         let id = msg.message_id.clone();
@@ -2145,6 +2371,7 @@ impl Inner {
             call: None,
             is_request: false,
             group_id: None,
+            voice: None,
         };
         self.store.insert_message(&msg)?;
         self.originate(
@@ -2162,7 +2389,7 @@ impl Inner {
         Ok(message_id)
     }
 
-    fn on_broadcast(&self, src: String, hops: u8, b: BroadcastMsg) {
+    fn on_broadcast(&self, src: String, hops: u8, b: BroadcastMsg, arr: &Arrival) {
         // The signature was verified in `handle_envelope` before delivery.
         if b.text.is_empty() || b.text.len() > MAX_TEXT_BYTES {
             return;
@@ -2183,13 +2410,14 @@ impl Inner {
             call: None,
             is_request: false,
             group_id: None,
+            voice: None,
         };
-        if self.store.insert_message(&msg).unwrap_or(false) {
+        if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             self.handler.on_message_received(msg);
         }
     }
 
-    fn on_secure(self: &Arc<Self>, src: String, hops: u8, payload: SecurePayload) {
+    fn on_secure(self: &Arc<Self>, src: String, hops: u8, payload: SecurePayload, arr: &Arrival) {
         match payload {
             SecurePayload::Chat {
                 message_id,
@@ -2198,7 +2426,7 @@ impl Inner {
                 ts,
             } => {
                 let chat = BatchedChat { message_id, sender_name, text, ts };
-                if self.accept_chat(&src, hops, &chat) {
+                if self.accept_chat(&src, hops, &chat, arr) {
                     self.spawn_secure(src, SecurePayload::Ack { message_id: chat.message_id });
                 }
             }
@@ -2206,7 +2434,7 @@ impl Inner {
                 let message_ids: Vec<String> = chats
                     .into_iter()
                     .take(MAX_BATCH)
-                    .filter(|c| self.accept_chat(&src, hops, c))
+                    .filter(|c| self.accept_chat(&src, hops, c, arr))
                     .map(|c| c.message_id)
                     .collect();
                 if !message_ids.is_empty() {
@@ -2228,12 +2456,31 @@ impl Inner {
             }
             SecurePayload::Signal(sig) => self.on_call_signal(src, sig),
             SecurePayload::Group(g) => self.on_group_control(src, g),
+            SecurePayload::ClipPart(cp) => {
+                if let Some(id) = self.on_clip_part(&src, hops, cp, None, arr) {
+                    self.spawn_secure(src, SecurePayload::Ack { message_id: id });
+                }
+            }
+            SecurePayload::Mail(op) => self.on_mail(src, hops, op, arr),
+            SecurePayload::Ping { nonce } => {
+                if self.guard.allow_ping(&src, self.now_ms()) {
+                    self.spawn_secure(src, SecurePayload::Pong { nonce, hops });
+                }
+            }
+            SecurePayload::Pong { nonce, hops: there } => {
+                let waiting = self.pings.lock().ok().and_then(|mut p| p.remove(&nonce));
+                if let Some((peer, tx)) = waiting {
+                    if peer == src {
+                        let _ = tx.send((there, hops, arr.clone()));
+                    }
+                }
+            }
         }
     }
 
     /// Stores an incoming direct message. True when it should be acknowledged: always for a valid
     /// message, even one already stored, since the previous receipt may have been lost.
-    fn accept_chat(&self, src: &str, hops: u8, chat: &BatchedChat) -> bool {
+    fn accept_chat(&self, src: &str, hops: u8, chat: &BatchedChat, arr: &Arrival) -> bool {
         if chat.text.is_empty() || chat.text.len() > MAX_TEXT_BYTES {
             return false;
         }
@@ -2258,8 +2505,9 @@ impl Inner {
             call: None,
             is_request: request,
             group_id: None,
+            voice: None,
         };
-        if self.store.insert_message(&msg).unwrap_or(false) {
+        if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             if request {
                 self.store.mark_request(src, &msg.sender_name, now_epoch());
             }
@@ -2312,11 +2560,21 @@ impl Inner {
             return;
         }
         self.send_receipts();
+        self.send_owed_acks();
+        for to in self.store.mail_recipients(now_epoch()) {
+            self.offer_mail(&to, false);
+        }
         let now = now_epoch();
         // Due messages per recipient, oldest first.
         let mut due: Vec<(String, Vec<OutboxItem>)> = Vec::new();
         for item in self.store.outbox(64) {
-            if now.saturating_sub(item.queued_at) > MESSAGE_EXPIRY_SECS || item.attempts >= MAX_ATTEMPTS {
+            // A message held in a mailbox waits as long as the mail does.
+            let expired = if item.held {
+                now.saturating_sub(item.queued_at) > MAIL_EXPIRY_SECS
+            } else {
+                now.saturating_sub(item.queued_at) > MESSAGE_EXPIRY_SECS || item.attempts >= MAX_ATTEMPTS
+            };
+            if expired {
                 if self.store.set_status(&item.message_id, DeliveryStatus::Failed, None) {
                     self.handler
                         .on_message_status(item.message_id.clone(), DeliveryStatus::Failed);
@@ -2326,13 +2584,33 @@ impl Inner {
             if self.guard.is_blocked(&item.recipient_id) {
                 continue; // paused while blocked
             }
-            let (reachable, slow) = self
+            let (reachable, slow, app) = self
                 .routes
                 .lock()
-                .map(|r| (r.contains(&item.recipient_id), r.is_slow(&item.recipient_id)))
-                .unwrap_or((false, false));
+                .map(|r| {
+                    (
+                        r.contains(&item.recipient_id),
+                        r.is_slow(&item.recipient_id),
+                        r.app_of(&item.recipient_id).map(str::to_string),
+                    )
+                })
+                .unwrap_or((false, false, None));
             if !reachable {
-                continue; // store-and-forward: wait until a route appears
+                // Store-and-forward: wait until a route appears, and meanwhile leave it with
+                // devices that can hand it over.
+                self.maybe_deposit(&item, now);
+                continue;
+            }
+            if item.voice {
+                if app.is_some_and(|a| !understands_v8(&a)) {
+                    if self.store.set_status(&item.message_id, DeliveryStatus::Failed, None) {
+                        self.handler.on_message_status(item.message_id.clone(), DeliveryStatus::Failed);
+                    }
+                    continue;
+                }
+                if slow {
+                    continue; // voice waits for a Wi-Fi or Bluetooth route
+                }
             }
             let backoff = if slow { SLOW_BACKOFF_SECS } else { (10 * u64::from(item.attempts)).min(60) };
             if item.attempts > 0 && now < item.last_attempt + backoff {
@@ -2347,6 +2625,10 @@ impl Inner {
         for (peer, items) in due {
             if items.iter().any(|i| i.attempts > 0 && i.attempts % 3 == 0) {
                 self.crypto.drop_session(&peer); // force a fresh handshake
+            }
+            let (voice, items): (Vec<OutboxItem>, Vec<OutboxItem>) = items.into_iter().partition(|i| i.voice);
+            for item in voice {
+                self.send_clip(peer.clone(), item);
             }
             if items.len() > 1 && self.takes_batches(&peer) {
                 for batch in batches(items) {
@@ -2387,20 +2669,36 @@ impl Inner {
             if me.send_secure(&peer, &payload).await.is_err() {
                 return;
             }
+            me.sent(&peer, ids);
+        });
+    }
+
+    /// Messages to `peer` went out: wait for their receipts.
+    fn sent(&self, peer: &str, ids: Vec<String>) {
+        {
+            let me = self;
             for id in ids {
                 if let Ok(mut p) = me.pending_rtt.lock() {
                     if p.len() >= MAX_PENDING_RTT {
                         p.retain(|_, (_, at)| at.elapsed() < RTT_SAMPLE_MAX);
                     }
                     if p.len() < MAX_PENDING_RTT {
-                        p.insert(id.clone(), (peer.clone(), Instant::now()));
+                        p.insert(id.clone(), (peer.to_string(), Instant::now()));
                     }
                 }
                 if me.store.set_status(&id, DeliveryStatus::Sent, None) {
                     me.handler.on_message_status(id, DeliveryStatus::Sent);
                 }
             }
-        });
+        }
+    }
+
+    fn forget_rtt(&self, ids: &[String]) {
+        if let Ok(mut p) = self.pending_rtt.lock() {
+            for id in ids {
+                p.remove(id);
+            }
+        }
     }
 
     fn tick(self: &Arc<Self>) {
@@ -2474,6 +2772,7 @@ impl Inner {
         }
         self.group_tick();
         self.refresh_groups_of(&[]);
+        self.mail_tick();
     }
 
     fn peers_lost(self: &Arc<Self>, lost: Vec<String>, why: Gone) {
@@ -2521,6 +2820,508 @@ impl Inner {
             }
             self.handler.on_peer_lost(id);
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Voice messages (0.8.0)
+    // ---------------------------------------------------------------------
+
+    fn send_voice(self: &Arc<Self>, peer_id: &str, pcm: &[i16]) -> Result<ChatMessage, TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        if !valid_peer_id(peer_id) || peer_id == self.id {
+            return Err(TerraLinkError::PeerNotFound);
+        }
+        let (slow, app) = self
+            .routes
+            .lock()
+            .map(|r| (r.is_slow(peer_id), r.app_of(peer_id).map(str::to_string)))
+            .unwrap_or((false, None));
+        if slow {
+            return Err(TerraLinkError::VoiceNeedsWifi);
+        }
+        if app.is_some_and(|a| !understands_v8(&a)) {
+            return Err(TerraLinkError::PeerNeedsUpdate);
+        }
+        let c = clip::encode(pcm).ok_or(TerraLinkError::InvalidInput)?;
+        let msg = ChatMessage {
+            message_id: Uuid::new_v4().to_string(),
+            sender_id: self.id.clone(),
+            sender_name: self.name(),
+            recipient_id: Some(peer_id.to_string()),
+            text: String::new(),
+            timestamp_epoch: now_epoch(),
+            hops: 0,
+            is_outgoing: true,
+            status: DeliveryStatus::Pending,
+            call: None,
+            is_request: false,
+            group_id: None,
+            voice: Some(VoiceInfo { duration_ms: c.duration_ms, waveform: c.waveform }),
+        };
+        self.store.insert_with_clip(&msg, None, Some(&c.data))?;
+        self.handler.on_message_received(msg.clone());
+        self.outbox_kick.notify_one();
+        Ok(msg)
+    }
+
+    /// The parts of a stored voice message, ready to send.
+    fn clip_parts(&self, message_id: &str, sender_name: &str, ts: u64) -> Option<Vec<ClipPart>> {
+        let data = self.store.voice_clip(message_id)?;
+        let voice = self.store.message(message_id)?.voice?;
+        let chunks = clip::parts(&data);
+        let n = chunks.len() as u8;
+        Some(
+            chunks
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| ClipPart {
+                    message_id: message_id.to_string(),
+                    part: i as u8,
+                    parts: n,
+                    ts,
+                    sender_name: sender_name.to_string(),
+                    duration_ms: voice.duration_ms,
+                    waveform: if i == 0 { voice.waveform.clone() } else { Vec::new() },
+                    data: d.to_vec(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Sends a queued voice message to `peer`, part by part.
+    fn send_clip(self: &Arc<Self>, peer: String, item: OutboxItem) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let Some(parts) = me.clip_parts(&item.message_id, &item.sender_name, item.timestamp) else { return };
+            for p in parts {
+                if me.send_secure(&peer, &SecurePayload::ClipPart(p)).await.is_err() {
+                    return;
+                }
+            }
+            me.sent(&peer, vec![item.message_id]);
+        });
+    }
+
+    fn send_group_voice(self: &Arc<Self>, group_id: &str, pcm: &[i16]) -> Result<ChatMessage, TerraLinkError> {
+        if self.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let (key, epoch) = {
+            let gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
+            let g = gs.get(group_id).filter(|g| !g.left && g.is_member(&self.id)).ok_or(TerraLinkError::GroupNotFound)?;
+            (g.key, g.epoch)
+        };
+        let c = clip::encode(pcm).ok_or(TerraLinkError::InvalidInput)?;
+        let message_id = Uuid::new_v4().to_string();
+        let ts = now_epoch();
+        let name = self.name();
+        let chunks = clip::parts(&c.data);
+        let n = chunks.len() as u8;
+        let mut envelopes = Vec::with_capacity(chunks.len());
+        for (i, d) in chunks.into_iter().enumerate() {
+            let cp = ClipPart {
+                message_id: message_id.clone(),
+                part: i as u8,
+                parts: n,
+                ts,
+                sender_name: name.clone(),
+                duration_ms: c.duration_ms,
+                waveform: if i == 0 { c.waveform.clone() } else { Vec::new() },
+                data: d.to_vec(),
+            };
+            let text = clip_digest(&cp);
+            let sig = self.crypto.identity.sign(&group_signing_input(group_id, &message_id, &name, &text, ts));
+            let plain = GroupMsg {
+                message_id: message_id.clone(),
+                sender_name: name.clone(),
+                text,
+                ts,
+                ed_pub: self.crypto.identity.ed_public.to_vec(),
+                sig: sig.to_vec(),
+                clip: Some(cp),
+            };
+            let bytes = rmp_serde::to_vec(&plain).map_err(|_| TerraLinkError::InvalidInput)?;
+            let (nonce, sealed) =
+                group_seal(&key, epoch, group_id, &self.id, &bytes).ok_or(TerraLinkError::NetworkFailure)?;
+            envelopes.push(GroupEnvelope { group_id: group_id.to_string(), epoch, nonce, sealed });
+        }
+        let msg = ChatMessage {
+            message_id,
+            sender_id: self.id.clone(),
+            sender_name: name,
+            recipient_id: None,
+            text: String::new(),
+            timestamp_epoch: ts,
+            hops: 0,
+            is_outgoing: true,
+            status: DeliveryStatus::Sent,
+            call: None,
+            is_request: false,
+            group_id: Some(group_id.to_string()),
+            voice: Some(VoiceInfo { duration_ms: c.duration_ms, waveform: c.waveform }),
+        };
+        self.store.insert_with_clip(&msg, None, Some(&c.data))?;
+        for env in envelopes {
+            self.originate(None, Body::Group(env));
+        }
+        self.handler.on_message_received(msg.clone());
+        Ok(msg)
+    }
+
+    /// One part of a voice message from `src` (in a group when `group` is set). When the last
+    /// part is in, the message is stored and shown. Returns its id when it should be
+    /// acknowledged: it is complete now, or was already (and this is its last part again).
+    fn on_clip_part(&self, src: &str, hops: u8, cp: ClipPart, group: Option<String>, arr: &Arrival) -> Option<String> {
+        let parts = usize::from(cp.parts);
+        if parts == 0
+            || parts > MAX_CLIP_PARTS
+            || usize::from(cp.part) >= parts
+            || cp.data.is_empty()
+            || cp.data.len() > CLIP_PART_BYTES
+            || Uuid::parse_str(&cp.message_id).is_err()
+        {
+            return None;
+        }
+        if self.store.message_exists(&cp.message_id) {
+            return (usize::from(cp.part) + 1 == parts).then_some(cp.message_id);
+        }
+        let key = format!("{src}|{}", cp.message_id);
+        let done = {
+            let mut map = self.clips_in.lock().ok()?;
+            map.retain(|_, p| p.created.elapsed() < CLIP_PARTIAL_TTL);
+            if !map.contains_key(&key) {
+                let (count, bytes) = map
+                    .values()
+                    .filter(|p| p.sender == src)
+                    .fold((0, 0), |(n, b), p| (n + 1, b + p.bytes));
+                if count >= MAX_PARTIAL_CLIPS || bytes + cp.data.len() > MAX_PARTIAL_BYTES {
+                    return None;
+                }
+                map.insert(
+                    key.clone(),
+                    PartialClip {
+                        sender: src.to_string(),
+                        group_id: group.clone(),
+                        parts: vec![None; parts],
+                        meta: None,
+                        hops,
+                        arrival: arr.clone(),
+                        created: Instant::now(),
+                        bytes: 0,
+                    },
+                );
+            }
+            let p = map.get_mut(&key)?;
+            if p.parts.len() != parts || p.group_id != group {
+                return None;
+            }
+            let i = usize::from(cp.part);
+            if i == 0 {
+                p.meta = Some((cp.ts, cp.sender_name, cp.waveform));
+            }
+            if p.parts[i].is_none() {
+                p.bytes += cp.data.len();
+                p.parts[i] = Some(cp.data);
+            }
+            if p.bytes > MAX_PARTIAL_BYTES {
+                map.remove(&key);
+                return None;
+            }
+            if p.meta.is_none() || p.parts.iter().any(Option::is_none) {
+                return None;
+            }
+            map.remove(&key)?
+        };
+        let (ts, sender_name, waveform) = done.meta?;
+        let data: Vec<u8> = done.parts.into_iter().flatten().flatten().collect();
+        let duration_ms = clip::duration_ms(&data)?;
+        // Counted like a text message once it is all here (groups are limited per envelope).
+        if group.is_none() && self.guard.allow_message(src, self.now_ms()) != Verdict::Allow {
+            return None;
+        }
+        let request = group.is_none() && self.guard.trusted_only() && !self.guard.is_trusted(src);
+        let msg = ChatMessage {
+            message_id: cp.message_id,
+            sender_id: src.to_string(),
+            sender_name: clean_name(&sender_name),
+            recipient_id: group.is_none().then(|| self.id.clone()),
+            text: String::new(),
+            timestamp_epoch: ts,
+            hops: done.hops,
+            is_outgoing: false,
+            status: DeliveryStatus::Delivered,
+            call: None,
+            is_request: request,
+            group_id: group,
+            voice: Some(VoiceInfo {
+                duration_ms,
+                waveform: if waveform.len() == WAVEFORM_BARS { waveform } else { vec![0; WAVEFORM_BARS] },
+            }),
+        };
+        let id = msg.message_id.clone();
+        if self.store.insert_with_clip(&msg, Some(&done.arrival), Some(&data)).unwrap_or(false) {
+            if request {
+                self.store.mark_request(src, &msg.sender_name, now_epoch());
+            }
+            self.handler.on_message_received(msg);
+        }
+        Some(id)
+    }
+
+    // ---------------------------------------------------------------------
+    // Mailbox (0.8.0): sealed messages kept by other devices for a peer who is away
+    // ---------------------------------------------------------------------
+
+    /// Leaves a message whose recipient has been away a while with up to `MAIL_HOLDERS`
+    /// reachable 0.8.0+ devices, sealed so only the recipient can read it.
+    fn maybe_deposit(self: &Arc<Self>, item: &OutboxItem, now: u64) {
+        if now.saturating_sub(item.queued_at) < self.mail_after.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some((key, _)) = self.store.peer_key(&item.recipient_id) else { return };
+        let done: Vec<String> = self.store.deposits(&item.message_id).into_iter().map(|(h, _)| h).collect();
+        if done.len() >= MAIL_HOLDERS {
+            return;
+        }
+        let mut holders: Vec<(u8, String)> = match self.routes.lock() {
+            Ok(r) => r
+                .list()
+                .into_iter()
+                .filter(|p| {
+                    p.peer_id != item.recipient_id
+                        && understands_v8(&p.app_version)
+                        && !p.slow_route
+                        && !done.contains(&p.peer_id)
+                        && !self.guard.is_blocked(&p.peer_id)
+                })
+                .map(|p| (p.hop_count, p.peer_id))
+                .collect(),
+            Err(_) => return,
+        };
+        if holders.is_empty() {
+            return;
+        }
+        holders.sort();
+        holders.truncate(MAIL_HOLDERS - done.len());
+        let payloads: Vec<(String, SecurePayload)> = if item.voice {
+            match self.clip_parts(&item.message_id, &item.sender_name, item.timestamp) {
+                Some(parts) => parts.into_iter().map(|p| (format!("{}:{}", item.message_id, p.part), SecurePayload::ClipPart(p))).collect(),
+                None => return,
+            }
+        } else {
+            vec![(
+                item.message_id.clone(),
+                SecurePayload::Chat {
+                    message_id: item.message_id.clone(),
+                    sender_name: item.sender_name.clone(),
+                    text: item.text.clone(),
+                    ts: item.timestamp,
+                },
+            )]
+        };
+        let mut sealed = Vec::with_capacity(payloads.len());
+        for (mail_id, p) in payloads {
+            let Ok(payload) = rmp_serde::to_vec(&p) else { return };
+            let sig = self.crypto.identity.sign(&mail_signing_input(&item.recipient_id, now, &payload));
+            let inner = MailInner {
+                from: self.id.clone(),
+                ed_pub: self.crypto.identity.ed_public.to_vec(),
+                ts: now,
+                payload,
+                sig: sig.to_vec(),
+            };
+            let Some(bytes) = rmp_serde::to_vec(&inner).ok().and_then(|b| mail_seal(&key, &b)) else { return };
+            sealed.push((mail_id, bytes));
+        }
+        for (_, holder) in holders {
+            self.store.note_deposit(&item.message_id, &holder);
+            for (mail_id, bytes) in &sealed {
+                self.spawn_secure(
+                    holder.clone(),
+                    SecurePayload::Mail(MailOp::Deposit {
+                        mail_id: mail_id.clone(),
+                        to: item.recipient_id.clone(),
+                        expires: now + MAIL_EXPIRY_SECS,
+                        sealed: bytes.clone(),
+                    }),
+                );
+            }
+        }
+    }
+
+    fn on_mail(self: &Arc<Self>, src: String, hops: u8, op: MailOp, arr: &Arrival) {
+        let now = now_epoch();
+        match op {
+            MailOp::Deposit { mail_id, to, expires, sealed } => {
+                if to == self.id {
+                    // Left with us, who it is for: read it now.
+                    self.open_mail(&src, vec![MailItem { mail_id, sealed }], hops, arr, false);
+                    return;
+                }
+                let kept = self.mailbox_on.load(Ordering::Relaxed)
+                    && valid_peer_id(&to)
+                    && to != src
+                    && !mail_id.is_empty()
+                    && mail_id.len() <= 64
+                    && self.guard.allow_mail(&src, self.now_ms())
+                    && self.store.keep_mail(&mail_id, &to, &src, &sealed, expires.min(now + MAIL_EXPIRY_SECS), now);
+                let ids = vec![mail_id];
+                let answer = if kept { MailOp::Held { mail_ids: ids } } else { MailOp::Refused { mail_ids: ids } };
+                self.spawn_secure(src, SecurePayload::Mail(answer));
+                if kept {
+                    self.offer_mail(&to, false);
+                }
+            }
+            MailOp::Held { mail_ids } => {
+                let ids = message_ids_of(&mail_ids);
+                self.store.deposit_answer(&src, &ids, true);
+                for id in ids {
+                    if self.store.set_status(&id, DeliveryStatus::Held, None) {
+                        self.handler.on_message_status(id, DeliveryStatus::Held);
+                    }
+                }
+            }
+            MailOp::Refused { mail_ids } => self.store.deposit_answer(&src, &message_ids_of(&mail_ids), false),
+            MailOp::Deliver { items } => self.open_mail(&src, items, hops, arr, true),
+            MailOp::Taken { mail_ids } => {
+                self.store.mail_taken(&src, &mail_ids);
+                self.offer_mail(&src, true);
+            }
+        }
+    }
+
+    /// Mail handed over by `holder` (or deposited with us directly): each item is opened,
+    /// checked and taken in as if it came from its sender, who is owed a delivery receipt.
+    fn open_mail(self: &Arc<Self>, holder: &str, items: Vec<MailItem>, hops: u8, arr: &Arrival, answer: bool) {
+        let arr = Arrival { from_mailbox: answer, ..arr.clone() };
+        let mut taken = Vec::new();
+        for it in items.into_iter().take(64) {
+            taken.push(it.mail_id);
+            let Some(plain) = self.crypto.identity.mail_open(&it.sealed) else { continue };
+            let Ok(m) = rmp_serde::from_slice::<MailInner>(&plain) else { continue };
+            if m.from == self.id
+                || !valid_peer_id(&m.from)
+                || self.guard.is_blocked(&m.from)
+                || !verify_mail(&m.from, &m.ed_pub, &m.sig, &self.id, m.ts, &m.payload)
+            {
+                continue;
+            }
+            if let Ok(k) = <[u8; 32]>::try_from(m.ed_pub.as_slice()) {
+                self.remember_key(&m.from, &k);
+            }
+            match rmp_serde::from_slice::<SecurePayload>(&m.payload) {
+                Ok(SecurePayload::Chat { message_id, sender_name, text, ts }) => {
+                    let chat = BatchedChat { message_id, sender_name, text, ts };
+                    if self.accept_chat(&m.from, hops, &chat, &arr) {
+                        self.store.owe_ack(&m.from, &chat.message_id);
+                    }
+                }
+                Ok(SecurePayload::ClipPart(cp)) => {
+                    if let Some(id) = self.on_clip_part(&m.from, hops, cp, None, &arr) {
+                        self.store.owe_ack(&m.from, &id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if answer && !taken.is_empty() {
+            self.spawn_secure(holder.to_string(), SecurePayload::Mail(MailOp::Taken { mail_ids: taken }));
+        }
+        self.outbox_kick.notify_one(); // sends the receipts owed, if the senders are reachable
+    }
+
+    /// Hands mail kept here to `to` when it is reachable (at most every `MAIL_REOFFER` unless
+    /// `now` is set).
+    fn offer_mail(self: &Arc<Self>, to: &str, now: bool) {
+        let reachable = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|r| r.app_of(to).map(understands_v8))
+            .unwrap_or(false)
+            && !self.routes.lock().map(|r| r.is_slow(to)).unwrap_or(true);
+        if !reachable {
+            return;
+        }
+        if let Ok(mut m) = self.mail_offered.lock() {
+            if !now && m.get(to).is_some_and(|t| t.elapsed() < MAIL_REOFFER) {
+                return;
+            }
+            m.insert(to.to_string(), Instant::now());
+        }
+        let items: Vec<MailItem> = self
+            .store
+            .mail_for(to, now_epoch(), MAIL_BATCH_BYTES)
+            .into_iter()
+            .map(|m| MailItem { mail_id: m.mail_id, sealed: m.sealed })
+            .collect();
+        if !items.is_empty() {
+            self.spawn_secure(to.to_string(), SecurePayload::Mail(MailOp::Deliver { items }));
+        }
+    }
+
+    /// Drops voice messages that never finished arriving.
+    fn mail_tick(self: &Arc<Self>) {
+        if let Ok(mut m) = self.clips_in.lock() {
+            m.retain(|_, p| p.created.elapsed() < CLIP_PARTIAL_TTL);
+        }
+        if let Ok(mut m) = self.mail_offered.lock() {
+            m.retain(|_, t| t.elapsed() < MAIL_REOFFER * 10);
+        }
+    }
+
+    /// Delivery receipts for mail, sent once the sender is reachable.
+    fn send_owed_acks(self: &Arc<Self>) {
+        for (peer, ids) in self.store.owed_acks(MAX_BATCH as u32) {
+            if !self.routes.lock().map(|r| r.contains(&peer)).unwrap_or(false) {
+                continue;
+            }
+            let me = self.clone();
+            self.rt.spawn(async move {
+                if me.send_secure(&peer, &SecurePayload::Acks { message_ids: ids.clone() }).await.is_ok() {
+                    me.store.acks_sent(&peer, &ids);
+                }
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Ping (0.8.0)
+    // ---------------------------------------------------------------------
+
+    async fn ping(self: &Arc<Self>, peer: &str) -> Result<PingResult, TerraLinkError> {
+        self.ensure_session(peer).await?;
+        let nonce = u64::from_le_bytes(random_bytes::<8>());
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut p) = self.pings.lock() {
+            p.retain(|_, (_, tx)| !tx.is_closed());
+            p.insert(nonce, (peer.to_string(), tx));
+        }
+        let started = Instant::now();
+        let sent = self.send_secure(peer, &SecurePayload::Ping { nonce }).await;
+        let reply = match sent {
+            Ok(()) => timeout(PING_TIMEOUT, rx).await.ok().and_then(Result::ok),
+            Err(_) => None,
+        };
+        let rtt = started.elapsed();
+        if let Ok(mut p) = self.pings.lock() {
+            p.remove(&nonce);
+        }
+        Ok(match reply {
+            Some((there, back, arr)) => {
+                self.record_rtt(peer, rtt);
+                PingResult {
+                    rtt_ms: Some((rtt.as_secs_f32() * 10_000.0).round() / 10.0),
+                    hops_there: there,
+                    hops_back: back,
+                    route: if arr.link.is_empty() { String::new() } else { arrival_label(&arr) },
+                    signal: arr.rssi.map(dbm_label),
+                }
+            }
+            None => PingResult { rtt_ms: None, hops_there: 0, hops_back: 0, route: String::new(), signal: None },
+        })
     }
 
     // ---------------------------------------------------------------------
@@ -2766,6 +3567,7 @@ impl Inner {
             ts,
             ed_pub: self.crypto.identity.ed_public.to_vec(),
             sig: sig.to_vec(),
+            clip: None,
         };
         let bytes = rmp_serde::to_vec(&plain).map_err(|_| TerraLinkError::InvalidInput)?;
         let (nonce, sealed) =
@@ -2783,6 +3585,7 @@ impl Inner {
             call: None,
             is_request: false,
             group_id: Some(group_id.to_string()),
+            voice: None,
         };
         self.store.insert_message(&msg)?;
         self.originate(None, Body::Group(GroupEnvelope { group_id: group_id.to_string(), epoch, nonce, sealed }));
@@ -2792,7 +3595,7 @@ impl Inner {
 
     /// A flooded group message: shown when this device is a member holding that epoch's key and
     /// the sender is a member who signed it.
-    fn on_group_envelope(&self, src: String, hops: u8, env: GroupEnvelope) {
+    fn on_group_envelope(self: &Arc<Self>, src: String, hops: u8, env: GroupEnvelope, arr: &Arrival) {
         let now = now_epoch();
         let key = {
             let Ok(gs) = self.groups.lock() else { return };
@@ -2816,6 +3619,13 @@ impl Inner {
         if let Ok(k) = <[u8; 32]>::try_from(m.ed_pub.as_slice()) {
             self.remember_key(&src, &k);
         }
+        // A part of a voice message: the signed text is the part's digest.
+        if let Some(cp) = m.clip {
+            if cp.message_id == m.message_id && m.text == clip_digest(&cp) {
+                self.on_clip_part(&src, hops, cp, Some(env.group_id), arr);
+            }
+            return;
+        }
         let msg = ChatMessage {
             message_id: m.message_id,
             sender_id: src,
@@ -2829,8 +3639,9 @@ impl Inner {
             call: None,
             is_request: false,
             group_id: Some(env.group_id),
+            voice: None,
         };
-        if self.store.insert_message(&msg).unwrap_or(false) {
+        if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             self.handler.on_message_received(msg);
         }
     }
@@ -3297,6 +4108,7 @@ impl Inner {
             call: Some(CallRecord { mode, outcome, duration_secs: secs }),
             is_request: false,
             group_id: group.map(str::to_string),
+            voice: None,
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             self.handler.on_message_received(msg);
@@ -3656,6 +4468,23 @@ impl Inner {
 // -------------------------------------------------------------------------
 // Runtime tasks
 // -------------------------------------------------------------------------
+
+/// What a group voice message part's signature covers in place of text.
+fn clip_digest(cp: &ClipPart) -> String {
+    digest_hex("clip", &rmp_serde::to_vec(cp).unwrap_or_default())
+}
+
+/// The messages that mail ids belong to ("<message id>" or "<message id>:<part>").
+fn message_ids_of(mail_ids: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for m in mail_ids {
+        let id = m.split(':').next().unwrap_or_default().to_string();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
 
 async fn listener_loop(inner: Arc<Inner>, listener: TcpListener) {
     loop {
@@ -4250,6 +5079,8 @@ mod batch_tests {
             attempts: 0,
             last_attempt: 0,
             queued_at: 0,
+            voice: false,
+            held: false,
         }
     }
 

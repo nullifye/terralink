@@ -68,6 +68,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material.icons.filled.Inbox
+import uniffi.terralink_core.MailboxUsage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +83,9 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
     val name by NodeRepository.displayName.collectAsStateWithLifecycle()
     var renaming by remember { mutableStateOf(false) }
     if (renaming) RenameDialog(identity?.displayName ?: name) { renaming = false }
+    var pickingIcon by remember { mutableStateOf(false) }
+    if (pickingIcon) ProfileIconSheet { pickingIcon = false }
+    val avatar by NodeRepository.avatar.collectAsStateWithLifecycle()
     Scaffold(
         containerColor = tl.bg,
         contentWindowInsets = WindowInsets(0),
@@ -93,6 +101,30 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
         },
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())) {
+            SectionHeader("Identity")
+            GroupCard {
+                LabeledRow("Display name", identity?.displayName ?: name, editable = true) { renaming = true }
+                RowDivider(16.dp)
+                Row(
+                    Modifier.fillMaxWidth().clickable { pickingIcon = true }.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Profile icon", color = tl.secondary, fontSize = 15.sp, modifier = Modifier.width(110.dp))
+                    Box(Modifier.weight(1f)) {
+                        ProfileAvatar(avatar, 30.dp) { Text("None", color = tl.text, fontSize = 15.sp) }
+                    }
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary)
+                }
+                RowDivider(16.dp)
+                LabeledRow("Peer ID", identity?.peerId ?: "—", mono = true)
+                RowDivider(16.dp)
+                LabeledRow("Listen port", "${identity?.listenPort ?: NodeRepository.LISTEN_PORT}", mono = true)
+                RowDivider(16.dp)
+                LabeledRow("Network", listOfNotNull(conn.mode, conn.address).joinToString(" "))
+            }
+
+            SectionFooter("Tap your name or icon to change it. Nearby devices see the change within a few seconds.")
+
             SectionHeader("Discovery")
             GroupCard {
                 BeaconMode.entries.forEachIndexed { i, m ->
@@ -158,18 +190,7 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
                     "and devices on TerraLink 0.5.2 or older never show them.",
             )
 
-            SectionHeader("Identity")
-            GroupCard {
-                LabeledRow("Display name", identity?.displayName ?: name, editable = true) { renaming = true }
-                RowDivider(16.dp)
-                LabeledRow("Peer ID", identity?.peerId ?: "—", mono = true)
-                RowDivider(16.dp)
-                LabeledRow("Listen port", "${identity?.listenPort ?: NodeRepository.LISTEN_PORT}", mono = true)
-                RowDivider(16.dp)
-                LabeledRow("Network", listOfNotNull(conn.mode, conn.address).joinToString(" "))
-            }
-
-            SectionFooter("Tap your name to change it. Nearby devices see the new name within a few seconds.")
+            MailboxSection()
 
             UpdatesSection()
 
@@ -259,5 +280,50 @@ private fun RenameDialog(current: String, onDismiss: () -> Unit) {
                 .border(0.5.dp, tl.separator, shape)
                 .padding(horizontal = 10.dp, vertical = 9.dp),
         )
+    }
+}
+
+/** "Hold messages for others": this device keeps sealed mail for peers who are away. */
+@Composable
+private fun MailboxSection() {
+    var usage by remember { mutableStateOf<MailboxUsage?>(null) }
+    var enabled by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        usage = withContext(Dispatchers.IO) { NodeRepository.mailboxUsage() }
+        usage?.let { enabled = it.enabled }
+    }
+    SectionHeader("Mailbox")
+    GroupCard {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconTile(Icons.Filled.Inbox, tl.indigo)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Hold messages for others", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                Text("Sealed: this device can't read them", color = tl.secondary, fontSize = 13.sp)
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = {
+                    enabled = it
+                    NodeRepository.setMailboxEnabled(it)
+                    usage = NodeRepository.mailboxUsage()
+                },
+                colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
+            )
+        }
+    }
+    SectionFooter(
+        "When this device can reach someone whose messages are waiting for a person who is away, it keeps " +
+            "those messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It can't read them.",
+    )
+    val u = usage
+    if (u != null && u.messages > 0u) {
+        val kb = ((u.bytes + 1023u) / 1024u).coerceAtLeast(1u)
+        val msgs = if (u.messages == 1u) "1 message" else "${u.messages} messages"
+        val people = if (u.recipients == 1u) "1 person" else "${u.recipients} people"
+        SectionFooter("Holding $msgs for $people ($kb KB)")
     }
 }

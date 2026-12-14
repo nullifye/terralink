@@ -300,15 +300,15 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
                 .padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(
-                when (p.status.route) {
-                    RouteKind.BLUETOOTH -> Icons.Filled.Bluetooth
-                    RouteKind.LORA -> Icons.Filled.CellTower
-                    RouteKind.WIFI -> Icons.Filled.Sensors
-                    RouteKind.MESH, RouteKind.MESH_LORA -> MeshIcon
-                },
-                PeerTelemetry.routeColor(p.status.route),
-            )
+            val routeIcon = when (p.status.route) {
+                RouteKind.BLUETOOTH -> Icons.Filled.Bluetooth
+                RouteKind.LORA -> Icons.Filled.CellTower
+                RouteKind.WIFI -> Icons.Filled.Sensors
+                RouteKind.MESH, RouteKind.MESH_LORA -> MeshIcon
+            }
+            val routeTint = PeerTelemetry.routeColor(p.status.route)
+            // With a profile icon, the route shows as a small badge on it.
+            PeerTile(p.avatar, routeIcon, routeTint) { IconTile(routeIcon, routeTint) }
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -529,15 +529,8 @@ private fun IdentityBar(name: String, peerId: String, port: Int, onProfile: () -
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        Modifier.size(38.dp).clip(CircleShape).background(tl.accent),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            name.trim().take(1).uppercase().ifEmpty { "?" },
-                            color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                    val avatar by NodeRepository.avatar.collectAsStateWithLifecycle()
+                    ProfileAvatar(avatar, 38.dp) { InitialAvatar(name, 38.dp) }
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text(name, color = tl.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)

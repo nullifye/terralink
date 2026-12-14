@@ -6,6 +6,7 @@
   import { routeColor } from '../lib/format'
   import { geometry, initials, layout, NODE_RADIUS, ringFraction, SELF_RADIUS } from '../lib/meshLayout'
   import type { PeerInfo } from '../lib/types'
+  import ProfileAvatar from './ProfileAvatar.svelte'
 
   /** Seconds per sweep. */
   const PERIOD = 4
@@ -119,7 +120,9 @@
       </svg>
 
       <div class="self" style="left:{g.center.x}px;top:{g.center.y}px;width:{SELF_RADIUS * 2}px;height:{SELF_RADIUS * 2}px"
-        title={app.identity?.displayName ?? 'This PC'}>You</div>
+        title={app.identity?.displayName ?? 'This PC'}>
+        <ProfileAvatar value={app.avatar} size={SELF_RADIUS * 2 - 9}>You</ProfileAvatar>
+      </div>
       {#if nodes.length === 0}
         <div class="looking secondary" style="left:{g.center.x}px;top:{g.center.y + SELF_RADIUS + 14}px">Looking for peers…</div>
       {/if}
@@ -142,7 +145,7 @@
           title="{n.peer.displayName} · {n.peer.status.mapCaption}. Click to chat."
           aria-label="{n.peer.displayName}, {n.peer.status.mapCaption}"
           onclick={() => app.open(n.peer.peerId)} oncontextmenu={(e) => info(e, n.peer)}>
-          {initials(n.peer.displayName)}
+          <ProfileAvatar value={n.peer.avatar} size={NODE_RADIUS * 2 - 7}>{initials(n.peer.displayName)}</ProfileAvatar>
           {#if unread}<span class="info-badge critical badge">{unread}</span>{/if}
         </button>
       {/each}

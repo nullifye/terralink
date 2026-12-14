@@ -18,7 +18,9 @@
   import Icon from './Icon.svelte'
   import InfoBar from './InfoBar.svelte'
   import MapPin from './MapPin.svelte'
+  import MenuFlyout from './MenuFlyout.svelte'
   import MessageBubble from './MessageBubble.svelte'
+  import ProfileAvatar from './ProfileAvatar.svelte'
   import Sound from './Sound.svelte'
 
   let { channelKey }: { channelKey: string } = $props()
@@ -44,6 +46,23 @@
   $effect(() => {
     drafts.set(channelKey, draft)
   })
+
+  // ---- Header menu ----
+  let more = $state<{ x: number; y: number } | null>(null)
+
+  function openMore(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    more = { x: r.right - 200, y: r.bottom + 4 }
+  }
+
+  function deleteChat() {
+    const message = emergency
+      ? "Delete the Emergency Channel's messages? They're removed from this device only."
+      : groupId
+        ? `Delete the messages in ${name}? They're removed from this device only; you stay in the group.`
+        : `Delete your chat with ${name}? Its messages are removed from this device only.`
+    app.confirmation = { message, confirm: 'Delete', run: () => app.deleteChat(channelKey) }
+  }
 
   // ---- Scrolling ----
   let list: HTMLDivElement | undefined = $state()
@@ -195,7 +214,9 @@
       </button>
     {:else if peerId}
       <button class="subtle who" title="Peer info" onclick={() => (app.infoPeer = peerId)}>
-        <span class="avatar"><Icon name="person" size={18} /></span>
+        <ProfileAvatar value={peer?.avatar ?? known?.avatar} size={36}>
+          <span class="avatar"><Icon name="person" size={18} /></span>
+        </ProfileAvatar>
         <span class="titles">
           <span class="line">
             <span class="body-strong t">{name}</span>
@@ -233,7 +254,15 @@
         <Icon name="search" size={16} />
       </button>
     {/if}
+    <button class="subtle square" class:on={!!more} title="More" aria-label="More options" onclick={openMore}>
+      <Icon name="more" size={16} />
+    </button>
   </header>
+  {#if more}
+    <MenuFlyout x={more.x} y={more.y} onclose={() => (more = null)} items={[
+      { label: 'Delete chat', icon: 'trash', danger: true, disabled: messages.length === 0 && !app.hasEarlier[channelKey], action: deleteChat },
+    ]} />
+  {/if}
 
   {#if peer?.slowRoute}
     <div class="banner"><InfoBar severity="caution" message="LoRa link: text only, and messages can take a minute. Keep them short." /></div>
@@ -331,7 +360,7 @@
   <div class="compose">
     <Composer bind:text={draft} emergency={emergency} disabled={leftGroup}
       placeholder={emergency ? 'Broadcast to everyone in range' : leftGroup ? "You're no longer in this group" : groupId ? `Message ${name}` : 'Message'}
-      canSendEmpty={share.kind === 'ready'} onsend={send}
+      canSendEmpty={share.kind === 'ready'} onsend={send} voiceKey={emergency || leftGroup ? null : channelKey}
       onlocation={emergency ? shareLocation : undefined} locating={share.kind === 'locating'} />
   </div>
 </section>

@@ -1,13 +1,13 @@
 //! The UI's calls into the core, one command each. Errors come back as text for the InfoBar.
 
-use crate::{ble, events::{ui_messages, Bridge, UiMessage}, location, lora, setup, system, toast, updater, AppState};
+use crate::{ble, events::{ui_messages, Bridge, UiMessage}, location, lora, setup, system, toast, updater, voice, AppState};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 use terralink_core as core;
 use terralink_core::{
-    CallMode, CallStats, GroupInfo, LocalIdentity, NodeConfig, NodeDiagnostics, PeerDetails, PeerInfo, PinnedSite,
-    RadioStatus, SavedPeerRecord, SharedLocation, TerraLinkError, UnreadCount,
+    CallMode, CallStats, GroupInfo, LocalIdentity, MailboxUsage, MessageInfo, NodeConfig, NodeDiagnostics, PeerDetails,
+    PeerInfo, PingResult, PinnedSite, RadioStatus, SavedPeerRecord, SharedLocation, TerraLinkError, UnreadCount,
 };
 
 type Res<T> = Result<T, String>;
@@ -33,6 +33,7 @@ pub fn describe(e: TerraLinkError) -> String {
         TerraLinkError::NotGroupAdmin => "Only the group's creator can do that".into(),
         TerraLinkError::GroupNotFound => "This group no longer exists here".into(),
         TerraLinkError::GroupFull => "Groups hold up to 32 people".into(),
+        TerraLinkError::PeerNeedsUpdate => "the other device needs TerraLink 0.8.0 or later".into(),
     }
 }
 
@@ -177,6 +178,46 @@ pub fn set_trusted_only(enabled: bool) -> bool {
     core::get_trusted_only_mode()
 }
 
+/// Waits for the answer (up to about 10 s), off the main thread. Errors are short labels.
+#[tauri::command]
+pub async fn ping_peer(peer_id: String) -> Res<PingResult> {
+    tauri::async_runtime::spawn_blocking(move || core::ping_peer(peer_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| match e {
+            TerraLinkError::PeerNeedsUpdate => "Needs TerraLink 0.8.0 or later".into(),
+            TerraLinkError::PeerNotFound => "Not reachable".into(),
+            e => {
+                let d = describe(e);
+                let mut c = d.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or(d)
+            }
+        })
+}
+
+/// Profile icon: 0 = none, else 1 + icon * 16 + colour.
+#[tauri::command]
+pub fn avatar() -> u16 {
+    core::get_avatar()
+}
+
+#[tauri::command]
+pub fn set_avatar(avatar: u16) -> u16 {
+    core::set_avatar(avatar);
+    core::get_avatar()
+}
+
+#[tauri::command]
+pub fn mailbox_usage() -> Option<MailboxUsage> {
+    core::get_mailbox_usage()
+}
+
+#[tauri::command]
+pub fn set_mailbox_enabled(enabled: bool) -> Option<MailboxUsage> {
+    core::set_mailbox_enabled(enabled);
+    core::get_mailbox_usage()
+}
+
 #[tauri::command]
 pub fn read_receipts() -> bool {
     core::get_read_receipts()
@@ -245,6 +286,91 @@ pub fn send(peer_id: Option<String>, text: String, location: Option<Fix>) -> Res
 #[tauri::command]
 pub fn retry(message_id: String) -> Res<()> {
     core::retry_message(message_id).map_err(err)
+}
+
+/// Deletes a message from this PC (an outgoing one still waiting is no longer sent).
+#[tauri::command]
+pub fn delete_message(message_id: String) -> bool {
+    core::delete_message(message_id)
+}
+
+#[tauri::command]
+pub fn delete_conversation(peer_id: String) {
+    core::delete_conversation(peer_id);
+}
+
+#[tauri::command]
+pub fn delete_group_history(group_id: String) {
+    core::delete_group_history(group_id);
+}
+
+#[tauri::command]
+pub fn delete_emergency_history() {
+    core::delete_emergency_history();
+}
+
+#[tauri::command]
+pub fn message_info(message_id: String) -> Option<MessageInfo> {
+    core::get_message_info(message_id)
+}
+
+// ---- Voice messages ----
+
+/// Opens the microphone and starts recording (up to 60 s; then "voice-limit" is emitted).
+#[tauri::command]
+pub async fn voice_start(app: AppHandle) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || voice::start(app)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn voice_cancel() {
+    voice::cancel();
+}
+
+fn peer_label(peer_id: &str) -> String {
+    core::list_peers()
+        .into_iter()
+        .find(|p| p.peer_id == peer_id)
+        .map(|p| p.display_name)
+        .or_else(|| core::get_known_peers().into_iter().find(|k| k.peer_id == peer_id).map(|k| k.display_name))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "The other device".into())
+}
+
+/// Stops recording and sends the clip to a peer or a group. Returns the message id, or None when
+/// the clip was shorter than half a second (it is dropped). Errors are whole sentences.
+#[tauri::command]
+pub async fn voice_send(peer_id: Option<String>, group_id: Option<String>) -> Res<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pcm = voice::stop().ok_or("The recording stopped before it could be sent")?;
+        if pcm.len() < voice::MIN_SAMPLES {
+            return Ok(None);
+        }
+        let sent = match (&group_id, &peer_id) {
+            (Some(g), _) => core::send_group_voice_message(g.clone(), pcm),
+            (None, Some(p)) => core::send_voice_message(p.clone(), pcm),
+            (None, None) => return Err("Voice messages can't go to the Emergency Channel".into()),
+        };
+        sent.map(|m| Some(m.message_id)).map_err(|e| match (e, &peer_id) {
+            (TerraLinkError::VoiceNeedsWifi, _) => "Voice messages need a Wi-Fi or Bluetooth route.".into(),
+            (TerraLinkError::PeerNeedsUpdate, Some(p)) if group_id.is_none() => {
+                format!("{} needs TerraLink 0.8.0 or later for voice messages.", peer_label(p))
+            }
+            (e, _) => format!("Voice message not sent: {}", describe(e)),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// A voice message as a WAV (16 kHz mono, 16-bit), sent to the webview as raw bytes.
+#[tauri::command]
+pub async fn voice_clip(message_id: String) -> Res<tauri::ipc::Response> {
+    let wav = tauri::async_runtime::spawn_blocking(move || core::get_voice_clip(message_id).map(|pcm| voice::wav(&pcm)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)?;
+    Ok(tauri::ipc::Response::new(wav))
 }
 
 // ---- Groups ----

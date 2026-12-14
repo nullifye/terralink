@@ -150,6 +150,42 @@ namespace terralink_core {
     // Calls the group's reachable members (up to 5); this device hosts and mixes.
     [Throws=TerraLinkError]
     void start_group_call(string group_id, CallMode mode);
+
+    // ---- Voice messages (0.8.0) -----------------------------------------------
+    // 16 kHz mono PCM, 0.5–60 s. Sent over Wi-Fi and Bluetooth only (VoiceNeedsWifi on a
+    // LoRa route), to devices on 0.8.0 or later (PeerNeedsUpdate). The message is returned
+    // (and also reported through on_message_received).
+    [Throws=TerraLinkError]
+    ChatMessage send_voice_message(string peer_id, sequence<i16> pcm);
+    [Throws=TerraLinkError]
+    ChatMessage send_group_voice_message(string group_id, sequence<i16> pcm);
+    // The clip of a voice message, decoded to 16 kHz mono PCM for playback.
+    [Throws=TerraLinkError]
+    sequence<i16> get_voice_clip(string message_id);
+
+    // ---- Deleting (0.8.0) ------------------------------------------------------
+    // Deleting a message that is still waiting to go out also cancels it. Mail already kept
+    // by another device for the recipient can't be called back.
+    boolean delete_message(string message_id);
+    void delete_conversation(string peer_id);
+    void delete_group_history(string group_id);
+    void delete_emergency_history();
+
+    // ---- Ping and message info (0.8.0) ----------------------------------------------
+    // Blocks up to about 10 s (plus setting up encryption): call it off the UI thread.
+    [Throws=TerraLinkError]
+    PingResult ping_peer(string peer_id);
+    MessageInfo? get_message_info(string message_id);
+
+    // ---- Mailbox (0.8.0) ---------------------------------------------------------
+    // Keep sealed messages for peers who are away (on by default).
+    void set_mailbox_enabled(boolean enabled);
+    MailboxUsage? get_mailbox_usage();
+
+    // ---- Profile icon (0.8.0) ----------------------------------------------------------
+    // 1 + icon * 16 + colour (icon 0–15, colour 0–9); 0 = the default.
+    void set_avatar(u16 avatar);
+    u16 get_avatar();
 };
 
 dictionary NodeConfig {
@@ -198,6 +234,7 @@ dictionary PeerInfo {
     u8 volume_percent;     // 255 = unknown
     u8 signal_bars;        // 0–3: how well this peer is reached; 0 = no route
     PeerStatus status;     // what the apps show about this peer (shared rules)
+    u16 avatar;            // profile icon: 0 = unknown, else 1 + icon * 16 + colour
 };
 
 // How a peer is reached, for its icon and colour.
@@ -332,6 +369,42 @@ enum DeliveryStatus {
     "Delivered",
     "Failed",
     "Read", // the recipient opened the conversation (0.5.3+, if they send read receipts)
+    "Held", // another device keeps it for the recipient, who is away (0.8.0+)
+};
+
+dictionary VoiceInfo {
+    u32 duration_ms;
+    bytes waveform;        // 40 bars, 0–255, relative to the loudest
+};
+
+dictionary PingResult {
+    f32? rtt_ms;           // null: no answer in time
+    u8 hops_there;
+    u8 hops_back;
+    string route;          // how the answer came in, e.g. "Bluetooth via MBA-RFHN"
+    string? signal;        // e.g. "−62 dBm" over a direct Bluetooth or LoRa link
+};
+
+dictionary MessageInfo {
+    string message_id;
+    boolean is_outgoing;
+    u64 sent_at;
+    u64? received_at;
+    u64? delivered_at;
+    u64? read_at;
+    u8 hops;
+    string? arrival;       // incoming: "Bluetooth via MBA-RFHN", "Wi-Fi, direct", …
+    string? signal;        // incoming over a direct Bluetooth or LoRa link
+    u32 attempts;
+    boolean from_mailbox;
+    u32 mailbox_holders;
+};
+
+dictionary MailboxUsage {
+    boolean enabled;
+    u32 messages;
+    u32 recipients;
+    u64 bytes;
 };
 
 dictionary SharedLocation {
@@ -382,6 +455,7 @@ dictionary ChatMessage {
     CallRecord? call; // set for call-history entries
     boolean is_request; // message request from an untrusted peer (do not alert)
     string? group_id;   // set in a group chat (recipient_id is then null)
+    VoiceInfo? voice;   // a voice message (text is then empty)
 };
 
 dictionary SavedPeerRecord {
@@ -399,6 +473,7 @@ dictionary SavedPeerRecord {
     boolean battery_charging;
     SoundMode sound_mode;  // last known alert mode
     u8 volume_percent;     // last known; 255 = unknown
+    u16 avatar;            // last known profile icon; 0 = unknown
 };
 
 enum CallOutcome {
@@ -464,6 +539,7 @@ enum TerraLinkError {
     "NotGroupAdmin",
     "GroupNotFound",
     "GroupFull",
+    "PeerNeedsUpdate",
 };
 
 // Implemented by the platform's Bluetooth link driver. All methods must only

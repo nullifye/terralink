@@ -2,6 +2,7 @@
 
 mod antispam;
 mod audio;
+mod clip;
 mod crypto;
 mod discovery;
 mod groups;
@@ -60,6 +61,8 @@ pub enum TerraLinkError {
     GroupNotFound,
     #[error("The group is full")]
     GroupFull,
+    #[error("The other device needs TerraLink 0.8.0 or later")]
+    PeerNeedsUpdate,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +119,9 @@ pub struct PeerInfo {
     pub signal_bars: u8,
     /// What the apps show about this peer (labels, route kind, whether it can be called).
     pub status: PeerStatus,
+    /// Profile icon and colour: 0 = unknown (draw the default person), otherwise
+    /// `1 + icon * 16 + colour` with icon 0–15 and colour 0–9 (see the README).
+    pub avatar: u16,
 }
 
 /// How this device reaches a peer.
@@ -241,6 +247,9 @@ pub enum DeliveryStatus {
     Failed,
     /// The recipient opened the conversation (only from 0.5.3, and only if they send receipts).
     Read,
+    /// The recipient is away, and another device keeps the message for it in its mailbox
+    /// (0.8.0+). It still goes directly if the recipient comes back first.
+    Held,
 }
 
 /// Unread incoming messages in one conversation.
@@ -272,6 +281,67 @@ pub struct ChatMessage {
     pub is_request: bool,
     /// Set for messages (and call records) in a group chat; `recipient_id` is then None.
     pub group_id: Option<String>,
+    /// A voice message (`text` is then empty); play it with `get_voice_clip`.
+    pub voice: Option<VoiceInfo>,
+}
+
+/// A voice message's length and loudness outline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct VoiceInfo {
+    pub duration_ms: u32,
+    /// 40 bars, 0–255, relative to the loudest.
+    pub waveform: Vec<u8>,
+}
+
+/// What a ping found.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct PingResult {
+    /// Round trip in milliseconds; None when no answer came in time.
+    pub rtt_ms: Option<f32>,
+    pub hops_there: u8,
+    pub hops_back: u8,
+    /// How the answer came in, e.g. "Bluetooth via MBA-RFHN" or "Wi-Fi, direct".
+    pub route: String,
+    /// Signal of the link the answer came in on, e.g. "−62 dBm" (direct Bluetooth or LoRa).
+    pub signal: Option<String>,
+}
+
+/// The info view of one message (times in epoch seconds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct MessageInfo {
+    pub message_id: String,
+    pub is_outgoing: bool,
+    /// When the sender sent it (the sender's clock).
+    pub sent_at: u64,
+    /// Incoming: when it reached this device.
+    pub received_at: Option<u64>,
+    /// Outgoing direct messages: when the delivery and read receipts came.
+    pub delivered_at: Option<u64>,
+    pub read_at: Option<u64>,
+    pub hops: u8,
+    /// Incoming: how it came in, e.g. "Bluetooth via MBA-RFHN", "Wi-Fi, direct".
+    pub arrival: Option<String>,
+    /// Incoming over a direct Bluetooth or LoRa link: its signal then, e.g. "−62 dBm".
+    pub signal: Option<String>,
+    /// Outgoing: send attempts so far.
+    pub attempts: u32,
+    /// Incoming: a device that kept it in its mailbox handed it over.
+    pub from_mailbox: bool,
+    /// Outgoing: devices keeping it in their mailbox for the recipient.
+    pub mailbox_holders: u32,
+}
+
+/// Mail this device keeps for others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct MailboxUsage {
+    pub enabled: bool,
+    pub messages: u32,
+    pub recipients: u32,
+    pub bytes: u64,
 }
 
 /// A group chat, as this device knows it.
@@ -323,6 +393,8 @@ pub struct SavedPeerRecord {
     /// Last known alert sound mode and volume (255 = unknown).
     pub sound_mode: SoundMode,
     pub volume_percent: u8,
+    /// Last known profile icon (see `PeerInfo::avatar`).
+    pub avatar: u16,
 }
 
 /// How a call ended, from this device's point of view.
@@ -849,6 +921,70 @@ pub fn mark_group_read(group_id: String) {
 /// Calls every member of the group that can be reached for a call (up to 5); this device hosts.
 pub fn start_group_call(group_id: String, mode: CallMode) -> Result<(), TerraLinkError> {
     node()?.start_group_call(&group_id, mode)
+}
+
+// ---- 0.8.0: voice messages, deleting, ping, message info, mailbox, profile icon ----------
+
+pub fn send_voice_message(peer_id: String, pcm: Vec<i16>) -> Result<ChatMessage, TerraLinkError> {
+    node()?.send_voice_message(&peer_id, &pcm)
+}
+
+pub fn send_group_voice_message(group_id: String, pcm: Vec<i16>) -> Result<ChatMessage, TerraLinkError> {
+    node()?.send_group_voice_message(&group_id, &pcm)
+}
+
+pub fn get_voice_clip(message_id: String) -> Result<Vec<i16>, TerraLinkError> {
+    node()?.voice_clip(&message_id)
+}
+
+pub fn delete_message(message_id: String) -> bool {
+    node().map(|n| n.delete_message(&message_id)).unwrap_or(false)
+}
+
+pub fn delete_conversation(peer_id: String) {
+    if let Ok(n) = node() {
+        n.delete_conversation(&peer_id);
+    }
+}
+
+pub fn delete_group_history(group_id: String) {
+    if let Ok(n) = node() {
+        n.delete_group_history(&group_id);
+    }
+}
+
+pub fn delete_emergency_history() {
+    if let Ok(n) = node() {
+        n.delete_emergency_history();
+    }
+}
+
+pub fn ping_peer(peer_id: String) -> Result<PingResult, TerraLinkError> {
+    node()?.ping_peer(&peer_id)
+}
+
+pub fn get_message_info(message_id: String) -> Option<MessageInfo> {
+    node().ok()?.message_info(&message_id)
+}
+
+pub fn set_mailbox_enabled(enabled: bool) {
+    if let Ok(n) = node() {
+        n.set_mailbox_enabled(enabled);
+    }
+}
+
+pub fn get_mailbox_usage() -> Option<MailboxUsage> {
+    node().ok().map(|n| n.mailbox_usage())
+}
+
+pub fn set_avatar(avatar: u16) {
+    if let Ok(n) = node() {
+        n.set_avatar(avatar);
+    }
+}
+
+pub fn get_avatar() -> u16 {
+    node().map(|n| n.avatar()).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------

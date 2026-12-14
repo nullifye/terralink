@@ -182,7 +182,7 @@ impl DeviceMeta {
 }
 
 /// Dynamic status advertised with every beacon and announce.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct PeerStatus {
     /// Battery percentage; 255 = unknown / no battery.
@@ -200,6 +200,44 @@ pub struct PeerStatus {
     pub sound: u8,
     /// Ringer / output volume percentage; 255 = unknown.
     pub volume: u8,
+    /// Profile icon and colour (0.8.0+): `1 + icon * 16 + colour`; 0 = not said. Left off the
+    /// wire when 0, and never sent to older builds, which would reject the extra field.
+    pub avatar: u16,
+}
+
+/// Profile icons and colours each platform draws the same way.
+pub const AVATAR_ICONS: u16 = 16;
+pub const AVATAR_COLOURS: u16 = 10;
+
+/// A valid avatar value, or 0.
+pub fn clean_avatar(v: u16) -> u16 {
+    if v >= 1 && v - 1 < AVATAR_ICONS * 16 && (v - 1) % 16 < AVATAR_COLOURS {
+        v
+    } else {
+        0
+    }
+}
+
+impl Serialize for PeerStatus {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let with_avatar = self.avatar != 0;
+        let mut st = s.serialize_struct("PeerStatus", 8 + usize::from(with_avatar))?;
+        st.serialize_field("battery", &self.battery)?;
+        st.serialize_field("charging", &self.charging)?;
+        st.serialize_field("beacon_secs", &self.beacon_secs)?;
+        st.serialize_field("net", &self.net)?;
+        st.serialize_field("direct", &self.direct)?;
+        st.serialize_field("reach", &self.reach)?;
+        st.serialize_field("sound", &self.sound)?;
+        st.serialize_field("volume", &self.volume)?;
+        if with_avatar {
+            st.serialize_field("avatar", &self.avatar)?;
+        } else {
+            st.skip_field("avatar")?;
+        }
+        st.end()
+    }
 }
 
 impl Default for PeerStatus {
@@ -213,11 +251,27 @@ impl Default for PeerStatus {
             reach: 0,
             sound: 0,
             volume: 255,
+            avatar: 0,
         }
     }
 }
 
 impl PeerStatus {
+    /// This status, keeping `old`'s avatar when this one doesn't say (beacons and older
+    /// builds never carry it).
+    pub fn keep_avatar(mut self, old: &PeerStatus) -> Self {
+        if self.avatar == 0 {
+            self.avatar = old.avatar;
+        }
+        self
+    }
+
+    /// Without the avatar, for a device older than 0.8.0.
+    pub fn without_avatar(mut self) -> Self {
+        self.avatar = 0;
+        self
+    }
+
     pub fn sanitized(&self) -> Self {
         Self {
             battery: if self.battery <= 100 { self.battery } else { 255 },
@@ -228,6 +282,7 @@ impl PeerStatus {
             reach: self.reach,
             sound: if self.sound <= 4 { self.sound } else { 0 },
             volume: if self.volume <= 100 { self.volume } else { 255 },
+            avatar: clean_avatar(self.avatar),
         }
     }
 }
@@ -288,7 +343,7 @@ pub struct GroupEnvelope {
 }
 
 /// What a `GroupEnvelope` carries: a message signed by its sender's identity key.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GroupMsg {
     pub message_id: String,
     pub sender_name: String,
@@ -296,6 +351,85 @@ pub struct GroupMsg {
     pub ts: u64,
     #[serde(with = "serde_bytes")]
     pub ed_pub: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub sig: Vec<u8>,
+    /// One part of a voice message (0.8.0+); `text` is then the part's digest, which the
+    /// signature covers. Left off the wire otherwise, so 0.7.x members still read text
+    /// messages (and drop voice parts, which they can't decode).
+    #[serde(default)]
+    pub clip: Option<ClipPart>,
+}
+
+impl Serialize for GroupMsg {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("GroupMsg", 6 + usize::from(self.clip.is_some()))?;
+        st.serialize_field("message_id", &self.message_id)?;
+        st.serialize_field("sender_name", &self.sender_name)?;
+        st.serialize_field("text", &self.text)?;
+        st.serialize_field("ts", &self.ts)?;
+        st.serialize_field("ed_pub", serde_bytes::Bytes::new(&self.ed_pub))?;
+        st.serialize_field("sig", serde_bytes::Bytes::new(&self.sig))?;
+        match &self.clip {
+            Some(c) => st.serialize_field("clip", c)?,
+            None => st.skip_field("clip")?,
+        }
+        st.end()
+    }
+}
+
+/// One part of a voice message. The first part also names the clip's length and waveform.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClipPart {
+    pub message_id: String,
+    pub part: u8,
+    pub parts: u8,
+    pub ts: u64,
+    pub sender_name: String,
+    pub duration_ms: u32,
+    #[serde(with = "serde_bytes")]
+    pub waveform: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// Mailbox traffic between a sender, a device holding mail, and the recipient (0.8.0+).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum MailOp {
+    /// Keep `sealed` for `to` until `expires` (epoch seconds).
+    Deposit {
+        mail_id: String,
+        to: String,
+        expires: u64,
+        #[serde(with = "serde_bytes")]
+        sealed: Vec<u8>,
+    },
+    /// The holder keeps these.
+    Held { mail_ids: Vec<String> },
+    /// The holder won't keep these (its mailbox is off or full).
+    Refused { mail_ids: Vec<String> },
+    /// Mail kept for the recipient.
+    Deliver { items: Vec<MailItem> },
+    /// The recipient has these: the holder can forget them.
+    Taken { mail_ids: Vec<String> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MailItem {
+    pub mail_id: String,
+    #[serde(with = "serde_bytes")]
+    pub sealed: Vec<u8>,
+}
+
+/// What sealed mail holds: a `SecurePayload` from `from`, signed for its recipient.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MailInner {
+    pub from: String,
+    #[serde(with = "serde_bytes")]
+    pub ed_pub: Vec<u8>,
+    pub ts: u64,
+    #[serde(with = "serde_bytes")]
+    pub payload: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub sig: Vec<u8>,
 }
@@ -448,6 +582,14 @@ pub fn understands_groups(app: &str) -> bool {
     app_at_least(app, V0_7_0)
 }
 
+/// From 0.8.0: voice messages (`SecurePayload::ClipPart`, `GroupMsg::clip`), the mailbox
+/// (`SecurePayload::Mail`), ping (`Ping`/`Pong`) and profile icons (`PeerStatus::avatar`).
+const V0_8_0: (u32, u32, u32) = (0, 8, 0);
+
+pub fn understands_v8(app: &str) -> bool {
+    app_at_least(app, V0_8_0)
+}
+
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BatchedChat {
@@ -484,6 +626,13 @@ pub enum SecurePayload {
     },
     /// Group membership and keys (0.7.0+).
     Group(GroupControl),
+    /// One part of a voice message (0.8.0+; older builds drop unknown payloads).
+    ClipPart(ClipPart),
+    /// Mailbox traffic (0.8.0+).
+    Mail(MailOp),
+    /// Round-trip test (0.8.0+): answered with `Pong` carrying the hops the ping took.
+    Ping { nonce: u64 },
+    Pong { nonce: u64, hops: u8 },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -942,6 +1091,7 @@ impl RoutingTable {
             volume_percent: e.status.volume,
             signal_bars,
             status: Default::default(),
+            avatar: e.status.avatar,
         };
         info.status = crate::labels::peer_status_with(&info, self.relay_call(id));
         Some(info)
@@ -1200,6 +1350,7 @@ impl RoutingTable {
                     e.meta = meta;
                     changed = true;
                 }
+                let status = status.keep_avatar(&e.status);
                 if e.status != status {
                     e.status = status;
                     changed = true;
@@ -1274,7 +1425,7 @@ impl RoutingTable {
                 e.hops = 1;
                 e.name = name;
                 e.meta = meta;
-                e.status = status;
+                e.status = status.keep_avatar(&e.status);
                 e.last_seen = now;
                 e.last_seen_epoch = epoch;
                 (true, true)
@@ -1477,7 +1628,7 @@ impl RoutingTable {
         let epoch = now_epoch();
         let mut changed_ids = Vec::new();
         if let (Some(st), Some(e)) = (via_status, self.peers.get_mut(via)) {
-            let st = st.sanitized();
+            let st = st.sanitized().keep_avatar(&e.status);
             if e.status != st {
                 e.status = st;
                 changed_ids.push(via.to_string());
@@ -1519,7 +1670,7 @@ impl RoutingTable {
                     e.hops = hops;
                     e.name = name;
                     e.meta = meta;
-                    e.status = status;
+                    e.status = status.keep_avatar(&e.status);
                     e.last_seen = now;
                     e.last_seen_epoch = epoch;
                     changed_ids.push(p.id.clone());
@@ -1529,6 +1680,7 @@ impl RoutingTable {
                     // Fast routes beat slow ones, then fewer hops win, then a next hop on
                     // Wi-Fi beats one on Bluetooth.
                     if e.via.as_deref() == Some(via) || (new_slow, hops, new_cost) < (old_slow, e.hops, old_cost) {
+                        let status = status.keep_avatar(&e.status);
                         let changed = e.hops != hops
                             || e.via.as_deref() != Some(via)
                             || e.parent != parent
@@ -1651,6 +1803,7 @@ impl RoutingTable {
         let now = Instant::now();
         let with_parent = self.peers.get(neighbor).is_some_and(|n| supports_route_parent(&n.meta.app));
         let with_slow = self.peers.get(neighbor).is_some_and(|n| supports_slow(&n.meta.app));
+        let with_avatar = self.peers.get(neighbor).is_some_and(|n| understands_v8(&n.meta.app));
         let mut v: Vec<AnnouncedPeer> = self
             .peers
             .iter()
@@ -1660,7 +1813,7 @@ impl RoutingTable {
                 name: e.name.clone(),
                 hops: e.hops,
                 meta: e.meta.clone(),
-                status: e.status.clone(),
+                status: if with_avatar { e.status.clone() } else { e.status.clone().without_avatar() },
                 // Only what we actually know: a 2-hop peer's parent is its next hop; deeper
                 // ones need the parent our next hop reported (the next-hop fallback is a guess).
                 parent: match (&e.via, &e.parent) {
@@ -2083,6 +2236,7 @@ mod tests {
             reach: 2,
             sound: 2,
             volume: 60,
+            avatar: 0,
         };
         t.upsert_direct(&b, "B", &meta, &st, addr(2), now);
         let i = t.info(&b).unwrap();
@@ -2347,5 +2501,90 @@ mod tests {
         assert!(bytes.len() < 100, "{} bytes", bytes.len());
         let Wire::Env(back) = rmp_serde::from_slice::<Wire>(&bytes).unwrap() else { panic!() };
         assert_eq!(back.id, vec![9; 16]);
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct OldStatus {
+        battery: u8,
+        charging: bool,
+        beacon_secs: u32,
+        net: String,
+        direct: u16,
+        reach: u16,
+        sound: u8,
+        volume: u8,
+    }
+
+    #[test]
+    fn avatar_stays_off_the_wire_unless_set_and_off_for_older_neighbours() {
+        let st = PeerStatus { battery: 50, net: "Local LAN".into(), sound: 1, volume: 70, ..PeerStatus::default() };
+        let old = OldStatus { battery: 50, charging: false, beacon_secs: st.beacon_secs, net: "Local LAN".into(), direct: 0, reach: 0, sound: 1, volume: 70 };
+        // Without an icon: byte for byte the 0.7 layout, both ways.
+        let bytes = rmp_serde::to_vec(&st).unwrap();
+        assert_eq!(bytes, rmp_serde::to_vec(&old).unwrap());
+        assert_eq!(rmp_serde::from_slice::<OldStatus>(&bytes).unwrap(), old);
+        assert_eq!(rmp_serde::from_slice::<PeerStatus>(&rmp_serde::to_vec(&old).unwrap()).unwrap(), st);
+        // With one: it round-trips, and is cleaned on the way in.
+        let with = PeerStatus { avatar: 1 + 2 * 16 + 9, ..st.clone() };
+        assert_eq!(rmp_serde::from_slice::<PeerStatus>(&rmp_serde::to_vec(&with).unwrap()).unwrap(), with);
+        assert_eq!(PeerStatus { avatar: 11, ..st.clone() }.sanitized().avatar, 0, "colour 10 doesn't exist");
+        assert_eq!((clean_avatar(1), clean_avatar(250), clean_avatar(251), clean_avatar(0)), (1, 250, 0, 0));
+
+        // A peer's icon is passed on to 0.8.0 neighbours only.
+        let (a, b, n_old, n_new) = (pid('a'), pid('b'), pid('1'), pid('2'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        let meta = DeviceMeta { app: "0.8.0".into(), ..DeviceMeta::default() };
+        t.upsert_link(&b, "B", &meta, &with, DirectLink::Ip(addr(2)), now);
+        direct_v(&mut t, &n_old, addr(3), "0.7.2", now);
+        direct_v(&mut t, &n_new, addr(4), "0.8.0", now);
+        let icon_of = |v: Vec<AnnouncedPeer>| v.into_iter().find(|p| p.id == b).unwrap().status.avatar;
+        assert_eq!(icon_of(t.announce_for(&n_new)), with.avatar);
+        assert_eq!(icon_of(t.announce_for(&n_old)), 0);
+        // A later status without one (a beacon) keeps the icon known.
+        t.upsert_link(&b, "B", &meta, &st, DirectLink::Ip(addr(2)), now);
+        assert_eq!(t.info(&b).unwrap().avatar, with.avatar);
+    }
+
+    #[test]
+    fn group_voice_parts_stay_unreadable_to_older_members_and_text_stays_readable() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldGroupMsg {
+            message_id: String,
+            sender_name: String,
+            text: String,
+            ts: u64,
+            #[serde(with = "serde_bytes")]
+            ed_pub: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            sig: Vec<u8>,
+        }
+        let text = GroupMsg {
+            message_id: "m".into(),
+            sender_name: "A".into(),
+            text: "hi".into(),
+            ts: 7,
+            ed_pub: vec![1; 32],
+            sig: vec![2; 64],
+            clip: None,
+        };
+        let bytes = rmp_serde::to_vec(&text).unwrap();
+        assert_eq!(rmp_serde::from_slice::<OldGroupMsg>(&bytes).unwrap().text, "hi");
+        assert_eq!(rmp_serde::from_slice::<GroupMsg>(&bytes).unwrap(), text);
+        let clip = ClipPart {
+            message_id: "m".into(),
+            part: 0,
+            parts: 1,
+            ts: 7,
+            sender_name: "A".into(),
+            duration_ms: 1000,
+            waveform: vec![3; 40],
+            data: vec![4; 100],
+        };
+        let voice = GroupMsg { clip: Some(clip), ..text };
+        let bytes = rmp_serde::to_vec(&voice).unwrap();
+        assert!(rmp_serde::from_slice::<OldGroupMsg>(&bytes).is_err(), "0.7 drops it");
+        assert_eq!(rmp_serde::from_slice::<GroupMsg>(&bytes).unwrap(), voice);
     }
 }

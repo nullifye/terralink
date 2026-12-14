@@ -9,6 +9,8 @@
   <span title="Queued: waiting for a route" class="mark"><Icon name="clock" size={12} label="Queued" /></span>
 {:else if status === 'sent'}
   <span title="Sent into the mesh" class="mark" aria-label="Sent"><Slashes count={1} color="var(--text-2)" /></span>
+{:else if status === 'held'}
+  <span title="In a mailbox" class="mark" style="color:var(--text-2)"><Icon name="mailbox" size={12} label="In a mailbox" /></span>
 {:else if status === 'delivered'}
   <span title="Delivered" class="mark" aria-label="Delivered"><Slashes count={2} color="var(--success)" /></span>
 {:else if status === 'read'}

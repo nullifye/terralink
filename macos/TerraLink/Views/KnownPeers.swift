@@ -93,9 +93,12 @@ struct KnownPeerRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: record.isBlocked ? "hand.raised.fill" : "clock.arrow.circlepath")
-                .foregroundColor(selected ? .primary : (record.isBlocked ? .red : (record.isTrusted ? .green : .secondary)))
-                .frame(width: 18)
+            // The last known profile icon, unless blocked.
+            ProfileAvatar(avatar: record.isBlocked ? 0 : record.avatar, size: 18) {
+                Image(systemName: record.isBlocked ? "hand.raised.fill" : "clock.arrow.circlepath")
+                    .foregroundColor(selected ? .primary : (record.isBlocked ? .red : (record.isTrusted ? .green : .secondary)))
+            }
+            .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(record.displayName.isEmpty ? "Peer \(record.peerId.prefix(6))" : record.displayName)
@@ -123,7 +126,7 @@ struct KnownPeerRow: View {
 
     private var subtitle: String {
         let seen = PeerTelemetry.relativeTime(record.lastSeenEpoch, now: Date())
-        let count = record.connectionCount > 1 ? " · x\(record.connectionCount)" : ""
+        let count = record.connectionCount > 1 ? " · \(record.connectionCount)×" : ""
         return "~\(seen.prefix(1).lowercased() + seen.dropFirst())\(count)"
     }
 }

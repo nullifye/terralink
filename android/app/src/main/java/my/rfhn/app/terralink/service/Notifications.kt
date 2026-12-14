@@ -12,6 +12,7 @@ import android.media.RingtoneManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import my.rfhn.app.terralink.R
+import my.rfhn.app.terralink.core.messagePreview
 import my.rfhn.app.terralink.ui.MainActivity
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.ChatMessage
@@ -146,12 +147,13 @@ object Notifications {
         val missed = m.call != null
         val ptt = m.call?.mode == CallMode.PUSH_TO_TALK
         val text = when {
+            m.voice != null -> messagePreview(m)
             !missed -> m.text
             group -> if (ptt) "Missed group walkie-talkie" else "Missed group call"
             else -> "Missed ${if (ptt) "walkie-talkie" else "voice"} call"
         }
         // The location line shows as "📍 Location" in the one-line view; the expanded view keeps the coordinates.
-        val line = if (missed) text else uniffi.terralink_core.locationPreview(text)
+        val line = if (missed || m.voice != null) text else uniffi.terralink_core.locationPreview(text)
         val sender = if (group) "${m.senderName}: " else ""
         val n = NotificationCompat.Builder(ctx, if (emergency) CH_EMERGENCY else CH_MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_radio)

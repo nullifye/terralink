@@ -186,6 +186,8 @@
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
     <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></g></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.7 1.1Z"/></g></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></g></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 3h3l2 5-2.5 1.5a11 11 0 0 0 7 7L16 14l5 2v3a2 2 0 0 1-2 2A17 17 0 0 1 3 5a2 2 0 0 1 2-2Z"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></g></symbol>
@@ -295,6 +297,14 @@
           a ringback tone while the other side rings. Group calls and group walkie-talkie for up to 6 people. A call
           moves between Wi-Fi and Bluetooth without dropping. Uses the Opus codec at 10–20 kbps, with error correction
           for lost packets.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-mic"/></svg></div>
+        <h3>Voice messages</h3>
+        <p>Record up to a minute and send it like a text, in a chat or a group, over Wi-Fi or Bluetooth and through
+          relays. Clips are small (about 1.5 KB a second), end-to-end encrypted, and retried until they arrive.</p></div>
+      <div class="card"><div class="icon"><svg><use href="#i-inbox"/></svg></div>
+        <h3>A mailbox for people who are away</h3>
+        <p>When someone is out of reach, your message is sealed so only they can open it and left with up to two
+          nearby devices, which hand it over when they come back. It shows <b>In a mailbox</b> until then.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-group"/></svg></div>
         <h3>Group chats</h3>
         <p>Groups of up to 32 trusted people, with their own encryption key. Messages spread through the mesh like an
@@ -312,7 +322,8 @@
         <h3>Peer radar</h3>
         <p>See who's nearby and how to reach them: Wi-Fi, Bluetooth, LoRa or N hops away, signal bars for the
           route, distance estimated from Bluetooth signal, battery and whether their sound is on. Or see it all on
-          the mesh map.</p></div>
+          the mesh map. Ping anyone to see the round trip and the route, and pick a profile icon so friends
+          spot you.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-wifi"/></svg></div>
         <h3>Any local network</h3>
         <p>Works on shared Wi-Fi, a phone hotspot or an Android Wi-Fi Direct group with no router at all. With no
@@ -401,6 +412,8 @@
           <li><strong>Safety numbers</strong> let two people confirm they're talking to the right device.</li>
           <li><strong>Blocking is personal.</strong> A blocked peer can't reach you, and your device quietly keeps
             relaying for everyone else.</li>
+          <li><strong>Mailbox holders can't read your messages.</strong> They see who a message is from and for, and its
+            size, but not what it says. You can stop holding mail for others in Settings.</li>
           <li><strong>Read receipts are your choice.</strong> Turn them off and nobody sees when you've read their
             messages.</li>
           <li><strong>Internet is optional.</strong> The only online request is the update check, which you can turn off.</li>
@@ -415,7 +428,7 @@
             someone look farther away than they are.</li>
           <li><strong>Voice reaches up to 3 hops.</strong> Calls work over Wi-Fi and Bluetooth, directly or through
             up to 3 hops when every device on the way has TerraLink 0.7.0 or later. Over LoRa it's text only, up to
-            5 hops.</li>
+            5 hops, and voice messages wait for a Wi-Fi or Bluetooth route.</li>
           <li><strong>Group messages aren't confirmed.</strong> They have no delivery marks, so members out of range
             when a message is sent miss it.</li>
           <li><strong>Range depends on the radio.</strong> Each hop is limited by Wi-Fi, Bluetooth or LoRa

@@ -1,6 +1,6 @@
 // Small display helpers. Wording about peers comes from the core (PeerInfo.status); these only
 // pick colours and format times the Windows way.
-import type { BatteryLevel, PeerInfo, RouteKind } from './types'
+import type { BatteryLevel, Message, PeerInfo, RouteKind, VoiceInfo } from './types'
 
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -38,3 +38,12 @@ export const duration = (secs: number) =>
   secs >= 3600 ? `${Math.floor(secs / 3600)}:${pad2(Math.floor(secs / 60) % 60)}:${pad2(secs % 60)}` : `${pad2(Math.floor(secs / 60))}:${pad2(secs % 60)}`
 
 export const chunked = (s: string, n: number) => (s.match(new RegExp(`.{1,${n}}`, 'g')) ?? []).join(' ')
+
+/** "0:12", "1:00". */
+export const minSec = (secs: number) => `${Math.floor(secs / 60)}:${pad2(Math.floor(secs) % 60)}`
+
+/** "Voice message (0:12)", for previews and notifications. */
+export const voiceLabel = (v: VoiceInfo) => `Voice message (${minSec(Math.round(v.durationMs / 1000))})`
+
+/** A message's text for previews: a voice message's label, a location, or its text. */
+export const previewText = (m: Message) => (m.voice ? voiceLabel(m.voice) : m.body || (m.location ? 'Shared a location' : m.text))

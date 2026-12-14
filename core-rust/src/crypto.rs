@@ -32,6 +32,7 @@ const IDENTITY_CONTEXT: &[u8] = b"TL-noise-v1";
 const BROADCAST_CONTEXT: &[u8] = b"TL-bcast-v1";
 const VOICE_CONTEXT: &[u8] = b"TL-voice-v1";
 const GROUP_CONTEXT: &[u8] = b"TL-group-v1";
+const MAIL_CONTEXT: &[u8] = b"TL-mail-v1";
 const PEER_ID_CONTEXT: &[u8] = b"TL-peer-id";
 const PROOF_LEN: usize = 32 + 64;
 const IDENTITY_FILE_LEN: usize = 96;
@@ -144,6 +145,24 @@ impl Identity {
 
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
         self.signing.sign(msg).to_bytes()
+    }
+
+    /// Opens mail sealed to this identity with `mail_seal`; None when it isn't for us or was
+    /// tampered with.
+    pub fn mail_open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() < 32 + 24 + TAG_LEN {
+            return None;
+        }
+        let eph: [u8; 32] = sealed[..32].try_into().ok()?;
+        let shared = curve25519_dalek::MontgomeryPoint(eph).mul_clamped(self.signing.to_scalar_bytes()).to_bytes();
+        if shared == [0u8; 32] {
+            return None;
+        }
+        let mut buf = sealed[56..].to_vec();
+        mail_cipher(&shared, &eph, &self.peer_id)
+            .decrypt_in_place(XNonce::from_slice(&sealed[32..56]), self.peer_id.as_bytes(), &mut buf)
+            .ok()?;
+        Some(buf)
     }
 
     /// ed25519_pub || Ed25519(IDENTITY_CONTEXT || own X25519 static public key)
@@ -296,6 +315,73 @@ pub fn group_open(key: &[u8; 32], epoch: u32, group_id: &str, src: &str, nonce: 
         .decrypt_in_place(XNonce::from_slice(nonce), &group_aad(group_id, epoch, src), &mut buf)
         .ok()?;
     Some(buf)
+}
+
+// ---------------------------------------------------------------------------
+// Mail: sealed to a recipient's identity key, so it can wait with another device
+// ---------------------------------------------------------------------------
+
+fn mail_cipher(shared: &[u8; 32], eph: &[u8; 32], recipient_id: &str) -> XChaCha20Poly1305 {
+    let mut h = Blake2s256::new();
+    h.update(MAIL_CONTEXT);
+    h.update(shared);
+    h.update(eph);
+    h.update(recipient_id.as_bytes());
+    let k: [u8; 32] = h.finalize().into();
+    XChaCha20Poly1305::new(Key::from_slice(&k))
+}
+
+/// Seals `plain` for the identity whose Ed25519 key is `recipient_ed`: an ephemeral X25519
+/// key agreed with the recipient's key (in its Montgomery form). Only the recipient can open
+/// it; the device holding it sees nothing but its size. Layout: ephemeral public key (32),
+/// nonce (24), ciphertext and tag.
+pub fn mail_seal(recipient_ed: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
+    let recipient = VerifyingKey::from_bytes(recipient_ed).ok()?.to_montgomery();
+    let eph_secret = random_bytes::<32>();
+    let eph = curve25519_dalek::MontgomeryPoint::mul_base_clamped(eph_secret).to_bytes();
+    let shared = recipient.mul_clamped(eph_secret).to_bytes();
+    if shared == [0u8; 32] {
+        return None;
+    }
+    let recipient_id = peer_id_from_ed(recipient_ed);
+    let nonce = random_bytes::<24>();
+    let mut buf = plain.to_vec();
+    mail_cipher(&shared, &eph, &recipient_id)
+        .encrypt_in_place(XNonce::from_slice(&nonce), recipient_id.as_bytes(), &mut buf)
+        .ok()?;
+    let mut out = Vec::with_capacity(56 + buf.len());
+    out.extend_from_slice(&eph);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&buf);
+    Some(out)
+}
+
+/// A short hex digest of `data`, prefixed with `label` (signed in place of a group voice
+/// message part's text, so the signature covers the clip).
+pub fn digest_hex(label: &str, data: &[u8]) -> String {
+    let mut h = Blake2s256::new();
+    h.update(data);
+    format!("{label}:{}", to_hex(&h.finalize()))
+}
+
+/// Canonical bytes the sender signs inside sealed mail: bound to the recipient, so mail can't
+/// be re-sealed for someone else under the sender's name.
+pub fn mail_signing_input(to: &str, ts: u64, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(MAIL_CONTEXT.len() + 16 + to.len() + payload.len());
+    v.extend_from_slice(MAIL_CONTEXT);
+    v.extend_from_slice(&(to.len() as u32).to_be_bytes());
+    v.extend_from_slice(to.as_bytes());
+    v.extend_from_slice(&ts.to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// Verifies the sender's signature on mail and that its key belongs to `from`.
+pub fn verify_mail(from: &str, ed_pub: &[u8], sig: &[u8], to: &str, ts: u64, payload: &[u8]) -> bool {
+    let Ok(pk) = <[u8; 32]>::try_from(ed_pub) else {
+        return false;
+    };
+    peer_id_from_ed(&pk) == from && verify_ed(ed_pub, &mail_signing_input(to, ts, payload), sig)
 }
 
 // ---------------------------------------------------------------------------
@@ -778,6 +864,26 @@ mod tests {
         assert!(!verify_broadcast(&id.peer_id, &id.ed_public, &sig, "m1", "Alpha", "HELP", 5));
         let other = Identity::generate().unwrap();
         assert!(!verify_broadcast(&other.peer_id, &id.ed_public, &sig, "m1", "Alpha", "help", 5));
+    }
+
+    #[test]
+    fn mail_opens_only_for_its_recipient() {
+        let bob = Identity::generate().unwrap();
+        let eve = Identity::generate().unwrap();
+        let sealed = mail_seal(&bob.ed_public, b"see you at the hut").unwrap();
+        assert_eq!(bob.mail_open(&sealed).as_deref(), Some(&b"see you at the hut"[..]));
+        assert_eq!(eve.mail_open(&sealed), None);
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(bob.mail_open(&tampered), None);
+        assert_eq!(bob.mail_open(&sealed[..40]), None);
+
+        // The sender's signature binds the recipient: it can't be replayed to someone else.
+        let alice = Identity::generate().unwrap();
+        let sig = alice.sign(&mail_signing_input(&bob.peer_id, 9, b"payload"));
+        assert!(verify_mail(&alice.peer_id, &alice.ed_public, &sig, &bob.peer_id, 9, b"payload"));
+        assert!(!verify_mail(&alice.peer_id, &alice.ed_public, &sig, &eve.peer_id, 9, b"payload"));
+        assert!(!verify_mail(&eve.peer_id, &alice.ed_public, &sig, &bob.peer_id, 9, b"payload"));
     }
 
     #[test]

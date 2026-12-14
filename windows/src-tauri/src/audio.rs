@@ -1,7 +1,8 @@
 //! Call audio: the default microphone and speaker (WASAPI on Windows) wired to the core's
 //! real-time C ABI, which takes and gives 16 kHz mono. Devices run at their own rate (usually
 //! 48 kHz), so samples are resampled on the audio threads without allocating or locking.
-//! Also plays the ringback tone while the other device rings.
+//! Also plays the ringback tone while the other device rings, and lends its microphone capture
+//! to voice-message recording (see `voice.rs`).
 //!
 //! cpal streams can't move between threads, so they live on one control thread that this
 //! module talks to over a channel.
@@ -78,7 +79,10 @@ impl Audio {
 
 fn call_streams() -> Result<Vec<Stream>, String> {
     let out = output_stream(Source::Core)?;
-    let input = input_stream()?;
+    let input = input_stream(|block| {
+        // SAFETY: `block` holds `block.len()` initialised samples.
+        unsafe { terralink_core::terralink_audio_write_capture(block.as_ptr(), block.len()) };
+    })?;
     Ok(vec![out, input])
 }
 
@@ -103,15 +107,17 @@ fn output_stream(source: Source) -> Result<Stream, String> {
     Ok(stream)
 }
 
-fn input_stream() -> Result<Stream, String> {
+/// The default microphone, downmixed and resampled to 16 kHz mono; `sink` gets 10 ms blocks on
+/// the audio thread (it must not block). Used for calls and for recording voice messages.
+pub fn input_stream(sink: impl FnMut(&[i16]) + Send + 'static) -> Result<Stream, String> {
     let device = cpal::default_host().default_input_device().ok_or("no microphone found")?;
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let stream = match format {
-        SampleFormat::F32 => build_input::<f32>(&device, &config),
-        SampleFormat::I16 => build_input::<i16>(&device, &config),
-        SampleFormat::U16 => build_input::<u16>(&device, &config),
+        SampleFormat::F32 => build_input::<f32>(&device, &config, sink),
+        SampleFormat::I16 => build_input::<i16>(&device, &config, sink),
+        SampleFormat::U16 => build_input::<u16>(&device, &config, sink),
         other => return Err(format!("unsupported microphone format {other}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
@@ -202,14 +208,18 @@ fn build_output<T: SizedSample + FromSample<f32>>(
         .map_err(|e| e.to_string())
 }
 
-fn build_input<T: SizedSample>(device: &cpal::Device, config: &StreamConfig) -> Result<Stream, String>
+fn build_input<T: SizedSample>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    mut sink: impl FnMut(&[i16]) + Send + 'static,
+) -> Result<Stream, String>
 where
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
     let step = CORE_RATE / config.sample_rate.0 as f64;
     // Averages the device samples that fall in each 16 kHz slot (a simple low-pass), then hands
-    // the core a block at a time.
+    // the sink a block at a time.
     let (mut phase, mut sum, mut count) = (0.0f64, 0.0f32, 0u32);
     let mut block = [0i16; BLOCK];
     let mut filled = 0usize;
@@ -230,8 +240,7 @@ where
                         sum = 0.0;
                         count = 0;
                         if filled == BLOCK {
-                            // SAFETY: `block` holds BLOCK initialised samples.
-                            unsafe { terralink_core::terralink_audio_write_capture(block.as_ptr(), BLOCK) };
+                            sink(&block);
                             filled = 0;
                         }
                     }

@@ -128,14 +128,18 @@ private fun KnownRow(k: SavedPeerRecord, onOpen: (String) -> Unit) {
         Modifier.fillMaxWidth().clickable { onOpen(k.peerId) }.padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconTile(
-            if (k.isBlocked) Icons.Filled.Block else Icons.Filled.History,
-            when {
-                k.isBlocked -> tl.red
-                k.isTrusted -> tl.green
-                else -> tl.secondary
-            },
-        )
+        val tile: @Composable () -> Unit = {
+            IconTile(
+                if (k.isBlocked) Icons.Filled.Block else Icons.Filled.History,
+                when {
+                    k.isBlocked -> tl.red
+                    k.isTrusted -> tl.green
+                    else -> tl.secondary
+                },
+            )
+        }
+        // A blocked peer keeps the block tile; others show their last known profile icon.
+        if (k.isBlocked) tile() else ProfileAvatar(k.avatar, 34.dp, fallback = tile)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -146,7 +150,7 @@ private fun KnownRow(k: SavedPeerRecord, onOpen: (String) -> Unit) {
                 Spacer(Modifier.width(6.dp))
                 TrustBadges(k)
             }
-            val seen = if (k.connectionCount > 1u) " · x${k.connectionCount}" else ""
+            val seen = if (k.connectionCount > 1u) " · ${k.connectionCount}×" else ""
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "~${PeerTelemetry.relativeTime(k.lastSeenEpoch).replaceFirstChar { it.lowercase() }}$seen",

@@ -4,14 +4,24 @@
 import { attention, call, on, windowFocused } from './api'
 import type {
   ActiveCall, BluetoothState, CallMode, CallStats, Connectivity, Fix, GroupInfo, KnownPeer, LocalIdentity, LoraState,
-  Message, PeerInfo, PinnedSite, RadioStatus, UnreadCount,
+  MailboxUsage, Message, PeerInfo, PinnedSite, RadioStatus, UnreadCount,
 } from './types'
 import { EMERGENCY, groupIdOf, groupKey } from './types'
+import { previewText } from './format'
 import { updater } from './updater.svelte'
 
 export type BeaconMode = 'emergency' | 'eco'
 export const beaconSeconds = (m: BeaconMode) => (m === 'emergency' ? 5 : 30)
 export const beaconLabel = (m: BeaconMode) => (m === 'emergency' ? 'Emergency (5 s)' : 'Eco (30 s)')
+
+/** A question before something that can't be undone (deleting a message or a chat). */
+export interface Confirmation {
+  message: string
+  confirm: string
+  /** The button that backs out (default "Cancel"). */
+  dismiss?: string
+  run: () => void
+}
 
 /** What the content pane shows: a conversation (Emergency, a peer or a group), the mesh map or Settings. */
 export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'settings' }
@@ -45,6 +55,13 @@ class App {
   connectivity = $state<Connectivity>({ mode: 'Offline', address: null })
   trustedOnly = $state(false)
   readReceipts = $state(true)
+  /** This PC's profile icon (0 = not set). */
+  avatar = $state(0)
+  /** The mailbox kept here for others (null until the radio starts). */
+  mailbox = $state<MailboxUsage | null>(null)
+  /** Message whose info dialog is open. */
+  infoMessage = $state<string | null>(null)
+  confirmation = $state<Confirmation | null>(null)
   lastError = $state<string | null>(null)
   /** Peer awaiting the "Block?" confirmation. */
   blockCandidate = $state<string | null>(null)
@@ -173,6 +190,8 @@ class App {
       this.peers = Object.fromEntries(list.map((p) => [p.peerId, p]))
       this.trustedOnly = await call<boolean>('trusted_only')
       this.readReceipts = await call<boolean>('read_receipts')
+      this.avatar = await call<number>('avatar')
+      await this.refreshMailbox()
       this.bluetooth = await call<BluetoothState>('bluetooth_state')
       this.lora = await call<LoraState>('lora_state')
       // The first time the radio starts, show what is ready and what still needs a hand.
@@ -221,6 +240,21 @@ class App {
   async setReadReceipts(enabled: boolean) {
     if (!this.running) return
     this.readReceipts = await call<boolean>('set_read_receipts', { enabled })
+  }
+
+  async setAvatar(avatar: number) {
+    if (!this.running) return
+    this.avatar = await call<number>('set_avatar', { avatar })
+  }
+
+  async refreshMailbox() {
+    if (!this.running) return
+    this.mailbox = await call<MailboxUsage | null>('mailbox_usage')
+  }
+
+  async setMailboxEnabled(enabled: boolean) {
+    if (!this.running) return
+    this.mailbox = await call<MailboxUsage | null>('set_mailbox_enabled', { enabled })
   }
 
   // ---- Peers, trust ----
@@ -377,6 +411,42 @@ class App {
     }
   }
 
+  /** Deletes a message from this PC (an outgoing one still waiting is no longer sent). */
+  async deleteMessage(m: Message) {
+    try {
+      await call<boolean>('delete_message', { messageId: m.messageId })
+    } catch (e) {
+      this.lastError = `Couldn't delete the message: ${e}`
+      return
+    }
+    for (const [key, list] of Object.entries(this.messages)) {
+      if (list.some((x) => x.messageId === m.messageId)) this.messages[key] = list.filter((x) => x.messageId !== m.messageId)
+    }
+    if (m.groupId && this.groupPreviews[m.groupId]?.messageId === m.messageId) {
+      delete this.groupPreviews[m.groupId]
+      this.refreshPreview(m.groupId)
+    }
+    await this.refreshUnread()
+  }
+
+  /** Deletes a conversation's messages from this PC (the Emergency Channel, a peer or a group). */
+  async deleteChat(key: string) {
+    const groupId = groupIdOf(key)
+    try {
+      if (groupId) await call('delete_group_history', { groupId })
+      else if (key === EMERGENCY) await call('delete_emergency_history')
+      else await call('delete_conversation', { peerId: key })
+    } catch (e) {
+      this.lastError = `Couldn't delete the chat: ${e}`
+      return
+    }
+    this.messages[key] = []
+    this.hasEarlier[key] = false
+    if (groupId) delete this.groupPreviews[groupId]
+    call('clear_notifications', { channelKey: key })
+    await this.refreshUnread()
+  }
+
   /** Unread counts come from the core, so they survive restarts. Blocked peers don't show. */
   private async refreshUnread() {
     const counts: Record<string, number> = {}
@@ -432,7 +502,9 @@ class App {
     await this.refreshUnread()
     const group = m.groupId ? this.groups[m.groupId] : undefined
     const emergency = !m.groupId && !m.recipientId
-    const text = m.call ? `Missed ${m.groupId ? 'group ' : ''}${m.call.mode === 'pushToTalk' ? 'walkie-talkie' : 'voice'} call` : m.text
+    const text = m.call
+      ? `Missed ${m.groupId ? 'group ' : ''}${m.call.mode === 'pushToTalk' ? 'walkie-talkie' : 'voice'} call`
+      : m.voice ? previewText(m) : m.text
     call('notify_message', {
       title: m.groupId ? (group?.name ?? 'Group') : emergency ? `Emergency · ${m.senderName}` : m.senderName,
       body: m.groupId ? `${m.senderName}: ${text}` : text,

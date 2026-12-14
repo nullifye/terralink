@@ -5,6 +5,7 @@ import android.util.Log
 import my.rfhn.app.terralink.audio.CallAudio
 import my.rfhn.app.terralink.audio.Ringback
 import my.rfhn.app.terralink.audio.Ringer
+import my.rfhn.app.terralink.audio.VoicePlayer
 import my.rfhn.app.terralink.net.NetworkWatch
 import my.rfhn.app.terralink.net.WifiDirect
 import my.rfhn.app.terralink.service.Notifications
@@ -27,6 +28,8 @@ import uniffi.terralink_core.ChatMessage
 import uniffi.terralink_core.DeliveryStatus
 import uniffi.terralink_core.GroupInfo
 import uniffi.terralink_core.LocalIdentity
+import uniffi.terralink_core.MailboxUsage
+import uniffi.terralink_core.MessageInfo
 import uniffi.terralink_core.NodeConfig
 import uniffi.terralink_core.NodeEventHandler
 import uniffi.terralink_core.PeerDetails
@@ -37,6 +40,7 @@ import uniffi.terralink_core.SavedPeerRecord
 import uniffi.terralink_core.SoundMode
 import uniffi.terralink_core.TerraLinkException
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * App-wide state holder around the Rust core. Core callbacks arrive on the core's
@@ -119,6 +123,12 @@ object NodeRepository {
     /** Every peer seen before (trusted first, then most recent), from the core's database. */
     private val _known = MutableStateFlow<List<SavedPeerRecord>>(emptyList())
     val known: StateFlow<List<SavedPeerRecord>> = _known.asStateFlow()
+
+    /** This device's profile icon (see ProfileIcon): 0 = none. */
+    private val _avatar = MutableStateFlow<UShort>(0u)
+    val avatar: StateFlow<UShort> = _avatar.asStateFlow()
+    /** Picked while the radio was off: applied when it starts. */
+    @Volatile private var pendingAvatar: UShort? = null
 
     private val _trustedOnly = MutableStateFlow(false)
     val trustedOnly: StateFlow<Boolean> = _trustedOnly.asStateFlow()
@@ -231,6 +241,9 @@ object NodeRepository {
         sound?.let { (m, v) -> uniffi.terralink_core.setSoundStatus(m, v) }
         _trustedOnly.value = uniffi.terralink_core.getTrustedOnlyMode()
         _readReceipts.value = uniffi.terralink_core.getReadReceipts()
+        pendingAvatar?.let { uniffi.terralink_core.setAvatar(it) }
+        pendingAvatar = null
+        _avatar.value = uniffi.terralink_core.getAvatar()
         refreshKnown()
         loadChannel(Channel.Emergency)
         refreshGroups()
@@ -256,6 +269,7 @@ object NodeRepository {
         networkWatch.stop()
         statsJob?.cancel()
         callAudio.stop()
+        VoicePlayer.stop()
         uniffi.terralink_core.stopNode()
         _running.value = false
         _peers.value = emptyMap()
@@ -485,6 +499,114 @@ object NodeRepository {
         }
     }
 
+    /**
+     * Sends a voice message (16 kHz mono PCM, 0.5–60 s). Encoding takes a moment, so it runs off
+     * the main thread; errors show in the banner.
+     */
+    fun sendVoice(channel: Channel, pcm: ShortArray) {
+        if (channel == Channel.Emergency) return
+        scope.launch {
+            try {
+                val m = when (channel) {
+                    is Channel.Peer -> uniffi.terralink_core.sendVoiceMessage(channel.peerId, pcm.asList())
+                    is Channel.Group -> uniffi.terralink_core.sendGroupVoiceMessage(channel.groupId, pcm.asList())
+                    Channel.Emergency -> return@launch
+                }
+                // Also reported through on_message_received; add it here in case that came first.
+                addMessage(channelKey(m), m)
+            } catch (e: Exception) {
+                _error.value = when (e) {
+                    is TerraLinkException.VoiceNeedsWifi -> "Voice messages need a Wi-Fi or Bluetooth route."
+                    is TerraLinkException.PeerNeedsUpdate -> when (channel) {
+                        is Channel.Peer -> "${peerName(channel.peerId)} needs TerraLink 0.8.0 or later for voice messages."
+                        else -> "Some members need TerraLink 0.8.0 or later for voice messages."
+                    }
+                    is TerraLinkException.InvalidInput -> "Voice messages can be half a second to a minute long."
+                    is TerraLinkException.NotGroupAdmin, is TerraLinkException.GroupNotFound, is TerraLinkException.GroupFull ->
+                        groupError(e, "Voice message not sent")
+                    else -> "Voice message not sent: ${describe(e)}"
+                }
+            }
+        }
+    }
+
+    private fun addMessage(key: String, m: ChatMessage) {
+        _messages.update { all ->
+            val list = all[key] ?: return@update all
+            if (list.any { it.messageId == m.messageId }) all else all + (key to (list + m))
+        }
+    }
+
+    /** Removes a message from this device (a message still waiting to go out is cancelled too). */
+    fun deleteMessage(messageId: String) {
+        if (VoicePlayer.state.value?.messageId == messageId) VoicePlayer.stop()
+        _messages.update { all ->
+            all.mapValues { (_, list) -> if (list.none { it.messageId == messageId }) list else list.filter { it.messageId != messageId } }
+        }
+        if (_running.value) scope.launch { uniffi.terralink_core.deleteMessage(messageId) }
+    }
+
+    /** Deletes a conversation's history on this device; the list empties at once. */
+    fun deleteChat(channel: Channel) {
+        if (!_running.value) return
+        VoicePlayer.stop()
+        _messages.update { it + (channel.key to emptyList()) }
+        _hasEarlier.update { it + (channel.key to false) }
+        _unread.update { it - channel.key }
+        Notifications.cancelMessages(app, channel.key)
+        scope.launch {
+            when (channel) {
+                Channel.Emergency -> uniffi.terralink_core.deleteEmergencyHistory()
+                is Channel.Peer -> uniffi.terralink_core.deleteConversation(channel.peerId)
+                is Channel.Group -> uniffi.terralink_core.deleteGroupHistory(channel.groupId)
+            }
+            refreshUnread()
+        }
+    }
+
+    /** Timestamps, route and mailbox details of one message (call off the main thread). */
+    fun messageInfo(messageId: String): MessageInfo? =
+        if (_running.value) uniffi.terralink_core.getMessageInfo(messageId) else null
+
+    /**
+     * Pings a peer: label/value rows for peer info (round trip, hops, route, signal, or why not).
+     * Blocks up to about 10 s: call it off the main thread.
+     */
+    fun ping(peerId: String): List<Pair<String, String>> = try {
+        val r = uniffi.terralink_core.pingPeer(peerId)
+        val rtt = r.rttMs
+        if (rtt == null) listOf("Result" to "No reply")
+        else buildList {
+            add("Round trip" to "${rtt.roundToInt()} ms")
+            if (r.hopsThere.toInt() > 0 || r.hopsBack.toInt() > 0) add("Hops" to "${r.hopsThere} there · ${r.hopsBack} back")
+            r.route.ifBlank { null }?.let { add("Route" to it) }
+            r.signal?.ifBlank { null }?.let { add("Signal" to it) }
+        }
+    } catch (e: TerraLinkException.PeerNeedsUpdate) {
+        listOf("Result" to "Needs TerraLink 0.8.0 or later")
+    } catch (e: TerraLinkException.PeerNotFound) {
+        listOf("Result" to "Not reachable")
+    } catch (e: Exception) {
+        listOf("Result" to "Failed: ${describe(e)}")
+    }
+
+    // ---------------------------------------------------------------- mailbox & profile icon
+
+    fun mailboxUsage(): MailboxUsage? = if (_running.value) uniffi.terralink_core.getMailboxUsage() else null
+
+    fun setMailboxEnabled(on: Boolean) {
+        if (_running.value) uniffi.terralink_core.setMailboxEnabled(on)
+    }
+
+    fun setAvatar(value: UShort) {
+        _avatar.value = value
+        if (_running.value) uniffi.terralink_core.setAvatar(value) else pendingAvatar = value
+    }
+
+    /** A peer's profile icon, live or last known; 0 = none. */
+    fun avatarOf(peerId: String): UShort =
+        _peers.value[peerId]?.avatar?.takeIf { it.toInt() != 0 } ?: knownPeer(peerId)?.avatar ?: 0u
+
     fun addPeer(ip: String, port: UShort = LISTEN_PORT) {
         try {
             uniffi.terralink_core.registerExternalPeer(ip, port)
@@ -670,10 +792,7 @@ object NodeRepository {
 
         override fun onMessageReceived(message: ChatMessage) {
             val key = channelKey(message)
-            _messages.update { all ->
-                val list = all[key] ?: return@update all
-                if (list.any { it.messageId == message.messageId }) all else all + (key to (list + message))
-            }
+            addMessage(key, message)
             // Call-history entries only alert for calls the user missed; message requests
             // (strangers in trusted-only mode) never alert.
             val call = message.call
@@ -702,6 +821,7 @@ object NodeRepository {
             when (state) {
                 CallState.RINGING_INCOMING, CallState.RINGING_OUTGOING, CallState.RINGING_REMOTE -> {
                     _call.value = ActiveCall(peerId, state, mode, groupId)
+                    scope.launch(Dispatchers.Main) { VoicePlayer.stop() }
                     // The caller hears the other phone ringing.
                     if (state == CallState.RINGING_REMOTE) ringback.start()
                     if (state == CallState.RINGING_INCOMING) {
@@ -789,5 +909,6 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.NotGroupAdmin -> "only the group's creator can do that"
     is TerraLinkException.GroupNotFound -> "this group no longer exists here"
     is TerraLinkException.GroupFull -> "groups hold up to 32 people"
+    is TerraLinkException.PeerNeedsUpdate -> "the other device needs a newer version of TerraLink"
     else -> e.message ?: e.javaClass.simpleName
 }

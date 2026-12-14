@@ -65,7 +65,7 @@ private const val NAME_LIMIT = 64
 fun groupPreview(g: GroupInfo, last: ChatMessage?): String = when {
     last == null -> if (g.left) "You're no longer in this group" else memberCountLabel(g.members.size)
     last.call != null -> last.text
-    else -> "${if (last.isOutgoing) "You" else last.senderName}: ${uniffi.terralink_core.locationPreview(last.text)}"
+    else -> "${if (last.isOutgoing) "You" else last.senderName}: ${my.rfhn.app.terralink.core.messagePreview(last)}"
 }
 
 fun memberCountLabel(n: Int) = if (n == 1) "1 member" else "$n members"

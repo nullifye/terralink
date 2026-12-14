@@ -342,6 +342,7 @@ mod tests {
             reachable_peers: 0,
             sound_mode: SoundMode::Unknown,
             volume_percent: 255,
+            avatar: 0,
             signal_bars: 3,
             status: PeerStatus::default(),
         }

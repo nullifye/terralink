@@ -1,7 +1,7 @@
 # Project TerraLink — Off-Grid P2P Emergency & Local Communication
 
-Zero-internet peer-to-peer text messaging, group chats, multi-hop mesh relay, and full-duplex / push-to-talk voice
-(1:1 and group, up to 3 hops) over local
+Zero-internet peer-to-peer text and voice messaging, group chats, multi-hop mesh relay, a mailbox for people who are
+away, and full-duplex / push-to-talk voice (1:1 and group, up to 3 hops) over local
 wireless networks (shared Wi-Fi/LAN, mobile hotspot, Android Wi-Fi Direct group), with Bluetooth LE links when there
 is no Wi-Fi and Meshtastic LoRa radios for kilometre range. See [PRD.md](PRD.md).
 
@@ -20,11 +20,13 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
 | Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
+| Voice messages | Opus 16 kHz mono, 12 kbps, 20 ms frames, up to 60 s (about 90 KB), sent end-to-end encrypted in 16 KB parts that are put back together, acknowledged and retried like a text message |
+| Mailbox | A message for someone who is away is sealed to their identity key (X25519 from their Ed25519 key, XChaCha20-Poly1305) and signed by the sender, then left with up to two reachable devices, which hand it over when the recipient comes back |
 | Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member leaves or is removed |
 | Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; voice as raw UDP over IP, or as link frames ahead of other traffic over Bluetooth |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
 | Voice | Opus 16 kHz / 20 ms with in-band FEC: 20 kbps over Wi-Fi, 16 kbps over Bluetooth or relays, 10 kbps (two frames per packet) on Bluetooth Long Range or a congested link; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; relayed packets carry a 34-byte routing header in front and stay end-to-end encrypted; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; up to 5 streams mixed for group calls; lock-free SPSC rings, no allocation on the audio thread |
-| Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent → Delivered → Read, or Failed), unread counts that survive a restart, paged history and search |
+| Storage | SQLite (bundled) in WAL mode, 1 MB page cache, message status (Pending → Sent or In a mailbox → Delivered → Read, or Failed), when each message was sent, received, delivered and read, and how it arrived; unread counts that survive a restart, paged history and search |
 | Shared UI rules | `labels.rs` works out what both apps show about a peer (route kind, whether it can be called, distance, signal, route, battery, sound and beacon labels) and hands it over in `PeerInfo.status`, so Android, the Mac and Windows always agree |
 
 ## Prerequisites
@@ -185,7 +187,8 @@ publishes the release, and the apps find it on their next check.
 ## Messages
 
 - **Status marks** on your messages, short to tall from left to right: a clock while queued, `/` sent, `//`
-  delivered (green), `///` read (blue), or a red mark when delivery failed.
+  delivered (green), `///` read (blue), or a red mark when delivery failed. A tray means *In a mailbox*: the
+  recipient is away and another device keeps the message for them (see [Mailbox](#mailbox-for-people-who-are-away)).
 - **Read receipts** are sent when you open a chat. They go only to devices on 0.5.3 or later, and you can turn them
   off in Settings (Privacy); then you don't send any.
 - **Retry:** long-press (Android) or right-click (Mac, Windows) a failed message and choose *Retry*. It gets a fresh 12
@@ -194,6 +197,49 @@ publishes the release, and the apps find it on their next check.
   button (⌘F on the Mac, Ctrl+F on Windows) finds messages in the open chat; picking a result jumps to it and highlights it.
 - **Unread counts** are stored with the messages, so they survive a restart. They show inside the chat bubble in the
   Nearby list. Missed calls count too; message requests and blocked peers never do.
+- **Delete and cancel:** long-press or right-click a message and choose *Delete*. On a message still waiting to go
+  out it reads *Cancel sending*, and the message is never sent, unless it is already in another device's mailbox,
+  where it can't be called back. *Delete chat* in a chat's menu clears the whole conversation on this device.
+- **Message info:** *Info* in the same menu shows when the message was sent, received, delivered and read, how many
+  hops it took, the link it arrived on (for example *Bluetooth via Aisyah's phone* or *Wi-Fi, direct*), the signal
+  of that link for Bluetooth and LoRa, the send attempts, and whether it came from a mailbox.
+
+## Voice messages
+
+- With the message field empty, the send button becomes a microphone. Tap or click it to record, and send or cancel
+  when done; recording stops and sends by itself at 60 s. Recording is off during a call.
+- Voice messages work in direct chats and groups, over Wi-Fi and Bluetooth, relays included. They are not sent over
+  LoRa, which is too slow for them: while the only route crosses a radio the message waits, and recording to such a
+  peer says *Voice messages need a Wi-Fi or Bluetooth route*.
+- The clip is Opus at 12 kbps (about 1.5 KB a second) with a 40-bar waveform for the bubble. It travels in parts of up
+  to 16 KB inside the end-to-end encrypted session and appears once every part is in; a part that is lost is sent
+  again with the next retry, like a text message.
+- Both sides need 0.8.0 or later. In groups, members on older versions get the texts but not the voice messages.
+
+## Mailbox for people who are away
+
+- When someone you write to has been out of reach for a minute, TerraLink leaves the message with up to two other
+  devices you can reach that run 0.8.0 or later. When the recipient comes within reach of one of them, it hands the
+  message over, and the delivery mark comes back to you once you are in reach of the recipient again. Until then your
+  message shows *In a mailbox*, and it keeps waiting for 7 days instead of failing after 24 hours. Your own device
+  still tries to deliver it directly too; the recipient keeps whichever copy comes first.
+- This needs the recipient's identity key, which your device learns the first time you talk. A first message to
+  someone you have never reached waits for them as before.
+- **Privacy:** the message is sealed to the recipient's identity key and signed by you, so the devices holding it
+  can't read or change it, and the recipient checks that it really came from you. Holders do see who it is from,
+  who it is for, when it was left and its size.
+- **Holding for others** is on by default (*Hold messages for others* in Settings). Turning it off deletes what this
+  device keeps. Limits per device:
+
+  | Limit | Value |
+  |---|---|
+  | One message | 20 KB (a voice message is kept as its parts) |
+  | All mail kept | 8 MB; the oldest is dropped first |
+  | From one sender | 100 messages, 1 MB |
+  | For one recipient | 200 messages |
+  | Kept for | 7 days |
+
+- The idea comes from the propagation nodes of [Reticulum MeshChat](https://github.com/liamcottle/reticulum-meshchat).
 
 ## Groups
 
@@ -377,8 +423,13 @@ Tap a chat header (or click it on the Mac or Windows) to open the peer info scre
     relayed peers show "N hops". Expect ±50 % or worse through walls and pockets. To calibrate, hold two devices
     1 m apart and set `TX_POWER_1M_DBM` to the RSSI shown in the info screen. Readings older than 30 s count as
     unknown.
-  - **Latency:** from delivery receipts and handshake round trips. There is no extra pinging.
+  - **Latency:** from delivery receipts, handshake round trips and pings.
   - **Chat statistics.**
+- **Ping:** the *Ping* button sends an encrypted ping and shows the round trip, the hops each way, and how the answer
+  came in, for example *42 ms · 2 hops there, 2 back · Wi-Fi via Aisyah's phone*. It needs 0.8.0 or later on both
+  devices.
+- **Profile icon:** pick one of 16 icons and 10 colours in Settings. It shows next to your name on other devices on
+  0.8.0 or later. Like the name, it is self-chosen and not verified.
 - **Safety number:** 30 digits derived from both devices' Ed25519 identity keys (BLAKE2s, sorted, so both sides show
   the same number). Compare it in person, then switch on *Mark as verified*. A PeerID is a hash of its key, so a
   verified PeerID can never silently change keys.
@@ -406,11 +457,13 @@ Tap a chat header (or click it on the Mac or Windows) to open the peer info scre
 
   | Limit | Allowed |
   |---|---|
-  | Direct messages per sender | burst of 10, then 1 every 2 s. A sender who empties the bucket is muted for 60 s, and dropped messages get no delivery receipt, so the sender's app retries later. |
+  | Direct messages per sender | burst of 10, then 1 every 2 s (a voice message counts once, when complete). A sender who empties the bucket is muted for 60 s, and dropped messages get no delivery receipt, so the sender's app retries later. |
   | Call invites per sender | 1 every 15 s. A redial right after a decline is declined automatically; an answered call resets this. |
   | Emergency broadcasts per sender | burst of 10, then 1 every 5 s (signature checked first) |
   | Group messages per sender | burst of 20, then 1/s |
   | Relayed voice per sender | burst of 120, then 60 packets/s |
+  | Mailbox deposits per sender | burst of 40, then 1 every 2 s |
+  | Pings answered per sender | burst of 10, then 1/s |
   | Handshakes per sender | burst of 6, then 1 every 10 s |
   | Relayed envelopes per sender | burst of 60, then 10/s |
   | Frames per direct link | burst of 300, then 60/s |

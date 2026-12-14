@@ -90,6 +90,8 @@ impl NodeEventHandler for Bridge {
     }
 
     fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode, group_id: Option<String>) {
+        let active = !matches!(state, CallState::Ended | CallState::Rejected);
+        crate::voice::call_changed(&self.app, active, state == CallState::Connected);
         {
             let shared = self.app.state::<AppState>();
             let mut audio = shared.audio.lock().unwrap();

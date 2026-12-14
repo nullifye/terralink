@@ -1055,6 +1055,7 @@ fn lora_bridges_two_wifi_sites() {
     assert_eq!(a.start_call(b.peer_id(), CallMode::FullDuplex), Err(TerraLinkError::VoiceNeedsWifi));
     assert_eq!(x.start_call(y.peer_id(), CallMode::PushToTalk), Err(TerraLinkError::VoiceNeedsWifi));
     assert_eq!(a.send_direct_message(b.peer_id(), &"x".repeat(1500)), Err(TerraLinkError::TooLongForLora));
+    assert_eq!(a.send_voice_message(b.peer_id(), &speech(2.0)).map(|_| ()), Err(TerraLinkError::VoiceNeedsWifi));
     assert!(a.send_direct_message(x.peer_id(), &"x".repeat(1500)).is_ok(), "Wi-Fi peers take long texts");
 
     // The radio goes away: everything behind it goes with it.
@@ -1701,4 +1702,205 @@ fn group_call_buttons_follow_members_coming_into_reach() {
     // C stops: A hears nobody can be called.
     c.stop();
     wait_until("A hears the group can't call", Duration::from_secs(15), || ra.group(&gid).is_some_and(|g| !g.can_call));
+}
+
+/// `secs` of a rising and falling tone at 16 kHz, as a microphone would give it.
+fn speech(secs: f32) -> Vec<i16> {
+    let n = (secs * 16_000.0) as usize;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            let level = 0.2 + 0.6 * (t * 1.3).sin().abs();
+            (level * 12_000.0 * (t * 2.0 * std::f32::consts::PI * 220.0).sin()) as i16
+        })
+        .collect()
+}
+
+fn status_of(n: &Node, peer: &str, id: &str) -> Option<DeliveryStatus> {
+    n.history(Some(peer), 50).into_iter().find(|m| m.message_id == id).map(|m| m.status)
+}
+
+fn avatar_seen(n: &Node, id: &str) -> u16 {
+    peer_of(n, id).map(|p| p.avatar).unwrap_or(0)
+}
+
+#[test]
+fn voice_messages_ping_info_avatar_and_delete_across_a_relay() {
+    let v = chain(&["VoxAlpha", "VoxBravo", "VoxCharlie"], "0.8.0");
+    let ((a, ra), (b, rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    wait_both(a, c, 2);
+
+    // A short one to the neighbour, a long one (several parts) through the relay.
+    let short = a.send_voice_message(b.peer_id(), &speech(3.0)).unwrap();
+    let long = a.send_voice_message(c.peer_id(), &speech(25.0)).unwrap();
+    assert!(short.voice.as_ref().is_some_and(|v| v.waveform.len() == 40 && v.duration_ms == 3000));
+    assert!(short.text.is_empty());
+    wait_until("B gets the short clip", Duration::from_secs(15), || rb.got(&short.message_id));
+    wait_until("C gets the long clip", Duration::from_secs(20), || rc.got(&long.message_id));
+    wait_until("both Delivered", Duration::from_secs(15), || {
+        status_of(a, c.peer_id(), &long.message_id) == Some(DeliveryStatus::Delivered)
+            && status_of(a, b.peer_id(), &short.message_id) == Some(DeliveryStatus::Delivered)
+    });
+    let got = rc.messages.lock().unwrap().iter().find(|m| m.message_id == long.message_id).cloned().unwrap();
+    assert_eq!((got.hops, got.voice.as_ref().map(|v| v.duration_ms)), (2, Some(25_000)));
+    assert_eq!(c.history(Some(a.peer_id()), 5)[0].voice, got.voice, "stored with its waveform");
+    let pcm = c.voice_clip(&long.message_id).unwrap();
+    assert_eq!(pcm.len(), 25 * 16_000);
+    assert!(pcm.iter().any(|&s| s.unsigned_abs() > 2_000), "sound, not silence");
+    assert_eq!(a.voice_clip(&long.message_id).unwrap().len(), pcm.len(), "the sender keeps it too");
+    assert!(ra.statuses.lock().unwrap().iter().all(|(_, s)| *s != DeliveryStatus::Failed));
+
+    // Message info on both ends.
+    let info = c.message_info(&long.message_id).unwrap();
+    assert!(!info.is_outgoing && info.received_at.is_some() && info.hops == 2);
+    assert_eq!(info.arrival.as_deref(), Some("Wi-Fi via VoxBravo"));
+    assert_eq!((info.signal, info.from_mailbox), (None, false));
+    let info = b.message_info(&short.message_id).unwrap();
+    assert_eq!(info.arrival.as_deref(), Some("Wi-Fi, direct"));
+    let info = a.message_info(&long.message_id).unwrap();
+    assert!(info.is_outgoing && info.delivered_at.is_some() && info.attempts >= 1 && info.arrival.is_none());
+    let text = a.send_direct_message(c.peer_id(), "and in words").unwrap();
+    wait_until("C gets the text", Duration::from_secs(10), || rc.got(&text));
+    assert_eq!(c.message_info(&text).unwrap().arrival.as_deref(), Some("Wi-Fi via VoxBravo"));
+
+    // Ping, one hop and two.
+    let p = a.ping_peer(c.peer_id()).unwrap();
+    assert!(p.rtt_ms.is_some_and(|ms| ms > 0.0 && ms < 5_000.0), "{p:?}");
+    assert_eq!((p.hops_there, p.hops_back, p.route.as_str()), (2, 2, "Wi-Fi via VoxBravo"));
+    let p = b.ping_peer(a.peer_id()).unwrap();
+    assert_eq!((p.hops_there, p.hops_back, p.route.as_str()), (1, 1, "Wi-Fi, direct"));
+    assert_eq!(a.ping_peer(a.peer_id()), Err(TerraLinkError::PeerNotFound));
+
+    // A profile icon reaches neighbours and, through them, the rest.
+    let icon = 1 + 3 * 16 + 5;
+    a.set_avatar(icon);
+    assert_eq!(a.avatar(), icon);
+    wait_until("B sees A's icon", Duration::from_secs(15), || avatar_seen(b, a.peer_id()) == icon);
+    wait_until("C sees A's icon", Duration::from_secs(15), || avatar_seen(c, a.peer_id()) == icon);
+    a.set_avatar(9_999);
+    assert_eq!(a.avatar(), 0, "out of range is the default");
+
+    // Deleting a message and a whole conversation.
+    assert!(c.delete_message(&text));
+    assert!(!c.delete_message(&text));
+    assert!(c.message_info(&text).is_none());
+    c.delete_conversation(a.peer_id());
+    assert!(c.history(Some(a.peer_id()), 10).is_empty());
+    assert!(c.voice_clip(&long.message_id).is_err(), "its clip goes too");
+}
+
+#[test]
+fn cancelling_a_queued_message_stops_it_going_out() {
+    let (a, _ra) = start_in("CancelAlpha", &std::env::temp_dir().join(format!("tl-test-ca-{}", uuid_like())).to_string_lossy(), 0, "0.8.0");
+    let (b, rb) = start_in("CancelBravo", &std::env::temp_dir().join(format!("tl-test-cb-{}", uuid_like())).to_string_lossy(), 0, "0.8.0");
+    let gone = a.send_direct_message(b.peer_id(), "never mind").unwrap();
+    let kept = a.send_direct_message(b.peer_id(), "this one").unwrap();
+    assert!(a.delete_message(&gone), "cancelled while pending");
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_until("B gets the one kept", Duration::from_secs(15), || rb.got(&kept));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!rb.got(&gone));
+}
+
+#[test]
+fn group_voice_reaches_new_members_and_spares_older_ones() {
+    // Old (0.7) — A — B: the old member gets the texts and keeps its link, but no voice.
+    let v = chain(&["GvAlpha", "GvBravo"], "0.8.0");
+    let (old, rold) = start_v7("GvOld7");
+    let old = Arc::new(old);
+    old.register_external_peer("127.0.0.1", v[0].0.port()).unwrap();
+    wait_hops(&v[0].0, old.peer_id(), 1);
+    wait_hops(&v[1].0, old.peer_id(), 2);
+    let nodes = vec![v[0].clone(), v[1].clone(), (old.clone(), rold.clone())];
+    let gid = make_group(&nodes);
+    let ((a, ra), (_, rb)) = (&v[0], &v[1]);
+
+    let clip = a.send_group_voice_message(&gid, &speech(20.0)).unwrap();
+    assert_eq!(clip.group_id.as_deref(), Some(gid.as_str()));
+    assert!(ra.got(&clip.message_id));
+    wait_until("B gets the group clip", Duration::from_secs(20), || rb.got(&clip.message_id));
+    let got = rb.messages.lock().unwrap().iter().find(|m| m.message_id == clip.message_id).cloned().unwrap();
+    assert_eq!((got.group_id.as_deref(), got.voice.map(|v| v.duration_ms)), (Some(gid.as_str()), Some(20_000)));
+    assert_eq!(v[1].0.voice_clip(&clip.message_id).unwrap().len(), 20 * 16_000);
+
+    let text = a.send_group_message(&gid, "words still reach everyone").unwrap();
+    wait_until("old member gets the text", Duration::from_secs(15), || rold.got(&text));
+    // (A real 0.7 build can't decode a part and drops it: see the wire tests in mesh.rs.)
+    assert_eq!(hops_to(&old, a.peer_id()), Some(1), "link stays up");
+
+    // Direct voice, ping and the profile icon are for 0.8.0 and later.
+    assert_eq!(a.send_voice_message(old.peer_id(), &speech(2.0)).map(|_| ()), Err(TerraLinkError::PeerNeedsUpdate));
+    assert_eq!(a.ping_peer(old.peer_id()), Err(TerraLinkError::PeerNeedsUpdate));
+    a.set_avatar(1 + 16 + 2);
+    wait_until("B sees the icon", Duration::from_secs(15), || avatar_seen(&v[1].0, a.peer_id()) == 19);
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(avatar_seen(&old, a.peer_id()), 0, "not sent to 0.7");
+    let dm = a.send_direct_message(old.peer_id(), "still here").unwrap();
+    wait_until("old node gets a DM", Duration::from_secs(15), || rold.got(&dm));
+}
+
+#[test]
+fn a_mailbox_hands_messages_to_a_peer_who_was_away() {
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().into_owned();
+    let (adir, cdir) = (tmp("MailAlpha"), tmp("MailCharlie"));
+    let (a, ra) = start_in("MailAlpha", &adir, 0, "0.8.0");
+    let (b, _rb) = start_in("MailBravo", &tmp("MailBravo"), 0, "0.8.0");
+    let (c, rc) = start_in("MailCharlie", &cdir, 0, "0.8.0");
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+    let (aid, cid) = (a.peer_id().to_string(), c.peer_id().to_string());
+    wait_hops(&a, &cid, 2);
+    // A and C have talked before, so A knows C's key.
+    let hello = a.send_direct_message(&cid, "hello").unwrap();
+    wait_until("C gets hello", Duration::from_secs(10), || rc.got(&hello));
+    wait_until("hello Delivered", Duration::from_secs(10), || status_of(&a, &cid, &hello) == Some(DeliveryStatus::Delivered));
+
+    // C goes away; A writes anyway and B holds it.
+    c.stop();
+    drop(c);
+    drop(rc);
+    wait_until("A loses C", Duration::from_secs(20), || hops_to(&a, &cid).is_none());
+    a.set_mail_delay_secs(0);
+    let text = a.send_direct_message(&cid, "for when you are back").unwrap();
+    let voice = a.send_voice_message(&cid, &speech(20.0)).unwrap().message_id;
+    wait_until("both held", Duration::from_secs(20), || {
+        status_of(&a, &cid, &text) == Some(DeliveryStatus::Held) && status_of(&a, &cid, &voice) == Some(DeliveryStatus::Held)
+    });
+    assert!(ra.statuses.lock().unwrap().iter().any(|(m, s)| m == &text && *s == DeliveryStatus::Held));
+    assert_eq!(a.message_info(&text).unwrap().mailbox_holders, 1);
+    let u = b.mailbox_usage();
+    assert!(u.enabled && u.messages >= 3 && u.recipients == 1 && u.bytes > 20_000, "{u:?}");
+
+    // A leaves too. C comes back and gets both from B.
+    a.stop();
+    drop(a);
+    let (c, rc) = start_in("MailCharlie", &cdir, 0, "0.8.0");
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("C gets the text from the mailbox", Duration::from_secs(30), || rc.got(&text));
+    wait_until("C gets the clip from the mailbox", Duration::from_secs(30), || rc.got(&voice));
+    let m = rc.messages.lock().unwrap().iter().find(|m| m.message_id == text).cloned().unwrap();
+    assert_eq!((m.sender_id.as_str(), m.text.as_str(), m.sender_name.as_str()), (aid.as_str(), "for when you are back", "MailAlpha"));
+    assert!(c.message_info(&text).unwrap().from_mailbox);
+    assert_eq!(c.voice_clip(&voice).unwrap().len(), 20 * 16_000);
+    wait_until("B lets go once taken", Duration::from_secs(15), || b.mailbox_usage().messages == 0);
+
+    // A returns and learns both were delivered.
+    let (a, _ra) = start_in("MailAlpha", &adir, 0, "0.8.0");
+    a.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_until("A sees both Delivered", Duration::from_secs(30), || {
+        status_of(&a, &cid, &text) == Some(DeliveryStatus::Delivered) && status_of(&a, &cid, &voice) == Some(DeliveryStatus::Delivered)
+    });
+    assert_eq!(rc.messages.lock().unwrap().iter().filter(|m| m.message_id == text).count(), 1, "once, not twice");
+
+    // With the mailbox off, B holds nothing.
+    b.set_mailbox_enabled(false);
+    c.stop();
+    drop(c);
+    wait_until("A loses C again", Duration::from_secs(20), || hops_to(&a, &cid).is_none());
+    a.set_mail_delay_secs(0);
+    let later = a.send_direct_message(&cid, "nobody holds this").unwrap();
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(status_of(&a, &cid, &later), Some(DeliveryStatus::Pending));
+    assert_eq!(b.mailbox_usage().messages, 0);
 }

@@ -8,6 +8,8 @@
   import KnownRow from './KnownRow.svelte'
   import MenuFlyout, { type MenuItem } from './MenuFlyout.svelte'
   import PeerRow from './PeerRow.svelte'
+  import ProfileAvatar from './ProfileAvatar.svelte'
+  import { previewText } from '../lib/format'
   import { updater } from '../lib/updater.svelte'
 
   let showAllKnown = $state(false)
@@ -48,7 +50,7 @@
   function preview(m: Message | undefined, memberCount: number): string {
     if (!m) return `${memberCount} member${memberCount === 1 ? '' : 's'}`
     if (m.call) return m.call.mode === 'pushToTalk' ? 'Group walkie-talkie' : 'Group call'
-    return `${m.isOutgoing ? 'You' : m.senderName}: ${m.body || (m.location ? 'Shared a location' : m.text)}`
+    return `${m.isOutgoing ? 'You' : m.senderName}: ${previewText(m)}`
   }
 
   function keyActivate(e: KeyboardEvent, key: string) {
@@ -170,7 +172,9 @@
 
   <footer class="foot">
     <button class="subtle me" title="Change your display name" onclick={startRename}>
-      <span class="avatar"><Icon name="person" size={16} /></span>
+      <ProfileAvatar value={app.avatar} size={28}>
+        <span class="avatar"><Icon name="person" size={16} /></span>
+      </ProfileAvatar>
       <span class="who">
         <span class="body-strong ellipsis">{app.identity?.displayName ?? app.displayName}</span>
         <span class="caption tertiary mono ellipsis">ID {app.identity?.peerId.slice(0, 8) ?? ''}</span>

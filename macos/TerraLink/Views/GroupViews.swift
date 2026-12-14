@@ -209,7 +209,7 @@ struct GroupRow: View {
             return ptt ? "Group walkie-talkie" : "Group call"
         }
         let who = m.isOutgoing ? "You" : m.senderName
-        return "\(who): \(locationPreview(text: m.text).replacingOccurrences(of: "\n", with: " "))"
+        return "\(who): \(messagePreview(m).replacingOccurrences(of: "\n", with: " "))"
     }
 }
 

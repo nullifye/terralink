@@ -151,6 +151,12 @@ final class AppModel: ObservableObject {
     /// Core view of attached LoRa radios, and pinned sites (refreshed while Settings shows them).
     @Published private(set) var radios: [RadioStatus] = []
     @Published private(set) var pinned: [PinnedSite] = []
+    /// This device's profile icon (0 = none; see `ProfileIcon`).
+    @Published private(set) var avatar: UInt16 = 0
+    /// What this device keeps for peers who are away (refreshed while Settings shows it).
+    @Published private(set) var mailbox: MailboxUsage?
+    /// Plays voice messages, one at a time.
+    let player = VoicePlayer()
     /// The Meshtastic LoRa radio driver.
     let lora = LoraRadio()
 
@@ -446,6 +452,9 @@ final class AppModel: ObservableObject {
             for p in listPeers() { peers[p.peerId] = p }
             trustedOnly = getTrustedOnlyMode()
             readReceipts = getReadReceipts()
+            avatar = getAvatar()
+            refreshMailbox()
+            player.onError = { [weak self] in self?.lastError = $0 }
             // The first time the radio starts, show what is ready and what still needs a hand.
             if !UserDefaults.standard.bool(forKey: "setupCheckShown") {
                 UserDefaults.standard.set(true, forKey: "setupCheckShown")
@@ -521,6 +530,7 @@ final class AppModel: ObservableObject {
         sound?.stop()
         sound = nil
         audio.stop()
+        player.stop()
         ble.stop()
         lora.stop()
         stopNode()
@@ -608,6 +618,137 @@ final class AppModel: ObservableObject {
         } catch {
             lastError = "Message not sent: \(describe(error))"
         }
+    }
+
+    // MARK: - Voice messages
+
+    /// Sends a recorded clip (16 kHz mono) to a direct or group chat. The core encodes it, so this
+    /// runs off the main thread; the message shows up through `messageReceived`.
+    func sendVoice(_ pcm: [Int16], to channel: Channel) {
+        let name: String
+        switch channel {
+        case .emergency: return
+        case .peer(let id): name = peerName(id)
+        case .group(let id): name = groupName(id)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { () throws -> ChatMessage in
+                if case .group(let id) = channel { return try sendGroupVoiceMessage(groupId: id, pcm: pcm) }
+                return try sendVoiceMessage(peerId: channel.key, pcm: pcm)
+            }
+            DispatchQueue.main.async { self.voiceSent(result, channel: channel, name: name) }
+        }
+    }
+
+    private func voiceSent(_ result: Result<ChatMessage, Error>, channel: Channel, name: String) {
+        switch result {
+        case .success(let m):
+            messageReceived(m)
+        case .failure(let error):
+            let group: Bool
+            if case .group = channel { group = true } else { group = false }
+            switch error as? TerraLinkError {
+            case .VoiceNeedsWifi:
+                lastError = "Voice messages need a Wi-Fi or Bluetooth route."
+            case .PeerNeedsUpdate:
+                lastError = group ? "Everyone in \(name) needs TerraLink 0.8.0 or later for voice messages."
+                    : "\(name) needs TerraLink 0.8.0 or later for voice messages."
+            case .InvalidInput:
+                lastError = "Voice messages can be 0.5 to 60 seconds long."
+            default:
+                lastError = "Voice message not sent: \(describe(error))"
+            }
+        }
+    }
+
+    // MARK: - Deleting
+
+    /// Deletes a message from this device; one still waiting to go out is cancelled too.
+    func delete(_ m: ChatMessage) {
+        if player.current == m.messageId || player.loading == m.messageId { player.stop() }
+        _ = deleteMessage(messageId: m.messageId)
+        for (key, list) in messages where list.contains(where: { $0.messageId == m.messageId }) {
+            messages[key] = list.filter { $0.messageId != m.messageId }
+        }
+        if let gid = m.groupId, groupLast[gid]?.messageId == m.messageId {
+            groupLast[gid] = getGroupHistory(groupId: gid, limit: 1).last
+        }
+        refreshUnread()
+    }
+
+    /// Deletes a whole conversation's history from this device.
+    func deleteChat(_ channel: Channel) {
+        player.stop()
+        switch channel {
+        case .emergency: deleteEmergencyHistory()
+        case .peer(let id): deleteConversation(peerId: id)
+        case .group(let id):
+            deleteGroupHistory(groupId: id)
+            groupLast[id] = nil
+        }
+        messages[channel.key] = []
+        hasEarlier[channel.key] = false
+        refreshUnread()
+        notifier.clear(channelKey: channel.key)
+    }
+
+    // MARK: - Message info, ping, mailbox and profile icon
+
+    func messageInfo(_ messageId: String) -> MessageInfo? {
+        isRunning ? getMessageInfo(messageId: messageId) : nil
+    }
+
+    /// Pings a peer (blocks up to ~10 s in the core, so off the main thread) and describes the
+    /// answer: "42 ms · 2 hops there, 2 back · Wi-Fi via X · −62 dBm".
+    func ping(_ peerId: String, done: @escaping ([(String, String)]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try pingPeer(peerId: peerId) }
+            DispatchQueue.main.async { done(Self.pingRows(result)) }
+        }
+    }
+
+    /// A ping's outcome as label/value rows for peer info.
+    nonisolated static func pingRows(_ result: Result<PingResult, Error>) -> [(String, String)] {
+        switch result {
+        case .success(let r):
+            guard let rtt = r.rttMs else { return [("Result", "No reply")] }
+            var rows = [("Round trip", "\(Int(rtt.rounded())) ms")]
+            if r.hopsThere > 0 || r.hopsBack > 0 {
+                rows.append(("Hops", "\(r.hopsThere) there · \(r.hopsBack) back"))
+            }
+            if !r.route.isEmpty { rows.append(("Route", r.route)) }
+            if let s = r.signal, !s.isEmpty { rows.append(("Signal", s)) }
+            return rows
+        case .failure(let error):
+            switch error as? TerraLinkError {
+            case .PeerNeedsUpdate: return [("Result", "Needs TerraLink 0.8.0 or later")]
+            case .PeerNotFound: return [("Result", "Not reachable")]
+            default: return [("Result", "Failed: \(describe(error))")]
+            }
+        }
+    }
+
+    func refreshMailbox() {
+        let m = isRunning ? getMailboxUsage() : nil
+        if m != mailbox { mailbox = m }
+    }
+
+    func setMailbox(_ enabled: Bool) {
+        guard isRunning else { return }
+        setMailboxEnabled(enabled: enabled)
+        refreshMailbox()
+    }
+
+    func setProfileAvatar(_ value: UInt16) {
+        guard isRunning else { return }
+        setAvatar(avatar: value)
+        avatar = getAvatar()
+    }
+
+    /// A peer's profile icon, live or last known (0 = none).
+    func avatar(of peerId: String) -> UInt16 {
+        if let p = peers[peerId], p.avatar != 0 { return p.avatar }
+        return knownPeer(peerId)?.avatar ?? 0
     }
 
     // MARK: - Peer telemetry
@@ -856,14 +997,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func withMicrophone(_ action: @escaping () -> Void) {
+    /// Runs `action` once the microphone may be used, asking the first time.
+    func withMicrophone(purpose: String = "calls", _ action: @escaping () -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             action()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 DispatchQueue.main.async {
-                    if granted { action() } else { self.lastError = "Microphone access is required for calls." }
+                    if granted { action() } else { self.lastError = "Microphone access is required for \(purpose)." }
                 }
             }
         default:
@@ -891,6 +1033,7 @@ func describe(_ error: Error) -> String {
         case .NotGroupAdmin: return "Only the group's creator can do that"
         case .GroupNotFound: return "This group no longer exists here"
         case .GroupFull: return "Groups hold up to 32 people"
+        case .PeerNeedsUpdate: return "the other device needs TerraLink 0.8.0 or later"
         }
     }
     return error.localizedDescription

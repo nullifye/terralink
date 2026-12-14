@@ -1,6 +1,23 @@
 package my.rfhn.app.terralink.ui
 
 import androidx.activity.compose.BackHandler
+import android.Manifest
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.height
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import my.rfhn.app.terralink.audio.VoiceFormat
+import my.rfhn.app.terralink.audio.VoicePlayer
+import my.rfhn.app.terralink.audio.VoiceRecorder
+import my.rfhn.app.terralink.core.clipDuration
+import uniffi.terralink_core.VoiceInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -311,6 +328,96 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
         clearShare()
     }
 
+    // Voice messages (direct and group chats): tap the mic to record, then send or throw away.
+    var recorder by remember(channel.key) { mutableStateOf<VoiceRecorder?>(null) }
+    var elapsed by remember(channel.key) { mutableLongStateOf(0L) }
+    fun startRecording() {
+        if (call != null || recorder != null) return
+        VoicePlayer.stop()
+        val r = VoiceRecorder.start(ctx)
+        if (r == null) {
+            NodeRepository.reportError("Couldn't open the microphone")
+            return
+        }
+        elapsed = 0L
+        recorder = r
+    }
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startRecording() else NodeRepository.reportError("Microphone isn't allowed for TerraLink")
+    }
+    fun mic() {
+        if (VoiceRecorder.allowed(ctx)) startRecording() else askMic.launch(Manifest.permission.RECORD_AUDIO)
+    }
+    fun cancelRecording() {
+        recorder?.cancel()
+        recorder = null
+    }
+    fun sendRecording() {
+        val r = recorder ?: return
+        recorder = null
+        val pcm = r.finish()
+        if (pcm.size * 1000L / VoiceFormat.RATE < VoiceFormat.MIN_MS) {
+            Toast.makeText(ctx, "Too short to send", Toast.LENGTH_SHORT).show()
+            return
+        }
+        NodeRepository.sendVoice(channel, pcm)
+    }
+    LaunchedEffect(recorder) {
+        val r = recorder ?: return@LaunchedEffect
+        while (true) {
+            elapsed = r.elapsedMs
+            // A minute at most: it sends by itself.
+            if (r.full || elapsed >= VoiceFormat.MAX_MS) {
+                sendRecording()
+                break
+            }
+            delay(100)
+        }
+    }
+    // A call takes the microphone.
+    LaunchedEffect(call != null) { if (call != null) cancelRecording() }
+    DisposableEffect(channel.key) { onDispose { recorder?.cancel() } }
+
+    // Message menu actions: Info and Delete / Cancel sending.
+    var infoId by remember(channel.key) { mutableStateOf<String?>(null) }
+    var deleting by remember(channel.key) { mutableStateOf<ChatMessage?>(null) }
+    var chatMenu by remember(channel.key) { mutableStateOf(false) }
+    var deletingChat by remember(channel.key) { mutableStateOf(false) }
+    infoId?.let { id ->
+        val m = messages.firstOrNull { it.messageId == id }
+        if (m == null) infoId = null else MessageInfoSheet(m) { infoId = null }
+    }
+    deleting?.let { m ->
+        val cancel = m.isOutgoing && (m.status == DeliveryStatus.PENDING || m.status == DeliveryStatus.HELD)
+        IosAlert(
+            title = if (cancel) "Cancel sending?" else "Delete this message?",
+            message = if (cancel) "If it's already in a mailbox on another device, it may still arrive."
+            else "It's removed from this device only.",
+            onDismiss = { deleting = null },
+            actions = listOf(
+                AlertAction(if (cancel) "Keep" else "Cancel") { deleting = null },
+                AlertAction(if (cancel) "Cancel sending" else "Delete", bold = true, destructive = true) {
+                    deleting = null
+                    NodeRepository.deleteMessage(m.messageId)
+                },
+            ),
+        )
+    }
+    if (deletingChat) {
+        IosAlert(
+            title = "Delete this chat?",
+            message = "All its messages are removed from this device only.",
+            onDismiss = { deletingChat = false },
+            actions = listOf(
+                AlertAction("Cancel") { deletingChat = false },
+                AlertAction("Delete", bold = true, destructive = true) {
+                    deletingChat = false
+                    NodeRepository.deleteChat(channel)
+                },
+            ),
+        )
+    }
+
     Scaffold(
         containerColor = tl.bg,
         contentWindowInsets = WindowInsets(0),
@@ -333,7 +440,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                             } else if (groupId != null) {
                                 GroupAvatar(if (group?.left == true) tl.secondary else tl.accent, Modifier.size(34.dp))
                             } else {
-                                Icon(Icons.Filled.AccountCircle, null, tint = tl.accent, modifier = Modifier.size(34.dp))
+                                ProfileAvatar(NodeRepository.avatarOf(peerId!!), 34.dp, fraction = 20f / 24f)
                             }
                             Spacer(Modifier.width(10.dp))
                             Column {
@@ -381,23 +488,34 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                 Icon(Icons.Filled.Search, "Search messages", tint = tl.accent)
                             }
                         }
-                        if (groupId != null) {
-                            val enabled = group != null && group.canCall && !groupLeft && call == null
-                            val tint = if (enabled) tl.accent else tl.secondary.copy(alpha = 0.4f)
-                            IconButton(onClick = { NodeRepository.placeGroupCall(groupId, CallMode.FULL_DUPLEX) }, enabled = enabled) {
-                                Icon(Icons.Filled.Call, "Call group", tint = tint)
-                            }
-                            IconButton(onClick = { NodeRepository.placeGroupCall(groupId, CallMode.PUSH_TO_TALK) }, enabled = enabled) {
-                                Icon(Icons.Filled.Sensors, "Group walkie-talkie", tint = tint)
-                            }
-                        }
-                        if (canCall) {
-                            IconButton(onClick = { NodeRepository.placeCall(peerId!!, CallMode.FULL_DUPLEX) }, enabled = call == null) {
-                                Icon(Icons.Filled.Call, "Voice call", tint = if (call == null) tl.accent else tl.secondary)
-                            }
-                            IconButton(onClick = { NodeRepository.placeCall(peerId!!, CallMode.PUSH_TO_TALK) }, enabled = call == null) {
-                                Icon(Icons.Filled.Sensors, "Walkie-talkie", tint = if (call == null) tl.accent else tl.secondary)
-                            }
+                        // Calls and walkie-talkie live in the menu, offered while they can be placed.
+                        val groupCalls = groupId != null && group != null && group.canCall && !groupLeft && call == null
+                        val peerCalls = canCall && call == null
+                        Box {
+                            IconButton(onClick = { chatMenu = true }) { Icon(Icons.Filled.MoreVert, "More", tint = tl.accent) }
+                            IosMenu(
+                                expanded = chatMenu,
+                                onDismiss = { chatMenu = false },
+                                items = buildList {
+                                    if (groupCalls) {
+                                        add(IosMenuItem("Call group", icon = Icons.Filled.Call) {
+                                            NodeRepository.placeGroupCall(groupId!!, CallMode.FULL_DUPLEX)
+                                        })
+                                        add(IosMenuItem("Group walkie-talkie", icon = Icons.Filled.Sensors) {
+                                            NodeRepository.placeGroupCall(groupId!!, CallMode.PUSH_TO_TALK)
+                                        })
+                                    }
+                                    if (peerCalls) {
+                                        add(IosMenuItem("Voice call", icon = Icons.Filled.Call) {
+                                            NodeRepository.placeCall(peerId!!, CallMode.FULL_DUPLEX)
+                                        })
+                                        add(IosMenuItem("Walkie-talkie", icon = Icons.Filled.Sensors) {
+                                            NodeRepository.placeCall(peerId!!, CallMode.PUSH_TO_TALK)
+                                        })
+                                    }
+                                    add(IosMenuItem("Delete chat", icon = Icons.Filled.Delete, destructive = true) { deletingChat = true })
+                                },
+                            )
                         }
                     },
                 )
@@ -417,6 +535,8 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                             "You're no longer in this group", color = tl.secondary, fontSize = 14.sp, textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
                         )
+                    } else if (recorder != null) {
+                        RecordingBar(elapsed, tint = tl.accent, onCancel = ::cancelRecording, onSend = ::sendRecording)
                     } else Composer(
                         text = draft,
                         onText = { draft = it.take(2000) },
@@ -424,6 +544,9 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         tint = if (emergency) tl.red else tl.accent,
                         onSend = ::send,
                         canSendEmpty = share is Share.Ready,
+                        // No voice messages on the Emergency Channel, nor during a call.
+                        onMic = if (emergency) null else ::mic,
+                        micEnabled = call == null,
                         leading = if (!emergency) null else {
                             {
                                 IconButton(onClick = ::shareLocation, enabled = share !is Share.Locating, modifier = Modifier.size(32.dp)) {
@@ -493,7 +616,10 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         CallNotice(m, record, who, group = groupId != null, highlighted = lit)
                     } else {
                         // Group messages go out to the mesh unconfirmed: no delivery marks.
-                        MessageBubble(m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null)
+                        MessageBubble(
+                            m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null,
+                            onInfo = { infoId = m.messageId }, onDelete = { deleting = m },
+                        )
                     }
                 }
             }
@@ -603,7 +729,10 @@ private fun matchExcerpt(text: String, query: String, mark: Color): AnnotatedStr
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Boolean = false, ticks: Boolean = true) {
+private fun MessageBubble(
+    m: ChatMessage, showSender: Boolean, highlighted: Boolean = false, ticks: Boolean = true,
+    onInfo: () -> Unit, onDelete: () -> Unit,
+) {
     val mine = m.isOutgoing
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -641,6 +770,7 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
             }
             // Without ticks only a failure shows.
             if (mine && (ticks || m.status == DeliveryStatus.FAILED)) StatusMark(m.status)
+            if (mine && ticks && m.status == DeliveryStatus.HELD) Text(statusLabel(m.status), color = tl.secondary, fontSize = 11.sp)
         }
         // Long-press for the message menu (Retry for a failed message, Copy).
         Box {
@@ -659,6 +789,7 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    m.voice?.let { VoiceClip(m.messageId, it, tl.accent) }
                     if (linked.text.isNotEmpty()) Text(linked.text, color = tl.text, fontSize = 16.sp)
                     located.location?.let { LocationCard(it, if (mine) "My location" else m.senderName) }
                 }
@@ -676,12 +807,14 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
                             },
                         )
                     }
-                    add(
-                        IosMenuItem("Copy", icon = Icons.Filled.ContentCopy) {
-                            menu = false
-                            copyToClipboard(ctx, m.text)
-                        },
-                    )
+                    if (m.voice == null) {
+                        add(
+                            IosMenuItem("Copy", icon = Icons.Filled.ContentCopy) {
+                                menu = false
+                                copyToClipboard(ctx, m.text)
+                            },
+                        )
+                    }
                     // One entry per link (up to 3), e.g. "Copy Phone Number" with the number underneath.
                     linked.links.distinctBy { it.uri }.take(3).forEach { link ->
                         add(
@@ -691,6 +824,10 @@ private fun MessageBubble(m: ChatMessage, showSender: Boolean, highlighted: Bool
                             },
                         )
                     }
+                    add(IosMenuItem("Info", icon = Icons.Filled.Info, onClick = onInfo))
+                    // A message still waiting to go out (or kept in a mailbox) is cancelled by deleting it.
+                    val cancel = mine && (m.status == DeliveryStatus.PENDING || m.status == DeliveryStatus.HELD)
+                    add(IosMenuItem(if (cancel) "Cancel sending" else "Delete", icon = Icons.Filled.Delete, destructive = true, onClick = onDelete))
                 },
             )
         }
@@ -775,8 +912,11 @@ private fun formatDuration(secs: Int): String =
 private fun Composer(
     text: String, onText: (String) -> Unit, placeholder: String, tint: Color, onSend: () -> Unit,
     canSendEmpty: Boolean = false, leading: (@Composable () -> Unit)? = null,
+    onMic: (() -> Unit)? = null, micEnabled: Boolean = true,
 ) {
     val canSend = text.isNotBlank() || canSendEmpty
+    // An empty field offers the mic instead of Send.
+    val showMic = onMic != null && !canSend
     BasicTextField(
         value = text,
         onValueChange = onText,
@@ -803,21 +943,127 @@ private fun Composer(
                     inner()
                 }
                 Spacer(Modifier.width(6.dp))
-                Box(
-                    Modifier.size(32.dp).clip(CircleShape)
-                        .background(if (canSend) tint else tl.card2)
-                        .clickable(enabled = canSend, onClick = onSend),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Filled.ArrowUpward, "Send",
-                        tint = if (canSend) Color.White else tl.secondary,
-                        modifier = Modifier.size(20.dp),
-                    )
+                if (showMic) {
+                    Box(
+                        Modifier.size(32.dp).clip(CircleShape).clickable(enabled = micEnabled, onClick = onMic!!),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Filled.Mic, if (micEnabled) "Record a voice message" else "Voice messages are off during a call",
+                            tint = if (micEnabled) tint else tl.secondary.copy(alpha = 0.4f),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                } else {
+                    Box(
+                        Modifier.size(32.dp).clip(CircleShape)
+                            .background(if (canSend) tint else tl.card2)
+                            .clickable(enabled = canSend, onClick = onSend),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Filled.ArrowUpward, "Send",
+                            tint = if (canSend) Color.White else tl.secondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         },
     )
+}
+
+/** Replaces the composer while recording: trash, a red dot and the time so far, and Send. */
+@Composable
+private fun RecordingBar(elapsedMs: Long, tint: Color, onCancel: () -> Unit, onSend: () -> Unit) {
+    val secs = elapsedMs / 1000
+    // The dot blinks once a second.
+    val dotOn = (elapsedMs / 500) % 2 == 0L
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(tl.bg)
+            .border(0.5.dp, tl.separator, RoundedCornerShape(18.dp))
+            .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(32.dp).clip(CircleShape).clickable(onClickLabel = "Cancel recording", onClick = onCancel),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Filled.Delete, "Cancel recording", tint = tl.red, modifier = Modifier.size(22.dp))
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.size(10.dp).clip(CircleShape).background(if (dotOn) tl.red else tl.red.copy(alpha = 0.25f)))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "%d:%02d".format(secs / 60, secs % 60), color = tl.text, fontSize = 17.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+        Spacer(Modifier.width(8.dp))
+        Text("Recording…", color = tl.secondary, fontSize = 15.sp, modifier = Modifier.weight(1f), maxLines = 1)
+        Box(
+            Modifier.size(32.dp).clip(CircleShape).background(tint).clickable(onClick = onSend),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Filled.ArrowUpward, "Send voice message", tint = Color.White, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+/** A voice message: play/pause, its waveform (played part in [tint]) and the time (what's left while playing). */
+@Composable
+private fun VoiceClip(messageId: String, voice: VoiceInfo, tint: Color) {
+    val playback by VoicePlayer.state.collectAsStateWithLifecycle()
+    val active = playback?.takeIf { it.messageId == messageId }
+    val total = voice.durationMs.toLong()
+    val duration = active?.durationMs?.takeIf { it > 0 } ?: total
+    val progress = if (active != null && duration > 0) active.positionMs.toFloat() / duration else 0f
+    val loading = active != null && active.durationMs == 0L
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(
+            Modifier.size(34.dp).clip(CircleShape).background(tint)
+                .clickable {
+                    VoicePlayer.toggle(messageId) { NodeRepository.reportError("Couldn't play the voice message") }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    if (active?.playing == true) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                    if (active?.playing == true) "Pause" else "Play voice message",
+                    tint = Color.White, modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+        Waveform(voice.waveform, progress, tint, tl.secondary.copy(alpha = 0.45f), Modifier.width(150.dp).height(30.dp))
+        Text(
+            clipDuration(if (active != null) duration - active.positionMs else total),
+            color = tl.secondary, fontSize = 13.sp, maxLines = 1,
+        )
+    }
+}
+
+/** The clip's bars (0–255 each), lit up to [progress] (0–1). */
+@Composable
+private fun Waveform(bars: ByteArray, progress: Float, lit: Color, dim: Color, modifier: Modifier) {
+    Canvas(modifier) {
+        val n = if (bars.isEmpty()) 40 else bars.size
+        val gap = 2.dp.toPx()
+        val w = ((size.width - gap * (n - 1)) / n).coerceAtLeast(1f)
+        for (i in 0 until n) {
+            val v = (bars.getOrNull(i)?.toInt() ?: 0) and 0xFF
+            val h = (size.height * v / 255f).coerceAtLeast(w)
+            drawRoundRect(
+                if ((i + 0.5f) / n <= progress) lit else dim,
+                topLeft = androidx.compose.ui.geometry.Offset(i * (w + gap), (size.height - h) / 2),
+                size = Size(w, h),
+                cornerRadius = CornerRadius(w / 2),
+            )
+        }
+    }
 }
 
 private sealed interface Share {

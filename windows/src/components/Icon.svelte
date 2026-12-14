@@ -48,7 +48,28 @@
   import personAdd from '@fluentui/svg-icons/icons/person_add_20_regular.svg?raw'
   import personDelete from '@fluentui/svg-icons/icons/person_delete_20_regular.svg?raw'
   import leave from '@fluentui/svg-icons/icons/arrow_exit_20_regular.svg?raw'
-  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave }
+  import play from '@fluentui/svg-icons/icons/play_20_filled.svg?raw'
+  import pause from '@fluentui/svg-icons/icons/pause_20_filled.svg?raw'
+  import trash from '@fluentui/svg-icons/icons/delete_20_regular.svg?raw'
+  import more from '@fluentui/svg-icons/icons/more_horizontal_20_regular.svg?raw'
+  import mailbox from '@fluentui/svg-icons/icons/mail_inbox_20_regular.svg?raw'
+  // Profile icons (see lib/avatars.ts).
+  import star from '@fluentui/svg-icons/icons/star_20_filled.svg?raw'
+  import heart from '@fluentui/svg-icons/icons/heart_20_filled.svg?raw'
+  import bolt from '@fluentui/svg-icons/icons/flash_20_filled.svg?raw'
+  import leaf from '@fluentui/svg-icons/icons/leaf_one_20_filled.svg?raw'
+  import flame from '@fluentui/svg-icons/icons/fire_20_filled.svg?raw'
+  import mountain from '@fluentui/svg-icons/icons/mountain_trail_20_filled.svg?raw'
+  import tent from '@fluentui/svg-icons/icons/tent_20_filled.svg?raw'
+  import bicycle from '@fluentui/svg-icons/icons/vehicle_bicycle_20_filled.svg?raw'
+  import car from '@fluentui/svg-icons/icons/vehicle_car_20_filled.svg?raw'
+  import boat from '@fluentui/svg-icons/icons/vehicle_ship_20_filled.svg?raw'
+  import plane from '@fluentui/svg-icons/icons/airplane_20_filled.svg?raw'
+  import medical from '@fluentui/svg-icons/icons/briefcase_medical_20_filled.svg?raw'
+  import shieldFilled from '@fluentui/svg-icons/icons/shield_20_filled.svg?raw'
+  import broadcast from '@fluentui/svg-icons/icons/live_20_filled.svg?raw'
+  import house from '@fluentui/svg-icons/icons/home_20_filled.svg?raw'
+  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave, play, pause, trash, more, mailbox, star, heart, bolt, leaf, flame, mountain, tent, bicycle, car, boat, plane, medical, shieldFilled, broadcast, house }
   export type IconName = keyof typeof icons
 </script>
 

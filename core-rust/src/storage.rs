@@ -1,7 +1,9 @@
 //! SQLite (WAL) chat persistence with a hard 1 MiB page cache and an outbox for
 //! store-and-forward delivery of direct messages.
 
-use crate::{CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError};
+use crate::{
+    CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
+};
 use rusqlite::{params, Connection};
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +34,53 @@ pub struct OutboxItem {
     pub last_attempt: u64,
     /// When it (last) entered the queue: sent, or put back after failing. Expiry counts from here.
     pub queued_at: u64,
+    /// A voice message: its clip goes in parts (see `voice_clip`).
+    pub voice: bool,
+    /// A device holds it in its mailbox for the recipient.
+    pub held: bool,
 }
+
+/// How an incoming message reached this device, for its info view.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    /// "Wi-Fi", "Bluetooth" or "LoRa": the link it came in on.
+    pub link: String,
+    /// The neighbour it came from (its name), when it was relayed.
+    pub via: Option<String>,
+    /// Signal strength of that link when it arrived (Bluetooth or LoRa), dBm.
+    pub rssi: Option<i16>,
+    /// Handed over by a device that held it in its mailbox.
+    pub from_mailbox: bool,
+}
+
+/// What the info view of one message shows (times in epoch seconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoRow {
+    pub sent_at: u64,
+    pub received_at: Option<u64>,
+    pub delivered_at: Option<u64>,
+    pub read_at: Option<u64>,
+    pub hops: u8,
+    pub is_outgoing: bool,
+    pub status: DeliveryStatus,
+    pub attempts: u32,
+    pub arrival: Arrival,
+    pub holders: u32,
+}
+
+/// One piece of mail kept for someone else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldMail {
+    pub mail_id: String,
+    pub sealed: Vec<u8>,
+}
+
+/// Limits on the mail this device keeps for others.
+pub const MAIL_ITEM_BYTES: usize = 20 * 1024;
+pub const MAIL_TOTAL_BYTES: i64 = 8 * 1024 * 1024;
+pub const MAIL_PER_SENDER: i64 = 100;
+pub const MAIL_PER_SENDER_BYTES: i64 = 1024 * 1024;
+pub const MAIL_PER_RECIPIENT: i64 = 200;
 
 fn status_to_i64(s: DeliveryStatus) -> i64 {
     match s {
@@ -41,6 +89,7 @@ fn status_to_i64(s: DeliveryStatus) -> i64 {
         DeliveryStatus::Delivered => 2,
         DeliveryStatus::Failed => 3,
         DeliveryStatus::Read => 4,
+        DeliveryStatus::Held => 5,
     }
 }
 
@@ -50,12 +99,28 @@ fn status_from_i64(v: i64) -> DeliveryStatus {
         2 => DeliveryStatus::Delivered,
         3 => DeliveryStatus::Failed,
         4 => DeliveryStatus::Read,
+        5 => DeliveryStatus::Held,
         _ => DeliveryStatus::Sent,
     }
 }
 
 const SELECT_COLS: &str = "message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, \
-     is_outgoing, status, call_mode, call_outcome, call_secs, is_request, group_id";
+     is_outgoing, status, call_mode, call_outcome, call_secs, is_request, group_id, \
+     (SELECT duration_ms FROM voice_clips v WHERE v.message_id = messages.message_id), \
+     (SELECT waveform FROM voice_clips v WHERE v.message_id = messages.message_id)";
+
+/// The statuses a message may move to `status` from: forward only (Pending → Sent → Held →
+/// Delivered → Read), and a delivered message never fails.
+fn allowed_from(status: DeliveryStatus) -> &'static str {
+    match status {
+        DeliveryStatus::Pending => "()",
+        DeliveryStatus::Sent => "(0)",
+        DeliveryStatus::Held => "(0, 1)",
+        DeliveryStatus::Delivered => "(0, 1, 5)",
+        DeliveryStatus::Read => "(0, 1, 2, 5)",
+        DeliveryStatus::Failed => "(0, 1, 5)",
+    }
+}
 
 fn mode_to_i64(m: CallMode) -> i64 {
     match m {
@@ -260,6 +325,66 @@ impl MessageStore {
             ",
         )
         .map_err(err)?;
+        // v10 migration (0.8.0): message info, voice messages, the mailbox, profile icons.
+        let has_received: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'received_at'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_received {
+            conn.execute_batch(
+                "
+                ALTER TABLE messages ADD COLUMN received_at INTEGER;
+                ALTER TABLE messages ADD COLUMN delivered_at INTEGER;
+                ALTER TABLE messages ADD COLUMN read_at INTEGER;
+                ALTER TABLE messages ADD COLUMN arrival_link TEXT;
+                ALTER TABLE messages ADD COLUMN arrival_via TEXT;
+                ALTER TABLE messages ADD COLUMN arrival_rssi INTEGER;
+                ALTER TABLE messages ADD COLUMN from_mailbox INTEGER NOT NULL DEFAULT 0;
+                ",
+            )
+            .map_err(err)?;
+        }
+        let has_avatar: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'avatar'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_avatar {
+            conn.execute_batch("ALTER TABLE known_peers ADD COLUMN avatar INTEGER NOT NULL DEFAULT 0;").map_err(err)?;
+        }
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_messages_queue
+                ON messages (status) WHERE is_outgoing = 1 AND status IN (0, 1, 5);
+            CREATE TABLE IF NOT EXISTS voice_clips (
+                message_id  TEXT PRIMARY KEY,
+                data        BLOB NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                waveform    BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mailbox (
+                mail_id   TEXT PRIMARY KEY,
+                to_id     TEXT NOT NULL,
+                depositor TEXT NOT NULL,
+                sealed    BLOB NOT NULL,
+                size      INTEGER NOT NULL,
+                expires   INTEGER NOT NULL,
+                stored_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mailbox_to ON mailbox (to_id);
+            CREATE TABLE IF NOT EXISTS mail_deposits (
+                message_id TEXT NOT NULL,
+                holder     TEXT NOT NULL,
+                held       INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (message_id, holder)
+            );
+            CREATE TABLE IF NOT EXISTS owed_acks (
+                peer_id    TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                PRIMARY KEY (peer_id, message_id)
+            );
+            ",
+        )
+        .map_err(err)?;
         // v6 migration: last known battery and ring status of each known peer.
         let has_battery: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'battery'")
@@ -284,13 +409,28 @@ impl MessageStore {
 
     /// Returns true when the message was new.
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<bool, TerraLinkError> {
-        let conn = self.conn.lock().map_err(|_| TerraLinkError::StorageFailure)?;
-        let n = conn
+        self.insert_arrived(msg, None)
+    }
+
+    /// Stores a message, and for an incoming one when and how it arrived. A voice message's
+    /// clip is stored with it. Returns true when the message was new.
+    pub fn insert_arrived(&self, msg: &ChatMessage, arrival: Option<&Arrival>) -> Result<bool, TerraLinkError> {
+        self.insert_with_clip(msg, arrival, None)
+    }
+
+    /// `insert_arrived` with the clip bytes of a voice message (`msg.voice` set).
+    pub fn insert_with_clip(&self, msg: &ChatMessage, arrival: Option<&Arrival>, clip: Option<&[u8]>) -> Result<bool, TerraLinkError> {
+        let mut conn = self.conn.lock().map_err(|_| TerraLinkError::StorageFailure)?;
+        let tx = conn.transaction().map_err(|_| TerraLinkError::StorageFailure)?;
+        let received = (!msg.is_outgoing).then(|| now_secs() as i64);
+        let a = arrival.cloned().unwrap_or_default();
+        let n = tx
             .execute(
                 "INSERT OR IGNORE INTO messages
                  (message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, is_outgoing, status,
-                  call_mode, call_outcome, call_secs, is_request, seen, group_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                  call_mode, call_outcome, call_secs, is_request, seen, group_id,
+                  received_at, arrival_link, arrival_via, arrival_rssi, from_mailbox)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     msg.message_id,
                     msg.sender_id,
@@ -307,10 +447,309 @@ impl MessageStore {
                     msg.is_request as i64,
                     !counts_as_unread(msg) as i64,
                     msg.group_id,
+                    received,
+                    arrival.map(|_| a.link.clone()),
+                    a.via,
+                    a.rssi.map(i64::from),
+                    a.from_mailbox as i64,
                 ],
             )
             .map_err(|_| TerraLinkError::StorageFailure)?;
+        if n > 0 {
+            if let (Some(v), Some(data)) = (&msg.voice, clip) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO voice_clips (message_id, data, duration_ms, waveform) VALUES (?1, ?2, ?3, ?4)",
+                    params![msg.message_id, data, v.duration_ms as i64, v.waveform],
+                )
+                .map_err(|_| TerraLinkError::StorageFailure)?;
+            }
+        }
+        tx.commit().map_err(|_| TerraLinkError::StorageFailure)?;
         Ok(n > 0)
+    }
+
+    /// A voice message's clip bytes.
+    pub fn voice_clip(&self, message_id: &str) -> Option<Vec<u8>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().ok()?;
+        conn.query_row("SELECT data FROM voice_clips WHERE message_id = ?1", params![message_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// One stored message.
+    pub fn message(&self, message_id: &str) -> Option<ChatMessage> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            &format!("SELECT {SELECT_COLS} FROM messages WHERE message_id = ?1"),
+            params![message_id],
+            row_to_message,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// What the info view of a message shows.
+    pub fn message_info(&self, message_id: &str) -> Option<InfoRow> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT timestamp_epoch, received_at, delivered_at, read_at, hops, is_outgoing, status, attempts,
+                    arrival_link, arrival_via, arrival_rssi, from_mailbox,
+                    (SELECT COUNT(*) FROM mail_deposits d WHERE d.message_id = messages.message_id AND d.held = 1)
+             FROM messages WHERE message_id = ?1",
+            params![message_id],
+            |r| {
+                Ok(InfoRow {
+                    sent_at: r.get::<_, i64>(0)?.max(0) as u64,
+                    received_at: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                    delivered_at: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                    read_at: r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                    hops: r.get::<_, i64>(4)?.clamp(0, 255) as u8,
+                    is_outgoing: r.get::<_, i64>(5)? != 0,
+                    status: status_from_i64(r.get(6)?),
+                    attempts: r.get::<_, i64>(7)?.max(0) as u32,
+                    arrival: Arrival {
+                        link: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                        via: r.get(9)?,
+                        rssi: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(-200, 50) as i16),
+                        from_mailbox: r.get::<_, i64>(11)? != 0,
+                    },
+                    holders: r.get::<_, i64>(12)?.max(0) as u32,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    // ---- deleting ------------------------------------------------------------
+
+    /// Deletes messages matching `cond` (with their clips, deposits and owed receipts).
+    /// Returns the ids deleted.
+    fn delete_where(&self, cond: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let Ok(mut conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(tx) = conn.transaction() else { return Vec::new() };
+        let ids: Vec<String> = match tx.prepare(&format!("SELECT message_id FROM messages WHERE {cond}")) {
+            Ok(mut st) => st.query_map(p, |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default(),
+            Err(_) => return Vec::new(),
+        };
+        for id in &ids {
+            let _ = tx.execute("DELETE FROM voice_clips WHERE message_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM mail_deposits WHERE message_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM owed_acks WHERE message_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM messages WHERE message_id = ?1", params![id]);
+        }
+        if tx.commit().is_err() {
+            return Vec::new();
+        }
+        ids
+    }
+
+    pub fn delete_message(&self, message_id: &str) -> bool {
+        !self.delete_where("message_id = ?1", &[&message_id]).is_empty()
+    }
+
+    /// Every message with `peer` (direct messages and calls).
+    pub fn delete_conversation(&self, peer: &str) -> Vec<String> {
+        self.delete_where(
+            "(recipient_id = ?1 AND is_outgoing = 1) OR (sender_id = ?1 AND recipient_id IS NOT NULL AND is_outgoing = 0)",
+            &[&peer],
+        )
+    }
+
+    pub fn delete_group_history(&self, group_id: &str) -> Vec<String> {
+        self.delete_where("group_id = ?1", &[&group_id])
+    }
+
+    pub fn delete_emergency_history(&self) -> Vec<String> {
+        self.delete_where("recipient_id IS NULL AND group_id IS NULL", &[])
+    }
+
+    // ---- the mailbox: mail this device keeps for others -----------------------
+
+    /// Keeps mail for `to` deposited by `depositor`. False when it is too big, the depositor
+    /// already keeps too much here, or the recipient has too much waiting; the oldest mail is
+    /// dropped to make room for the total.
+    pub fn keep_mail(&self, mail_id: &str, to: &str, depositor: &str, sealed: &[u8], expires: u64, now: u64) -> bool {
+        if sealed.len() > MAIL_ITEM_BYTES {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else { return false };
+        let _ = conn.execute("DELETE FROM mailbox WHERE expires <= ?1", params![now as i64]);
+        let exists = conn
+            .prepare_cached("SELECT 1 FROM mailbox WHERE mail_id = ?1")
+            .and_then(|mut s| s.exists(params![mail_id]))
+            .unwrap_or(false);
+        if exists {
+            return true;
+        }
+        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| conn.query_row(sql, p, |r| r.get::<_, i64>(0)).unwrap_or(i64::MAX);
+        let (n, bytes) = (
+            one("SELECT COUNT(*) FROM mailbox WHERE depositor = ?1", &[&depositor]),
+            one("SELECT COALESCE(SUM(size), 0) FROM mailbox WHERE depositor = ?1", &[&depositor]),
+        );
+        if n >= MAIL_PER_SENDER || bytes + sealed.len() as i64 > MAIL_PER_SENDER_BYTES {
+            return false;
+        }
+        if one("SELECT COUNT(*) FROM mailbox WHERE to_id = ?1", &[&to]) >= MAIL_PER_RECIPIENT {
+            return false;
+        }
+        // Room for the total: drop the oldest.
+        loop {
+            let total = one("SELECT COALESCE(SUM(size), 0) FROM mailbox", &[]);
+            if total + sealed.len() as i64 <= MAIL_TOTAL_BYTES {
+                break;
+            }
+            if conn
+                .execute("DELETE FROM mailbox WHERE mail_id = (SELECT mail_id FROM mailbox ORDER BY stored_at, rowid LIMIT 1)", [])
+                .unwrap_or(0)
+                == 0
+            {
+                return false;
+            }
+        }
+        conn.execute(
+            "INSERT INTO mailbox (mail_id, to_id, depositor, sealed, size, expires, stored_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![mail_id, to, depositor, sealed, sealed.len() as i64, expires as i64, now as i64],
+        )
+        .is_ok()
+    }
+
+    /// Mail kept for `to`, oldest first, up to about `max_bytes`.
+    pub fn mail_for(&self, to: &str, now: u64, max_bytes: usize) -> Vec<HeldMail> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare(
+            "SELECT mail_id, sealed FROM mailbox WHERE to_id = ?1 AND expires > ?2 ORDER BY stored_at, rowid LIMIT 64",
+        ) else {
+            return Vec::new();
+        };
+        let all: Vec<HeldMail> = st
+            .query_map(params![to, now as i64], |r| Ok(HeldMail { mail_id: r.get(0)?, sealed: r.get(1)? }))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        let mut used = 0;
+        all.into_iter()
+            .take_while(|m| {
+                used += m.sealed.len() + 64;
+                used <= max_bytes || used == m.sealed.len() + 64
+            })
+            .collect()
+    }
+
+    /// Recipients with mail waiting here.
+    pub fn mail_recipients(&self, now: u64) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare("SELECT DISTINCT to_id FROM mailbox WHERE expires > ?1 LIMIT 256") else {
+            return Vec::new();
+        };
+        st.query_map(params![now as i64], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// The recipient took these: forget them (only mail kept for `to`).
+    pub fn mail_taken(&self, to: &str, mail_ids: &[String]) {
+        if let Ok(conn) = self.conn.lock() {
+            for id in mail_ids {
+                let _ = conn.execute("DELETE FROM mailbox WHERE mail_id = ?1 AND to_id = ?2", params![id, to]);
+            }
+        }
+    }
+
+    /// (items, recipients, bytes) kept for others.
+    pub fn mailbox_usage(&self, now: u64) -> (u32, u32, u64) {
+        let Ok(conn) = self.conn.lock() else { return (0, 0, 0) };
+        conn.query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT to_id), COALESCE(SUM(size), 0) FROM mailbox WHERE expires > ?1",
+            params![now as i64],
+            |r| Ok((r.get::<_, i64>(0)?.max(0) as u32, r.get::<_, i64>(1)?.max(0) as u32, r.get::<_, i64>(2)?.max(0) as u64)),
+        )
+        .unwrap_or((0, 0, 0))
+    }
+
+    pub fn clear_mailbox(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM mailbox", []);
+        }
+    }
+
+    // ---- the sender's side of the mailbox --------------------------------------
+
+    /// Holders a message was deposited with (whether they keep it or not yet answered).
+    pub fn deposits(&self, message_id: &str) -> Vec<(String, bool)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare("SELECT holder, held FROM mail_deposits WHERE message_id = ?1") else {
+            return Vec::new();
+        };
+        st.query_map(params![message_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn note_deposit(&self, message_id: &str, holder: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO mail_deposits (message_id, holder) VALUES (?1, ?2)",
+                params![message_id, holder],
+            );
+        }
+    }
+
+    /// `holder` keeps (or refused) the messages whose mail ids are `ids`.
+    pub fn deposit_answer(&self, holder: &str, ids: &[String], held: bool) {
+        if let Ok(conn) = self.conn.lock() {
+            for id in ids {
+                let _ = if held {
+                    conn.execute(
+                        "UPDATE mail_deposits SET held = 1 WHERE message_id = ?1 AND holder = ?2",
+                        params![id, holder],
+                    )
+                } else {
+                    conn.execute("DELETE FROM mail_deposits WHERE message_id = ?1 AND holder = ?2", params![id, holder])
+                };
+            }
+        }
+    }
+
+    // ---- delivery receipts owed for mail ----------------------------------------
+
+    pub fn owe_ack(&self, peer: &str, message_id: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO owed_acks (peer_id, message_id) VALUES (?1, ?2)",
+                params![peer, message_id],
+            );
+        }
+    }
+
+    /// Peers owed delivery receipts for mail, with up to `limit` message ids each.
+    pub fn owed_acks(&self, limit: u32) -> Vec<(String, Vec<String>)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare("SELECT peer_id, message_id FROM owed_acks ORDER BY rowid LIMIT 512") else {
+            return Vec::new();
+        };
+        let rows: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()).unwrap_or_default();
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for (peer, id) in rows {
+            match out.iter_mut().find(|(p, _)| *p == peer) {
+                Some((_, ids)) if ids.len() < limit as usize => ids.push(id),
+                Some(_) => {}
+                None => out.push((peer, vec![id])),
+            }
+        }
+        out
+    }
+
+    pub fn acks_sent(&self, peer: &str, ids: &[String]) {
+        if let Ok(conn) = self.conn.lock() {
+            for id in ids {
+                let _ = conn.execute("DELETE FROM owed_acks WHERE peer_id = ?1 AND message_id = ?2", params![peer, id]);
+            }
+        }
     }
 
     /// Forward-only status transitions (Pending → Sent → Delivered; Pending/Sent → Failed).
@@ -319,17 +758,14 @@ impl MessageStore {
     pub fn set_status(&self, message_id: &str, status: DeliveryStatus, recipient: Option<&str>) -> bool {
         let Ok(conn) = self.conn.lock() else { return false };
         let new = status_to_i64(status);
-        let sql = match status {
-            DeliveryStatus::Failed => {
-                "UPDATE messages SET status = ?1 WHERE message_id = ?2 AND is_outgoing = 1
-                 AND status IN (0, 1) AND (?3 IS NULL OR recipient_id = ?3)"
-            }
-            _ => {
-                "UPDATE messages SET status = ?1 WHERE message_id = ?2 AND is_outgoing = 1
-                 AND status < ?1 AND status != 3 AND (?3 IS NULL OR recipient_id = ?3)"
-            }
-        };
-        conn.execute(sql, params![new, message_id, recipient])
+        let sql = format!(
+            "UPDATE messages SET status = ?1,
+                delivered_at = CASE WHEN ?1 IN (2, 4) AND delivered_at IS NULL THEN ?4 ELSE delivered_at END,
+                read_at = CASE WHEN ?1 = 4 THEN ?4 ELSE read_at END
+             WHERE message_id = ?2 AND is_outgoing = 1 AND status IN {} AND (?3 IS NULL OR recipient_id = ?3)",
+            allowed_from(status)
+        );
+        conn.execute(&sql, params![new, message_id, recipient, now_secs() as i64])
             .map(|n| n > 0)
             .unwrap_or(false)
     }
@@ -338,9 +774,10 @@ impl MessageStore {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let Ok(mut stmt) = conn.prepare(
             "SELECT message_id, recipient_id, sender_name, text, timestamp_epoch, attempts, last_attempt,
-                    MAX(timestamp_epoch, retried_at)
+                    MAX(timestamp_epoch, retried_at),
+                    EXISTS (SELECT 1 FROM voice_clips v WHERE v.message_id = messages.message_id), status
              FROM messages
-             WHERE is_outgoing = 1 AND status IN (0, 1) AND recipient_id IS NOT NULL
+             WHERE is_outgoing = 1 AND status IN (0, 1, 5) AND recipient_id IS NOT NULL
              ORDER BY timestamp_epoch ASC LIMIT ?1",
         ) else {
             return Vec::new();
@@ -355,6 +792,8 @@ impl MessageStore {
                 attempts: r.get::<_, i64>(5)? as u32,
                 last_attempt: r.get::<_, i64>(6)? as u64,
                 queued_at: r.get::<_, i64>(7)?.max(0) as u64,
+                voice: r.get::<_, i64>(8)? != 0,
+                held: r.get::<_, i64>(9)? == 5,
             })
         });
         match rows {
@@ -381,7 +820,7 @@ impl MessageStore {
         let Ok(conn) = self.conn.lock() else { return false };
         conn.execute(
             "UPDATE messages SET last_attempt = 0
-             WHERE is_outgoing = 1 AND status IN (0, 1) AND recipient_id = ?1 AND last_attempt > 0",
+             WHERE is_outgoing = 1 AND status IN (0, 1, 5) AND recipient_id = ?1 AND last_attempt > 0",
             params![recipient],
         )
         .map(|n| n > 0)
@@ -393,7 +832,7 @@ impl MessageStore {
         let Ok(conn) = self.conn.lock() else { return HashMap::new() };
         let Ok(mut stmt) = conn.prepare(
             "SELECT recipient_id, COUNT(*) FROM messages
-             WHERE is_outgoing = 1 AND status IN (0, 1) AND recipient_id IS NOT NULL
+             WHERE is_outgoing = 1 AND status IN (0, 1, 5) AND recipient_id IS NOT NULL
              GROUP BY recipient_id",
         ) else {
             return HashMap::new();
@@ -441,16 +880,17 @@ impl MessageStore {
 
     /// Keeps the peer's last known battery and ring status. Unknown values (a peer heard only
     /// over LoRa, whose hello leaves status out) never overwrite known ones.
-    pub fn set_known_status(&self, peer_id: &str, battery: u8, charging: bool, sound: u8, volume: u8) {
+    pub fn set_known_status(&self, peer_id: &str, battery: u8, charging: bool, sound: u8, volume: u8, avatar: u16) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
                 "UPDATE known_peers SET
                     battery = CASE WHEN ?2 <= 100 THEN ?2 ELSE battery END,
                     charging = CASE WHEN ?2 <= 100 THEN ?3 ELSE charging END,
                     sound = CASE WHEN ?4 != 0 THEN ?4 ELSE sound END,
-                    volume = CASE WHEN ?4 != 0 THEN ?5 ELSE volume END
+                    volume = CASE WHEN ?4 != 0 THEN ?5 ELSE volume END,
+                    avatar = CASE WHEN ?6 != 0 THEN ?6 ELSE avatar END
                  WHERE peer_id = ?1",
-                params![peer_id, battery as i64, charging as i64, sound as i64, volume as i64],
+                params![peer_id, battery as i64, charging as i64, sound as i64, volume as i64, avatar as i64],
             );
         }
     }
@@ -476,7 +916,7 @@ impl MessageStore {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT peer_id, display_name, last_ip, last_port, first_seen, last_seen, connection_count,
-                    is_trusted, is_blocked, has_request, battery, charging, sound, volume
+                    is_trusted, is_blocked, has_request, battery, charging, sound, volume, avatar
              FROM known_peers WHERE ?1 IS NULL OR peer_id = ?1
              ORDER BY is_trusted DESC, last_seen DESC LIMIT 500",
         ) else {
@@ -498,6 +938,7 @@ impl MessageStore {
                 battery_charging: r.get::<_, i64>(11)? != 0,
                 sound_mode: SoundMode::from_wire(r.get::<_, i64>(12)?.clamp(0, 255) as u8),
                 volume_percent: r.get::<_, i64>(13)?.clamp(0, 255) as u8,
+                avatar: r.get::<_, i64>(14)?.clamp(0, u16::MAX as i64) as u16,
             })
         });
         match rows {
@@ -725,13 +1166,13 @@ impl MessageStore {
         let Ok(conn) = self.conn.lock() else { return false };
         let n = match peer {
             Some(p) => conn.execute(
-                "UPDATE messages SET seen = CASE WHEN ?2 AND call_mode IS NULL THEN 2 ELSE 1 END
+                "UPDATE messages SET seen = CASE WHEN ?2 AND call_mode IS NULL THEN 2 ELSE 1 END, read_at = ?3
                  WHERE is_outgoing = 0 AND seen = 0 AND sender_id = ?1 AND recipient_id IS NOT NULL",
-                params![p, receipts],
+                params![p, receipts, now_secs() as i64],
             ),
             None => conn.execute(
-                "UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 0 AND recipient_id IS NULL AND group_id IS NULL",
-                [],
+                "UPDATE messages SET seen = 1, read_at = ?1 WHERE is_outgoing = 0 AND seen = 0 AND recipient_id IS NULL AND group_id IS NULL",
+                params![now_secs() as i64],
             ),
         };
         n.map(|n| n > 0).unwrap_or(false)
@@ -741,8 +1182,8 @@ impl MessageStore {
     pub fn mark_group_seen(&self, group_id: &str) -> bool {
         let Ok(conn) = self.conn.lock() else { return false };
         conn.execute(
-            "UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 0 AND group_id = ?1",
-            params![group_id],
+            "UPDATE messages SET seen = 1, read_at = ?2 WHERE is_outgoing = 0 AND seen = 0 AND group_id = ?1",
+            params![group_id, now_secs() as i64],
         )
         .map(|n| n > 0)
         .unwrap_or(false)
@@ -1009,6 +1450,13 @@ impl MessageStore {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// An incoming message that should alert: not a message request, and not a call record unless
 /// the call was missed.
 fn counts_as_unread(m: &ChatMessage) -> bool {
@@ -1036,6 +1484,10 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         },
         is_request: row.get::<_, i64>(12)? != 0,
         group_id: row.get(13)?,
+        voice: match (row.get::<_, Option<i64>>(14)?, row.get::<_, Option<Vec<u8>>>(15)?) {
+            (Some(ms), Some(waveform)) => Some(VoiceInfo { duration_ms: ms.clamp(0, u32::MAX as i64) as u32, waveform }),
+            _ => None,
+        },
     })
 }
 
@@ -1057,6 +1509,7 @@ mod tests {
             call: None,
             is_request: false,
             group_id: None,
+            voice: None,
         }
     }
 
@@ -1132,6 +1585,7 @@ mod tests {
             call: None,
             is_request: false,
             group_id: None,
+            voice: None,
         }
     }
 
@@ -1316,14 +1770,14 @@ mod tests {
         s.upsert_known_peer("a", "Alpha", "10.0.0.2", 45001, 100, true);
         let a = s.known_peer("a").unwrap();
         assert_eq!((a.battery_percent, a.sound_mode, a.volume_percent), (255, SoundMode::Unknown, 255));
-        s.set_known_status("a", 42, true, 2, 60);
+        s.set_known_status("a", 42, true, 2, 60, 0);
         let a = s.known_peer("a").unwrap();
         assert_eq!((a.battery_percent, a.battery_charging, a.sound_mode, a.volume_percent), (42, true, SoundMode::Vibrate, 60));
         // A sighting without status (over LoRa) keeps what was known.
-        s.set_known_status("a", 255, false, 0, 255);
+        s.set_known_status("a", 255, false, 0, 255, 0);
         let a = s.known_peer("a").unwrap();
         assert_eq!((a.battery_percent, a.battery_charging, a.sound_mode, a.volume_percent), (42, true, SoundMode::Vibrate, 60));
-        s.set_known_status("a", 41, false, 3, 0);
+        s.set_known_status("a", 41, false, 3, 0, 0);
         let a = s.known_peer("a").unwrap();
         assert_eq!((a.battery_percent, a.battery_charging, a.sound_mode, a.volume_percent), (41, false, SoundMode::Silent, 0));
     }
@@ -1371,5 +1825,87 @@ mod tests {
         assert_eq!(h[0].status, DeliveryStatus::Sent);
         assert!(s.unread_counts().is_empty(), "old messages count as seen");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleting_takes_clips_deposits_and_receipts_with_it() {
+        let s = MessageStore::in_memory();
+        let voice = ChatMessage { voice: Some(VoiceInfo { duration_ms: 1000, waveform: vec![9; 40] }), text: String::new(), ..msg("v", Some("bob"), true, DeliveryStatus::Pending) };
+        assert!(s.insert_with_clip(&voice, None, Some(&[1, 2, 3])).unwrap());
+        assert_eq!(s.voice_clip("v").as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(s.message("v").unwrap().voice, voice.voice);
+        let o = s.outbox(10);
+        assert!(o.iter().any(|i| i.message_id == "v" && i.voice && !i.held));
+        s.note_deposit("v", "holder");
+        s.deposit_answer("holder", &["v".to_string()], true);
+        assert_eq!(s.message_info("v").unwrap().holders, 1);
+        assert!(s.set_status("v", DeliveryStatus::Held, None));
+        assert!(s.outbox(10).iter().any(|i| i.message_id == "v" && i.held), "held still waits for a route");
+        assert!(s.set_status("v", DeliveryStatus::Delivered, Some("bob")));
+        assert!(s.message_info("v").unwrap().delivered_at.is_some());
+
+        let incoming = ChatMessage { sender_id: "bob".into(), is_outgoing: false, ..msg("in", Some("me"), false, DeliveryStatus::Delivered) };
+        let arr = Arrival { link: "Bluetooth".into(), via: None, rssi: Some(-62), from_mailbox: true };
+        assert!(s.insert_arrived(&incoming, Some(&arr)).unwrap());
+        let info = s.message_info("in").unwrap();
+        assert!(info.received_at.is_some() && info.read_at.is_none());
+        assert_eq!(info.arrival, arr);
+        assert!(s.mark_seen(Some("bob"), true));
+        assert!(s.message_info("in").unwrap().read_at.is_some(), "the reader sees when they read it");
+        s.owe_ack("bob", "in");
+        assert_eq!(s.owed_acks(10), vec![("bob".to_string(), vec!["in".to_string()])]);
+        s.insert_message(&msg("other", Some("eve"), true, DeliveryStatus::Sent)).unwrap();
+
+        let gone = s.delete_conversation("bob");
+        assert_eq!(gone.len(), 2);
+        assert!(s.voice_clip("v").is_none() && s.deposits("v").is_empty() && s.owed_acks(10).is_empty());
+        assert!(s.message("other").is_some(), "other chats stay");
+        assert!(s.delete_message("other") && !s.delete_message("other"));
+    }
+
+    #[test]
+    fn the_mailbox_keeps_to_its_limits() {
+        let s = MessageStore::in_memory();
+        let now = 1_000;
+        let kb = |n: usize| vec![7u8; n * 1024];
+        assert!(!s.keep_mail("big", "r", "s", &kb(21), now + 60, now), "item too big");
+        // Per sender: 100 items.
+        for i in 0..MAIL_PER_SENDER {
+            assert!(s.keep_mail(&format!("n{i}"), &format!("r{}", i % 5), "s", &[1; 10], now + 60, now));
+        }
+        assert!(!s.keep_mail("n-over", "r9", "s", &[1; 10], now + 60, now));
+        assert!(s.keep_mail("n0", "r0", "s", &[1; 10], now + 60, now), "the same mail again is fine");
+        assert_eq!(s.mailbox_usage(now), (100, 5, 1000));
+        // Per sender: 1 MB.
+        for i in 0..53 {
+            assert!(s.keep_mail(&format!("b{i}"), "rb", "t", &kb(19), now + 60, now + 1), "{i}");
+        }
+        assert!(!s.keep_mail("b-over", "rb", "t", &kb(19), now + 60, now + 1));
+        // Per recipient: 200 items, from any number of senders.
+        s.clear_mailbox();
+        for i in 0..MAIL_PER_RECIPIENT {
+            assert!(s.keep_mail(&format!("p{i}"), "popular", &format!("s{}", i % 4), &[1; 10], now + 60, now));
+        }
+        assert!(!s.keep_mail("p-over", "popular", "s9", &[1; 10], now + 60, now));
+        // In total, the oldest make way.
+        s.clear_mailbox();
+        for i in 0..450 {
+            let sender = format!("q{}", i / 50);
+            assert!(s.keep_mail(&format!("t{i}"), &format!("r{}", i % 9), &sender, &kb(19), now + 600, now + i as u64));
+        }
+        let (n, _, bytes) = s.mailbox_usage(now);
+        assert!(bytes as i64 <= MAIL_TOTAL_BYTES && n < 450, "{n} items, {bytes} bytes");
+        assert!(s.mail_for("r0", now, usize::MAX).iter().all(|m| m.mail_id != "t0"), "oldest dropped");
+        assert!(s.mail_for("r8", now, usize::MAX).iter().any(|m| m.mail_id == "t449"));
+        // Handed over in batches, taken only by the recipient, and gone at expiry.
+        let batch = s.mail_for("r1", now, 48 * 1024);
+        assert_eq!(batch.len(), 2);
+        let ids: Vec<String> = batch.iter().map(|m| m.mail_id.clone()).collect();
+        s.mail_taken("r2", &ids);
+        assert_eq!(s.mail_for("r1", now, 48 * 1024)[0].mail_id, ids[0]);
+        s.mail_taken("r1", &ids);
+        assert_ne!(s.mail_for("r1", now, 48 * 1024)[0].mail_id, ids[0]);
+        assert_eq!(s.mailbox_usage(now + 600).0, 0);
+        assert!(s.mail_recipients(now + 600).is_empty());
     }
 }

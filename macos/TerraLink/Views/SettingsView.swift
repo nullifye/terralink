@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct SettingsView: View {
@@ -55,69 +56,99 @@ struct GeneralSettings: View {
     @EnvironmentObject private var updater: Updater
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            settingsTitle("Discovery")
-            settingsRow("Beacon interval") {
-                Picker("Beacon interval", selection: $model.beaconMode) {
-                    ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                settingsTitle("Identity")
+                settingsRow("Display name") { RenameField() }
+                settingsNote("Nearby devices see the new name within a few seconds.")
+                settingsRow("Profile icon") { ProfileIconPicker() }
+                settingsRow("Peer ID") { settingsMono(model.identity?.peerId ?? "—") }
+                settingsRow("Listen port") { settingsMono("\(model.identity?.listenPort ?? AppModel.listenPort)") }
+                settingsRow("Network") {
+                    Text([model.connectivity.mode, model.connectivity.address].compactMap { $0 }.joined(separator: " · "))
+                        .textSelection(.enabled)
                 }
-                .labelsHidden()
-                .fixedSize()
-            }
-            settingsNote("Emergency mode finds peers fastest; Eco mode saves battery.")
 
-            Divider().padding(.vertical, 4)
+                Divider().padding(.vertical, 4)
 
-            settingsTitle("Privacy")
-            settingsRow("Trusted Peers Only") {
-                Toggle("", isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) }))
+                settingsTitle("Discovery")
+                settingsRow("Beacon interval") {
+                    Picker("Beacon interval", selection: $model.beaconMode) {
+                        ForEach(BeaconMode.allCases) { Text($0.label).tag($0) }
+                    }
                     .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(!model.isRunning)
-            }
-            settingsNote("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
-            settingsRow("Read Receipts") {
-                Toggle("", isOn: Binding(get: { model.readReceipts }, set: { model.setReadReceipts($0) }))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(!model.isRunning)
-            }
-            settingsNote("Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.")
-
-            Divider().padding(.vertical, 4)
-
-            settingsTitle("Updates")
-            settingsRow("Version") {
-                Text(updater.currentVersion).font(.system(.body, design: .monospaced))
-                Text(updater.state.statusText).foregroundColor(.secondary).lineLimit(1)
-                Spacer(minLength: 8)
-                if updater.state.release != nil {
-                    Button("Update…") { updater.showSheet = true }
-                } else {
-                    Button("Check Now") { updater.check() }
-                        .disabled(updater.state == .checking)
+                    .fixedSize()
                 }
-            }
-            settingsRow("Automatically") {
-                Toggle("Check for updates daily", isOn: $updater.autoCheck).toggleStyle(.checkbox)
-            }
-            settingsNote("Updates come from github.com/\(Updater.repo) releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.")
+                settingsNote("Emergency mode finds peers fastest; Eco mode saves battery.")
 
-            Divider().padding(.vertical, 4)
+                Divider().padding(.vertical, 4)
 
-            settingsTitle("Identity")
-            settingsRow("Display name") { RenameField() }
-            settingsNote("Nearby devices see the new name within a few seconds.")
-            settingsRow("Peer ID") { settingsMono(model.identity?.peerId ?? "—") }
-            settingsRow("Listen port") { settingsMono("\(model.identity?.listenPort ?? AppModel.listenPort)") }
-            settingsRow("Network") {
-                Text([model.connectivity.mode, model.connectivity.address].compactMap { $0 }.joined(separator: " · "))
-                    .textSelection(.enabled)
+                settingsTitle("Privacy")
+                settingsRow("Trusted Peers Only") {
+                    Toggle("", isOn: Binding(get: { model.trustedOnly }, set: { model.setTrustedOnly($0) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(!model.isRunning)
+                }
+                settingsNote("Strangers' messages arrive silently as requests and their calls are declined. Emergency broadcasts still reach you unless the sender is blocked.")
+                settingsRow("Read Receipts") {
+                    Toggle("", isOn: Binding(get: { model.readReceipts }, set: { model.setReadReceipts($0) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(!model.isRunning)
+                }
+                settingsNote("Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.")
+                settingsRow("Mailbox") {
+                    Toggle("Hold messages for others", isOn: Binding(
+                        get: { model.mailbox?.enabled ?? true },
+                        set: { model.setMailbox($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .disabled(!model.isRunning)
+                }
+                settingsNote("When this device can reach someone whose messages are waiting for a person who is away, it keeps those messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It can't read them.")
+                if let usage = mailboxUsage {
+                    settingsNote(usage)
+                }
+
+                Divider().padding(.vertical, 4)
+
+                settingsTitle("Updates")
+                settingsRow("Version") {
+                    Text(updater.currentVersion).font(.system(.body, design: .monospaced))
+                    Text(updater.state.statusText).foregroundColor(.secondary).lineLimit(1)
+                    Spacer(minLength: 8)
+                    if updater.state.release != nil {
+                        Button("Update…") { updater.showSheet = true }
+                    } else {
+                        Button("Check Now") { updater.check() }
+                            .disabled(updater.state == .checking)
+                    }
+                }
+                settingsRow("Automatically") {
+                    Toggle("Check for updates daily", isOn: $updater.autoCheck).toggleStyle(.checkbox)
+                }
+                settingsNote("Updates come from github.com/\(Updater.repo) releases and need internet. Checking sends GitHub a plain request; nothing about you or your peers.")
             }
+            .padding(24)
+            .frame(width: 540, alignment: .leading)
         }
-        .padding(24)
-        .frame(width: 540, alignment: .leading)
+        // A fixed height: the settings scroll instead of running off the screen.
+        .frame(width: 540, height: 620)
         .background(NoInitialFocus())
+        .onAppear { model.refreshMailbox() }
+        .onReceive(mailboxTimer) { _ in model.refreshMailbox() }
+    }
+
+    private let mailboxTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
+    /// "Holding 3 messages for 2 people (12 KB)", while any are held.
+    private var mailboxUsage: String? {
+        guard let m = model.mailbox, m.messages > 0 else { return nil }
+        let messages = m.messages == 1 ? "1 message" : "\(m.messages) messages"
+        let people = m.recipients == 1 ? "1 person" : "\(m.recipients) people"
+        let kb = max(1, (m.bytes + 1023) / 1024)
+        return "Holding \(messages) for \(people) (\(kb) KB)"
     }
 }
 

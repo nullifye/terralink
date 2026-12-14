@@ -417,16 +417,19 @@ struct PeerRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Group {
-                switch peer.status.route {
-                case .bluetooth: BluetoothGlyph().frame(width: 9, height: 13)
-                case .lora: Image(systemName: "antenna.radiowaves.left.and.right")
-                case .wifi: Image(systemName: "dot.radiowaves.left.and.right")
-                case .mesh, .meshLora: Image(systemName: "point.3.connected.trianglepath.dotted")
+            // A profile icon takes the route icon's place; the route then shows as a badge.
+            ProfileAvatar(avatar: peer.avatar, size: 18) {
+                Group {
+                    switch peer.status.route {
+                    case .bluetooth: BluetoothGlyph().frame(width: 9, height: 13)
+                    case .lora: Image(systemName: "antenna.radiowaves.left.and.right")
+                    case .wifi: Image(systemName: "dot.radiowaves.left.and.right")
+                    case .mesh, .meshLora: Image(systemName: "point.3.connected.trianglepath.dotted")
+                    }
                 }
+                // .primary follows the selection highlight (white on blue, dark on grey).
+                .foregroundColor(selected ? .primary : MeshLayout.color(peer))
             }
-            // .primary follows the selection highlight (white on blue, dark on grey).
-            .foregroundColor(selected ? .primary : MeshLayout.color(peer))
             .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -438,7 +441,9 @@ struct PeerRow: View {
                             .help("Trusted peer")
                     }
                     // The row icon shows the route; the badge adds only a relayed peer's hop count.
-                    if peer.hopCount > 1 && peer.status.route != .lora {
+                    if peer.avatar != 0 {
+                        HopBadge(peer: peer, solid: selected)
+                    } else if peer.hopCount > 1 && peer.status.route != .lora {
                         HopCountBadge(peer: peer, solid: selected)
                     }
                     SignalBars(bars: peer.signalBars, onHighlight: selected)

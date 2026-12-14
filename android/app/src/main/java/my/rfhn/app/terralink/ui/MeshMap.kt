@@ -281,7 +281,10 @@ fun MeshMap(
         for (n in nodes) {
             val p = n.peer
             val at = pos.getValue(p.peerId)
-            Bubble(at, nodeR, px.node, color(p), MeshLayout.initials(p.displayName), c.text, "${p.displayName}, ${MeshLayout.subtitle(p)}") {
+            Bubble(
+                at, nodeR, px.node, color(p), MeshLayout.initials(p.displayName), c.text,
+                "${p.displayName}, ${MeshLayout.subtitle(p)}", avatar = p.avatar,
+            ) {
                 onOpen(p.peerId)
             }
             val count = unread[p.peerId] ?: 0
@@ -334,20 +337,27 @@ private fun Bubble(
     text: String,
     textColor: Color,
     description: String?,
+    avatar: UShort = 0u,
     onClick: (() -> Unit)? = null,
 ) {
+    // A profile icon fills the node in its colour, with the glyph in white instead of initials.
+    val icon = ProfileIcon.decode(avatar)
     Box(
         Modifier
             .offset { IntOffset((at.x - radiusPx).roundToInt(), (at.y - radiusPx).roundToInt()) }
             .size(radius * 2)
             .clip(CircleShape)
-            .background(tl.card)
+            .background(icon?.let { ProfileIcon.colors[it.second].first } ?: tl.card)
             .border(2.dp, ring, CircleShape)
             .then(if (onClick != null) Modifier.clickable(onClickLabel = "Open chat", onClick = onClick) else Modifier)
             .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        val size = (radius.value * if (text.length > 2) 0.6f else 0.78f).sp
-        Text(text, color = textColor, fontSize = size, fontWeight = FontWeight.Bold, maxLines = 1)
+        if (icon != null) {
+            androidx.compose.material3.Icon(ProfileIcon.icons[icon.first].first, null, tint = Color.White, modifier = Modifier.size(radius))
+        } else {
+            val size = (radius.value * if (text.length > 2) 0.6f else 0.78f).sp
+            Text(text, color = textColor, fontSize = size, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
     }
 }
