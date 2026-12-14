@@ -744,16 +744,24 @@ private fun CallNotice(m: ChatMessage, c: CallRecord, peerName: String, group: B
         animationSpec = tween(if (highlighted) 200 else 900),
         label = "notice",
     )
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
         Row(
-            Modifier.clip(RoundedCornerShape(50)).background(fill)
+            // A fixed radius: a pill on one line, a rounded box (not an oval) when the text wraps.
+            Modifier.clip(RoundedCornerShape(15.dp)).background(fill)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(icon, null, tint = tint, modifier = Modifier.size(15.dp))
-            Text(text, color = if (alert) tl.red else tl.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            Text(timeFmt.format(Date(m.timestampEpoch.toLong() * 1000)), color = tl.secondary, fontSize = 12.sp)
+            // The text wraps when it's long; the time keeps its width and stays on one line.
+            Text(
+                text, color = if (alert) tl.red else tl.text, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Text(
+                timeFmt.format(Date(m.timestampEpoch.toLong() * 1000)), color = tl.secondary, fontSize = 12.sp,
+                maxLines = 1, softWrap = false,
+            )
         }
     }
 }

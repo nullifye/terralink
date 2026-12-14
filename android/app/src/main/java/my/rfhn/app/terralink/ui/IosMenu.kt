@@ -67,11 +67,14 @@ fun IosMenu(expanded: Boolean, onDismiss: () -> Unit, items: List<IosMenuItem>) 
     if (!visible.currentState && !visible.targetState) return
 
     val gap = with(LocalDensity.current) { 8.dp.roundToPx() }
+    val inset = with(LocalDensity.current) { SHADOW_ROOM.roundToPx() }
+    val edge = with(LocalDensity.current) { EDGE.roundToPx() }
     val anyChecked = items.any { it.checked }
     Popup(
-        popupPositionProvider = remember(gap) { MenuPosition(gap) },
+        popupPositionProvider = remember(gap, inset, edge) { MenuPosition(gap, inset, edge) },
         onDismissRequest = onDismiss,
-        properties = PopupProperties(focusable = true),
+        // Unclipped, so the shadow room may run past the screen edge and the card can sit near it.
+        properties = PopupProperties(focusable = true, clippingEnabled = false),
     ) {
         AnimatedVisibility(
             visibleState = visible,
@@ -81,9 +84,11 @@ fun IosMenu(expanded: Boolean, onDismiss: () -> Unit, items: List<IosMenuItem>) 
             val shape = RoundedCornerShape(14.dp)
             Column(
                 Modifier
-                    .padding(6.dp) // room for the shadow
+                    // The popup window clips what it draws, so leave the shadow room to fade out
+                    // completely; a shorter margin cuts it off in a hard-edged block.
+                    .padding(SHADOW_ROOM)
                     .width(250.dp)
-                    .shadow(24.dp, shape, ambientColor = Color.Black.copy(alpha = 0.35f), spotColor = Color.Black.copy(alpha = 0.35f))
+                    .shadow(12.dp, shape, ambientColor = Color.Black.copy(alpha = 0.3f), spotColor = Color.Black.copy(alpha = 0.3f))
                     .clip(shape)
                     .background(if (tl.dark) Color(0xFF2C2C2E) else Color(0xFFFCFCFD)),
             ) {
@@ -119,19 +124,32 @@ private fun MenuRow(item: IosMenuItem, leadingSpace: Boolean, onClick: () -> Uni
     }
 }
 
-/** Right-aligns the menu with its anchor, below it when it fits, otherwise above; clamps to the window. */
-private class MenuPosition(private val gap: Int) : PopupPositionProvider {
+/** Space around the menu card inside its popup window, for the shadow. */
+private val SHADOW_ROOM = 20.dp
+
+/** The closest the card itself comes to the window's edges. */
+private val EDGE = 8.dp
+
+/**
+ * Right-aligns the menu card with its anchor, below it when it fits, otherwise above, and keeps
+ * the card [edge] px inside the window. The card sits [inset] px inside the popup (the shadow
+ * room), so the popup itself may run past the window's edges.
+ */
+private class MenuPosition(private val gap: Int, private val inset: Int, private val edge: Int) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
         windowSize: IntSize,
         layoutDirection: LayoutDirection,
         popupContentSize: IntSize,
     ): IntOffset {
-        val maxX = (windowSize.width - popupContentSize.width).coerceAtLeast(0)
-        val x = (anchorBounds.right - popupContentSize.width).coerceIn(0, maxX)
+        // Work with the card's own box, then move out by the inset to place the popup.
+        val w = popupContentSize.width - 2 * inset
+        val h = popupContentSize.height - 2 * inset
+        val maxX = (windowSize.width - edge - w).coerceAtLeast(edge)
+        val cardX = (anchorBounds.right - w).coerceIn(edge, maxX)
         val below = anchorBounds.bottom - gap / 2
-        val y = if (below + popupContentSize.height <= windowSize.height - gap) below
-        else (anchorBounds.top - popupContentSize.height + gap / 2).coerceAtLeast(0)
-        return IntOffset(x, y)
+        val cardY = if (below + h <= windowSize.height - gap) below
+        else (anchorBounds.top - h + gap / 2).coerceAtLeast(edge)
+        return IntOffset(cardX - inset, cardY - inset)
     }
 }

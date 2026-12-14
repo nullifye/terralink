@@ -1,6 +1,6 @@
 [package]
 name = "terralink_core"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "TerraLink off-grid P2P core: discovery, mesh routing, Noise E2EE, Opus voice, SQLite storage"
 license = "MIT"
