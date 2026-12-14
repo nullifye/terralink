@@ -113,7 +113,8 @@ jobs:
 
   macos:
     name: macOS DMG
-    runs-on: macos-15
+    # The macOS 26 SDK (Xcode 26) is needed for the macOS 26 look and its toolbar APIs.
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

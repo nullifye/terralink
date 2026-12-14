@@ -26,9 +26,11 @@ struct MainView: View {
 
     /// On macOS 26+ the flexible spaces are the system's own (`ToolbarSpacer`), so the sidebar's
     /// space stays inside the sidebar's part of the toolbar and the shield and Beacons picker
-    /// sit at the window's right edge. Older macOS uses a stretching view as the space.
+    /// sit at the window's right edge. Older macOS uses a stretching view as the space. The
+    /// macOS 26 code needs the macOS 26 SDK (Swift 6.2), so older Xcode builds leave it out.
     @ViewBuilder
     private func withToolbar<Content: View>(_ content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             content.toolbar {
                 titleItem
@@ -36,12 +38,19 @@ struct MainView: View {
                 trailingItems
             }
         } else {
-            content.toolbar {
-                titleItem
-                // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
-                ToolbarItem { Spacer() }
-                trailingItems
-            }
+            legacyToolbar(content)
+        }
+        #else
+        legacyToolbar(content)
+        #endif
+    }
+
+    private func legacyToolbar<Content: View>(_ content: Content) -> some View {
+        content.toolbar {
+            titleItem
+            // Flexible space: pushes the trust toggle and beacon picker to the trailing edge.
+            ToolbarItem { Spacer() }
+            trailingItems
         }
     }
 
@@ -99,7 +108,9 @@ struct MainView: View {
 private struct SidebarToggleToolbar: ViewModifier {
     let action: () -> Void
 
+    // The macOS 26 code needs the macOS 26 SDK (Swift 6.2), so older Xcode builds leave it out.
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             content.toolbar {
                 ToolbarSpacer(.flexible)
@@ -107,10 +118,17 @@ private struct SidebarToggleToolbar: ViewModifier {
                     .sharedBackgroundVisibility(.hidden)
             }
         } else {
-            content.toolbar {
-                ToolbarItem { Spacer() }
-                ToolbarItem { button }
-            }
+            legacy(content)
+        }
+        #else
+        legacy(content)
+        #endif
+    }
+
+    private func legacy(_ content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem { Spacer() }
+            ToolbarItem { button }
         }
     }
 
