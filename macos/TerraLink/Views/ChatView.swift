@@ -354,13 +354,19 @@ struct ChatView: View {
         .padding(12)
     }
 
+    /// The group shown, once this device is no longer in it: deleted altogether, not just its messages.
+    private var goneGroup: GroupInfo? {
+        guard case .group(let id) = channel, let g = model.groups[id], g.left else { return nil }
+        return g
+    }
+
     /// "Delete chat" (with a confirmation) for every kind of conversation.
     private var chatMenu: some View {
         Menu {
             Button(role: .destructive) { confirmDeleteChat = true } label: {
-                Label("Delete chat…", systemImage: "trash")
+                Label(goneGroup != nil ? "Delete group…" : "Delete chat…", systemImage: "trash")
             }
-            .disabled(messages.isEmpty && model.hasEarlier[channel.key] != true)
+            .disabled(goneGroup == nil && messages.isEmpty && model.hasEarlier[channel.key] != true)
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -368,13 +374,17 @@ struct ChatView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help("More")
-        .alert(channel == .emergency ? "Delete the Emergency Channel history?" : "Delete this chat?",
+        .alert(channel == .emergency ? "Delete the Emergency Channel history?"
+               : goneGroup != nil ? "Delete this group?" : "Delete this chat?",
                isPresented: $confirmDeleteChat) {
-            Button("Delete", role: .destructive) { model.deleteChat(channel) }
+            Button("Delete", role: .destructive) {
+                if let g = goneGroup { model.deleteGroup(g.groupId) } else { model.deleteChat(channel) }
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
             switch channel {
             case .emergency: Text("Every broadcast is removed from this device only.")
+            case .group where goneGroup != nil: Text("The group and its messages are removed from this Mac.")
             case .group: Text("The group's messages are removed from this device only. You stay in the group.")
             case .peer: Text("All messages and calls in this chat are removed from this device only.")
             }

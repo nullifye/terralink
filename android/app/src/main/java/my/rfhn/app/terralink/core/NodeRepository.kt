@@ -707,6 +707,31 @@ object NodeRepository {
         false
     }
 
+    /**
+     * Leaves the group if still in it (its creator ends it for everyone), then removes it and its
+     * messages from this device. Works with the creator gone.
+     */
+    fun deleteGroup(groupId: String) {
+        if (!_running.value) return
+        val key = Channel.Group(groupId).key
+        VoicePlayer.stop()
+        Notifications.cancelMessages(app, key)
+        scope.launch {
+            try {
+                uniffi.terralink_core.deleteGroup(groupId)
+            } catch (e: TerraLinkException.GroupNotFound) {
+                // Already gone: only the list still had it.
+            } catch (e: Exception) {
+                _error.value = groupError(e, "Could not delete the group")
+                return@launch
+            }
+            _groups.update { it - groupId }
+            _messages.update { it - key }
+            _hasEarlier.update { it - key }
+            refreshUnread()
+        }
+    }
+
     private fun groupAction(what: String, action: () -> GroupInfo): GroupInfo? = try {
         action().also(::upsertGroup)
     } catch (e: Exception) {

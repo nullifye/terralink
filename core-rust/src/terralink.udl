@@ -142,6 +142,10 @@ namespace terralink_core {
     GroupInfo rename_group(string group_id, string name);
     [Throws=TerraLinkError]
     void leave_group(string group_id);
+    // Leaves the group if still in it (its creator ends it for everyone), then forgets it and
+    // its messages on this device. on_group_removed follows, and get_group returns null.
+    [Throws=TerraLinkError]
+    void delete_group(string group_id);
     [Throws=TerraLinkError]
     string send_group_message(string group_id, string text);
     sequence<ChatMessage> get_group_history(string group_id, u32 limit);

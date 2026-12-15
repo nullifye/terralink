@@ -246,6 +246,11 @@ publishes the release, and the apps find it on their next check.
 - **Create a group** from the chat list (*New group*): give it a name and pick members from your **trusted** peers. Up
   to 32 people. The creator is the group's admin: only they add, remove and rename; anyone can leave. When the admin
   leaves, the group ends for everyone.
+- **Delete a group** from its info, or from the chat's menu once you are no longer in it: you leave it, and the group
+  and its messages go from your device. It works even when the creator is gone for good, for example because they
+  uninstalled TerraLink; nobody can be told of that, so the group stays until you delete it, and the other members can
+  keep chatting. If the creator was only away, they hear that you left when they are back, and the group returns only
+  if they add you again.
 - **Keys:** each group has its own random key. The admin gives it to each member inside their end-to-end encrypted
   session, and sends it again every 30 s to members who haven't confirmed it, so someone out of range at the time
   gets it when they come back. Removing a member, or a member leaving, switches the group to a new key that the

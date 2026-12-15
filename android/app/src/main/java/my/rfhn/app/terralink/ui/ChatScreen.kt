@@ -292,7 +292,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
     val groupLeft = groupId != null && (group == null || group.left)
     var showInfo by rememberSaveable(channel.key) { mutableStateOf(false) }
     if (showInfo && peerId != null) PeerInfoSheet(peerId) { showInfo = false }
-    if (showInfo && groupId != null) GroupInfoSheet(groupId) { showInfo = false }
+    if (showInfo && groupId != null) GroupInfoSheet(groupId, onDeleted = onBack) { showInfo = false }
 
     // "Share my location" (Emergency Channel): the fix waits in a chip above the field until Send.
     val ctx = LocalContext.current
@@ -404,7 +404,11 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
             ),
         )
     }
-    if (deletingChat) {
+    // A group this device is no longer in goes altogether, not just its messages.
+    val goneGroup = group?.takeIf { it.left }
+    if (deletingChat && goneGroup != null) {
+        DeleteGroupAlert(goneGroup, onDismiss = { deletingChat = false }, onDeleted = onBack)
+    } else if (deletingChat) {
         IosAlert(
             title = "Delete this chat?",
             message = "All its messages are removed from this device only.",
@@ -514,7 +518,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                             NodeRepository.placeCall(peerId!!, CallMode.PUSH_TO_TALK)
                                         })
                                     }
-                                    add(IosMenuItem("Delete chat", icon = Icons.Filled.Delete, destructive = true) { deletingChat = true })
+                                    add(IosMenuItem(if (goneGroup != null) "Delete group" else "Delete chat", icon = Icons.Filled.Delete, destructive = true) { deletingChat = true })
                                 },
                             )
                         }

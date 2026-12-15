@@ -12,6 +12,7 @@
   import { initials } from '../lib/meshLayout'
   import type { Fix, Message } from '../lib/types'
   import { EMERGENCY, groupIdOf } from '../lib/types'
+  import { player } from '../lib/voice.svelte'
   import Battery from './Battery.svelte'
   import CallNotice from './CallNotice.svelte'
   import Composer from './Composer.svelte'
@@ -57,6 +58,19 @@
   }
 
   function deleteChat() {
+    // A group this PC is no longer in goes altogether, not just its messages.
+    if (group?.left) {
+      const g = group
+      app.confirmation = {
+        message: `Delete ${g.name}? ${app.deleteGroupWarning(g)}`,
+        confirm: 'Delete',
+        run: () => {
+          player.stop()
+          app.deleteGroup(g.groupId)
+        },
+      }
+      return
+    }
     const message = emergency
       ? "Delete the Emergency Channel's messages? They're removed from this device only."
       : groupId
@@ -261,7 +275,7 @@
   </header>
   {#if more}
     <MenuFlyout x={more.x} y={more.y} onclose={() => (more = null)} items={[
-      { label: 'Delete chat', icon: 'trash', danger: true, disabled: messages.length === 0 && !app.hasEarlier[channelKey], action: deleteChat },
+      { label: leftGroup ? 'Delete group' : 'Delete chat', icon: 'trash', danger: true, disabled: !leftGroup && messages.length === 0 && !app.hasEarlier[channelKey], action: deleteChat },
     ]} />
   {/if}
 

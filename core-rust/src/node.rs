@@ -18,7 +18,7 @@ use crate::{
         random_bytes, verify_broadcast, verify_group_msg, verify_mail, CryptoEngine, DecryptError, HsStep, Identity,
         VoiceCipher, TAG_LEN,
     },
-    groups::{Group, MAX_MEMBERS},
+    groups::{Group, Notice, NoticeKind, MAX_MEMBERS},
     discovery::{self, now_epoch},
     lora::{self, Priority, RadioEvent},
     mesh::{
@@ -89,10 +89,13 @@ const VOICE_HEADER: usize = 12;
 /// On calls with 0.7.0+ peers each side sends something at least this often, even when quiet,
 /// so a relay that stopped passing voice on is noticed.
 const KEEPALIVE: Duration = Duration::from_millis(500);
-/// How often the admin re-sends a group's update to a member that hasn't confirmed it.
 /// Groups this device keeps at most.
 const MAX_GROUPS: usize = 64;
+/// How often the admin re-sends a group's update to a member that hasn't confirmed it, and how
+/// often a notice that someone left or was removed is tried again.
 const GROUP_RESEND: Duration = Duration::from_secs(30);
+/// Group notices by (group, peer to tell), each with its last attempt.
+type Notices = HashMap<(String, String), (Notice, Option<Instant>)>;
 /// A connected call whose peer no device path reaches (no IP, no Bluetooth link) ends after this.
 const CALL_PATH_GRACE: Duration = Duration::from_secs(10);
 /// How often the voice sender looks up how the peer is reached (in 20 ms ticks: 200 ms).
@@ -368,6 +371,8 @@ pub struct Inner {
     groups: Mutex<HashMap<String, Group>>,
     /// When the admin last sent a group's update to a member: (group, member).
     group_sent: Mutex<HashMap<(String, String), Instant>>,
+    /// Who left or was removed from which group, by (group, peer to tell), with the last attempt.
+    group_notices: Mutex<Notices>,
     /// Each group as the UI last heard of it, so a change in who is reachable or callable
     /// reaches the UI too.
     groups_shown: Mutex<HashMap<String, GroupInfo>>,
@@ -515,6 +520,7 @@ impl Node {
             },
         }))
         .ok_or(TerraLinkError::NetworkFailure)?;
+        let notices = store.load_notices().into_iter().map(|n| ((n.group_id.clone(), n.peer.clone()), (n, None))).collect();
         let groups: HashMap<String, Group> = store.load_groups().into_iter().map(|g| (g.id.clone(), g)).collect();
         let (blocked, trusted) = store.load_blocked_and_trusted_sets();
         let trusted_only = store.get_setting(SETTING_TRUSTED_ONLY).as_deref() == Some("1");
@@ -558,6 +564,7 @@ impl Node {
             call: Mutex::new(None),
             groups: Mutex::new(groups),
             group_sent: Mutex::new(HashMap::new()),
+            group_notices: Mutex::new(notices),
             groups_shown: Mutex::new(HashMap::new()),
             audio: Arc::new(AudioPipeline::new()),
             udp: OnceLock::new(),
@@ -1132,6 +1139,10 @@ impl Node {
 
     pub fn leave_group(&self, group_id: &str) -> Result<(), TerraLinkError> {
         self.inner.leave_group(group_id)
+    }
+
+    pub fn delete_group(&self, group_id: &str) -> Result<(), TerraLinkError> {
+        self.inner.delete_group(group_id)
     }
 
     pub fn send_group_message(&self, group_id: &str, text: &str) -> Result<String, TerraLinkError> {
@@ -3495,6 +3506,10 @@ impl Inner {
             Some(true) => {}
         }
         let members = self.group_candidates(member_ids)?;
+        // Someone removed earlier who never heard of it must not be told now.
+        for (id, _) in &members {
+            self.clear_notice(group_id, id);
+        }
         self.admin_change(group_id, |g| {
             let new = members.iter().filter(|(id, _)| !g.is_member(id)).count();
             if g.members.len() + new > MAX_MEMBERS {
@@ -3513,7 +3528,7 @@ impl Inner {
                 Err(TerraLinkError::InvalidInput)
             }
         })?;
-        self.spawn_secure(peer_id.to_string(), SecurePayload::Group(GroupControl::Removed { group_id: group_id.to_string() }));
+        self.post_notice(group_id, peer_id, NoticeKind::Removed, 0);
         Ok(info)
     }
 
@@ -3526,6 +3541,13 @@ impl Inner {
 
     /// Leaves the group. The admin leaving ends it for everyone.
     fn leave_group(self: &Arc<Self>, group_id: &str) -> Result<(), TerraLinkError> {
+        self.leave_quietly(group_id)?;
+        self.handler.on_group_removed(group_id.to_string());
+        Ok(())
+    }
+
+    /// Leaves without telling the UI; the others hear of it now, or when they are back in reach.
+    fn leave_quietly(self: &Arc<Self>, group_id: &str) -> Result<(), TerraLinkError> {
         let g = {
             let mut gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             let g = gs.get_mut(group_id).filter(|g| !g.left).ok_or(TerraLinkError::GroupNotFound)?;
@@ -3534,16 +3556,118 @@ impl Inner {
             self.store.save_group(g);
             before
         };
-        let others = g.members.iter().filter(|m| m.id != self.id).map(|m| m.id.clone());
         if g.admin == self.id {
-            for m in others {
-                self.spawn_secure(m, SecurePayload::Group(GroupControl::Removed { group_id: g.id.clone() }));
+            for m in g.members.iter().filter(|m| m.id != self.id) {
+                self.post_notice(group_id, &m.id, NoticeKind::Removed, g.epoch);
             }
         } else {
-            self.spawn_secure(g.admin.clone(), SecurePayload::Group(GroupControl::Leave { group_id: g.id.clone() }));
+            self.post_notice(group_id, &g.admin, NoticeKind::Leave, g.epoch);
         }
-        self.handler.on_group_removed(g.id);
         Ok(())
+    }
+
+    /// Leaves the group if still in it, then forgets it and its messages. Works without the
+    /// admin, who may have uninstalled the app and never come back.
+    fn delete_group(self: &Arc<Self>, group_id: &str) -> Result<(), TerraLinkError> {
+        let g = self
+            .groups
+            .lock()
+            .map_err(|_| TerraLinkError::NetworkFailure)?
+            .get(group_id)
+            .cloned()
+            .ok_or(TerraLinkError::GroupNotFound)?;
+        // A call still running would write its history entry after the group is gone.
+        if self.call.lock().ok().is_some_and(|c| c.as_ref().is_some_and(|s| s.group_id.as_deref() == Some(group_id))) {
+            self.end_call();
+        }
+        if !g.left {
+            self.leave_quietly(group_id)?;
+        } else if g.admin != self.id && !self.has_notice(group_id, &g.admin) {
+            // Left on an older version, whose only message to the admin may have been lost.
+            self.post_notice(group_id, &g.admin, NoticeKind::Leave, g.epoch);
+        }
+        if !self.store.delete_group(group_id) {
+            return Err(TerraLinkError::StorageFailure);
+        }
+        if let Ok(mut gs) = self.groups.lock() {
+            gs.remove(group_id);
+        }
+        if let Ok(mut shown) = self.groups_shown.lock() {
+            shown.remove(group_id);
+        }
+        if let Ok(mut sent) = self.group_sent.lock() {
+            sent.retain(|(g, _), _| g != group_id);
+        }
+        self.handler.on_group_removed(group_id.to_string());
+        Ok(())
+    }
+
+    // Group notices: kept until the other side is in reach.
+
+    fn has_notice(&self, group_id: &str, peer: &str) -> bool {
+        self.group_notices.lock().is_ok_and(|ns| ns.contains_key(&(group_id.to_string(), peer.to_string())))
+    }
+
+    fn clear_notice(&self, group_id: &str, peer: &str) {
+        let had = self.group_notices.lock().is_ok_and(|mut ns| ns.remove(&(group_id.to_string(), peer.to_string())).is_some());
+        if had {
+            self.store.delete_notice(group_id, peer);
+        }
+    }
+
+    /// Keeps a notice for `peer` and sends it now if they are in reach.
+    fn post_notice(self: &Arc<Self>, group_id: &str, peer: &str, kind: NoticeKind, epoch: u32) {
+        let n = Notice { group_id: group_id.to_string(), peer: peer.to_string(), kind, epoch, pending: true };
+        self.store.save_notice(&n);
+        if let Ok(mut ns) = self.group_notices.lock() {
+            ns.insert((n.group_id.clone(), n.peer.clone()), (n, None));
+        }
+        self.send_notices();
+    }
+
+    /// Sends the pending notices whose peers are in reach, each at most every GROUP_RESEND.
+    fn send_notices(self: &Arc<Self>) {
+        let due: Vec<Notice> = {
+            let Ok(r) = self.routes.lock() else { return };
+            let Ok(mut ns) = self.group_notices.lock() else { return };
+            ns.values_mut()
+                .filter(|(n, tried)| {
+                    n.pending
+                        && tried.is_none_or(|t| t.elapsed() >= GROUP_RESEND)
+                        && r.contains(&n.peer)
+                        && r.app_of(&n.peer).is_some_and(understands_groups)
+                })
+                .map(|(n, tried)| {
+                    *tried = Some(Instant::now());
+                    n.clone()
+                })
+                .collect()
+        };
+        for n in due {
+            let me = self.clone();
+            self.rt.spawn(async move {
+                if me.send_secure(&n.peer, &SecurePayload::Group(n.control())).await.is_ok() {
+                    me.notice_sent(&n);
+                }
+            });
+        }
+    }
+
+    /// `n` is on its way. A `Removed` is done with; a `Leave` stays to turn down older updates.
+    fn notice_sent(&self, n: &Notice) {
+        let Ok(mut ns) = self.group_notices.lock() else { return };
+        let key = (n.group_id.clone(), n.peer.clone());
+        // Cleared or replaced meanwhile.
+        if ns.get(&key).is_none_or(|(now, _)| now != n) {
+            return;
+        }
+        if n.kind == NoticeKind::Removed {
+            ns.remove(&key);
+            self.store.delete_notice(&n.group_id, &n.peer);
+        } else if let Some((now, _)) = ns.get_mut(&key) {
+            now.pending = false;
+            self.store.save_notice(now);
+        }
     }
 
     fn send_group_message(self: &Arc<Self>, group_id: &str, text: &str) -> Result<String, TerraLinkError> {
@@ -3658,6 +3782,15 @@ impl Inner {
                 if !members.iter().any(|m| m.id == self.id) {
                     return;
                 }
+                // This device left (and may have deleted) the group, and the admin hadn't heard
+                // of it yet: tell them again. A later epoch is a new invitation.
+                let notice = self.group_notices.lock().ok().and_then(|ns| ns.get(&(group_id.clone(), src.clone())).map(|n| n.0.clone()));
+                if let Some(n) = notice {
+                    if n.outdates(epoch) {
+                        self.spawn_secure(src, SecurePayload::Group(n.control()));
+                        return;
+                    }
+                }
                 let changed = {
                     let Ok(mut gs) = self.groups.lock() else { return };
                     match gs.get_mut(&group_id) {
@@ -3682,6 +3815,7 @@ impl Inner {
                 // A stale or repeated update is confirmed too: the earlier Ack may have been lost.
                 let current = self.groups.lock().ok().and_then(|gs| gs.get(&group_id).map(|g| g.version));
                 if let Some(g) = changed {
+                    self.clear_notice(&group_id, &src);
                     self.store.save_group(&g);
                     self.emit_group(self.group_info(&g));
                 }
@@ -3728,6 +3862,7 @@ impl Inner {
     /// Admin: re-sends each group to reachable members that haven't confirmed it, at most every
     /// GROUP_RESEND, so a member offline at the change still gets the key.
     fn group_tick(self: &Arc<Self>) {
+        self.send_notices();
         let pending: Vec<(Group, Vec<String>)> = match self.groups.lock() {
             Ok(gs) => gs
                 .values()

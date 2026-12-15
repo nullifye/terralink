@@ -382,6 +382,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Leaves the group if still in it (its creator ends it for everyone), then removes it and its
+    /// messages from this Mac. Works with the creator gone.
+    @discardableResult
+    func deleteGroup(_ groupId: String) -> Bool {
+        player.stop()
+        return groupAction("delete the group") {
+            do {
+                try TerraLink.deleteGroup(groupId: groupId)
+            } catch TerraLinkError.GroupNotFound {
+                // Already gone: only the sidebar still had it.
+            }
+            forgetGroup(groupId)
+        }
+    }
+
+    /// Takes a deleted group out of the app.
+    private func forgetGroup(_ groupId: String) {
+        let channel = Channel.group(groupId)
+        if selection == channel { selection = .emergency }
+        groups[groupId] = nil
+        groupLast[groupId] = nil
+        messages[channel.key] = nil
+        hasEarlier[channel.key] = nil
+        refreshUnread()
+        notifier.clear(channelKey: channel.key)
+    }
+
     /// Runs a group change; the group errors explain themselves, others say what failed.
     private func groupAction(_ what: String, _ action: () throws -> Void) -> Bool {
         do {
@@ -400,12 +427,14 @@ final class AppModel: ObservableObject {
         if groups[g.groupId] != g { groups[g.groupId] = g }
     }
 
-    /// This device left or was removed: keep the group, now marked left, for its history.
+    /// This device left or was removed: keep the group, now marked left, for its history. The core
+    /// no longer knows a deleted one.
     fileprivate func groupRemoved(_ groupId: String) {
+        guard isRunning else { return }
         if let g = getGroup(groupId: groupId) {
             groups[groupId] = g
-        } else {
-            groups[groupId]?.left = true
+        } else if groups[groupId] != nil {
+            forgetGroup(groupId)
         }
     }
 

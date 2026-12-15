@@ -3,6 +3,7 @@
 <script lang="ts">
   import { app } from '../lib/app.svelte'
   import type { GroupMember } from '../lib/types'
+  import { player } from '../lib/voice.svelte'
   import Dialog from './Dialog.svelte'
   import Icon from './Icon.svelte'
   import PeerPicker from './PeerPicker.svelte'
@@ -13,7 +14,7 @@
   /** Trusted peers not in the group yet. */
   const candidates = $derived(app.trustedPeers.filter((k) => !group?.members.some((m) => m.peerId === k.peerId)))
 
-  type Mode = { kind: 'info' } | { kind: 'rename' } | { kind: 'add' } | { kind: 'remove'; member: GroupMember } | { kind: 'leave' }
+  type Mode = { kind: 'info' } | { kind: 'rename' } | { kind: 'add' } | { kind: 'remove'; member: GroupMember } | { kind: 'leave' } | { kind: 'delete' }
   let mode = $state<Mode>({ kind: 'info' })
   let busy = $state(false)
   let newName = $state('')
@@ -42,6 +43,14 @@
   async function leave() {
     busy = true
     const ok = await app.leaveGroup(groupId)
+    busy = false
+    if (ok) close()
+  }
+
+  async function remove() {
+    busy = true
+    player.stop()
+    const ok = await app.deleteGroup(groupId)
     busy = false
     if (ok) close()
   }
@@ -95,6 +104,14 @@
       <button class="btn" onclick={back}>Cancel</button>
     {/snippet}
   </Dialog>
+{:else if mode.kind === 'delete'}
+  <Dialog title="Delete {group.name}?" onclose={back}>
+    <p style="margin:0">{app.deleteGroupWarning(group)}</p>
+    {#snippet footer()}
+      <button class="btn danger" disabled={busy} onclick={remove}>Delete</button>
+      <button class="btn" onclick={back}>Cancel</button>
+    {/snippet}
+  </Dialog>
 {:else}
   <Dialog width={480} onclose={close}>
     <div class="header">
@@ -143,16 +160,25 @@
         : 'Only the creator adds, removes or renames. Group messages aren’t confirmed; members out of range may miss them.'}
     </p>
 
-    {#if !group.left}
-      <div class="card group">
+    <div class="card group">
+      {#if !group.left}
         <div class="row">
           <button class="link leave" onclick={() => (mode = { kind: 'leave' })}>
             <Icon name="leave" size={16} /> {group.isAdmin ? 'Leave and end the group' : 'Leave group'}
           </button>
         </div>
+      {/if}
+      <div class="row">
+        <button class="link leave" onclick={() => (mode = { kind: 'delete' })}><Icon name="trash" size={16} /> Delete group</button>
       </div>
-      {#if group.isAdmin}<p class="foot caption secondary">You created this group: leaving ends it for everyone.</p>{/if}
-    {/if}
+    </div>
+    <p class="foot caption secondary">
+      {group.left
+        ? 'Deleting removes the group and its messages from this PC.'
+        : group.isAdmin
+          ? 'You created this group: leaving or deleting it ends it for everyone.'
+          : 'Leaving keeps the messages on this PC; deleting removes them too.'}
+    </p>
 
     {#snippet footer()}
       <button class="btn accent" onclick={close}>Done</button>

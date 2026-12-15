@@ -343,6 +343,7 @@ struct GroupInfoView: View {
     @State private var chosen: Set<String> = []
     @State private var removing: GroupMember?
     @State private var confirmLeave = false
+    @State private var confirmDelete = false
 
     private var group: GroupInfo? { model.groups[groupId] }
 
@@ -359,7 +360,7 @@ struct GroupInfoView: View {
                         header(g)
                         members(g)
                         if g.isAdmin && !g.left { addMembers(g) }
-                        if !g.left { leave(g) }
+                        leaveOrDelete(g)
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 20)
@@ -497,22 +498,25 @@ struct GroupInfoView: View {
         }
     }
 
-    /// One red row in a card of its own, as on Android.
-    private func leave(_ g: GroupInfo) -> some View {
-        InfoSection("", footer: g.isAdmin ? "You created this group: leaving ends it for everyone." : nil) {
-            // Laid out like "Add members…": only the label takes the click.
-            HStack {
-                Button(role: .destructive) {
-                    confirmLeave = true
-                } label: {
-                    Label("Leave group", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-                .buttonStyle(.borderless)
-                .foregroundColor(.red)
-                Spacer()
+    /// Red rows in a card of their own, as on Android.
+    private func leaveOrDelete(_ g: GroupInfo) -> some View {
+        InfoSection("", footer: g.left ? "Deleting removes the group and its messages from this Mac."
+                    : g.isAdmin ? "You created this group: leaving or deleting it ends it for everyone."
+                    : "Leaving keeps the messages on this Mac; deleting removes them too.") {
+            if !g.left {
+                redRow("Leave group", symbol: "rectangle.portrait.and.arrow.right") { confirmLeave = true }
+                Divider().padding(.leading, 12)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            redRow("Delete group", symbol: "trash") { confirmDelete = true }
+                .alert("Delete \(g.name)?", isPresented: $confirmDelete) {
+                    Button("Delete", role: .destructive) {
+                        dismiss()
+                        model.deleteGroup(groupId)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(g.deleteWarning)
+                }
         }
         .padding(.top, 10)
         .alert(g.isAdmin ? "End this group?" : "Leave \(g.name)?", isPresented: $confirmLeave) {
@@ -525,5 +529,27 @@ struct GroupInfoView: View {
                  ? "You created this group, so leaving ends it for everyone. The chat history stays on each device."
                  : "You'll stop receiving its messages and calls. The chat history stays on this Mac.")
         }
+    }
+
+    /// Laid out like "Add members…": only the label takes the click.
+    private func redRow(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            Button(role: .destructive, action: action) { Label(title, systemImage: symbol) }
+                .buttonStyle(.borderless)
+                .foregroundColor(.red)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+}
+
+extension GroupInfo {
+    /// What deleting the group does, for the confirmation.
+    var deleteWarning: String {
+        if left { return "The group and its messages are removed from this Mac." }
+        return isAdmin
+            ? "You created this group, so this ends it for everyone. Its messages are removed from this Mac."
+            : "You'll leave the group, and its messages are removed from this Mac."
     }
 }

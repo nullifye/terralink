@@ -44,6 +44,45 @@ pub struct Group {
     pub members: Vec<Member>,
 }
 
+/// What a `Notice` tells its peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// To the admin: this device left the group.
+    Leave,
+    /// From the admin: the peer was removed, or the group ended.
+    Removed,
+}
+
+/// Someone left or was removed while the other side may have been away: kept until it was sent.
+/// A `Leave` stays afterwards, so an update from before the admin heard of it can't bring the
+/// group back, even once it is deleted here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub group_id: String,
+    pub peer: String,
+    pub kind: NoticeKind,
+    /// The group's epoch when it was written. The admin moves to a new one when a member leaves.
+    pub epoch: u32,
+    /// Not sent yet.
+    pub pending: bool,
+}
+
+impl Notice {
+    /// For a `Leave`: whether an `Update` at `epoch` predates the admin hearing of it. A later
+    /// one is a new invitation.
+    pub fn outdates(&self, epoch: u32) -> bool {
+        self.kind == NoticeKind::Leave && (self.pending || epoch <= self.epoch)
+    }
+
+    pub fn control(&self) -> GroupControl {
+        let group_id = self.group_id.clone();
+        match self.kind {
+            NoticeKind::Leave => GroupControl::Leave { group_id },
+            NoticeKind::Removed => GroupControl::Removed { group_id },
+        }
+    }
+}
+
 pub fn clean_group_name(name: &str) -> String {
     let s: String = name.chars().filter(|c| !c.is_control()).take(MAX_GROUP_NAME_CHARS).collect();
     let s = s.trim();

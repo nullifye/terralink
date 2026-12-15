@@ -1443,6 +1443,109 @@ fn a_member_offline_at_creation_gets_the_group_when_it_appears() {
     assert!(ra.got(&id));
 }
 
+/// A node that can be stopped and started again from the same folder.
+fn start_at(name: &str, dir: &str) -> (Arc<Node>, Arc<Recorder>) {
+    let (n, r) = start_in(name, dir, 0, "0.8.4");
+    (Arc::new(n), r)
+}
+
+fn temp_dir(name: &str) -> String {
+    std::env::temp_dir().join(format!("tl-test-{}-{}", name, uuid_like())).to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_group_whose_owner_is_gone_can_be_deleted() {
+    let dir = temp_dir("GoneBravo");
+    let (a, ra) = start_at("GoneAlpha", &temp_dir("GoneAlpha"));
+    let (b, rb) = start_at("GoneBravo", &dir);
+    let (c, rc) = start_at("GoneCharlie", &temp_dir("GoneCharlie"));
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    c.register_external_peer("127.0.0.1", a.port()).unwrap();
+    c.register_external_peer("127.0.0.1", b.port()).unwrap();
+    wait_both(&a, &b, 1);
+    wait_both(&a, &c, 1);
+    let gid = make_group(&[(a.clone(), ra), (b.clone(), rb.clone()), (c.clone(), rc.clone())]);
+    let m = a.send_group_message(&gid, "bye").unwrap();
+    wait_until("B has history", Duration::from_secs(15), || rb.got(&m));
+
+    // The owner uninstalls: nobody is told.
+    a.stop();
+    wait_until("the owner is gone", Duration::from_secs(60), || hops_to(&b, a.peer_id()).is_none());
+    // The others still talk without the owner.
+    let m = c.send_group_message(&gid, "anyone?").unwrap();
+    wait_until("B hears C", Duration::from_secs(15), || rb.got(&m));
+
+    b.delete_group(&gid).unwrap();
+    assert!(b.list_groups().is_empty() && b.group_info(&gid).is_none());
+    assert!(b.group_history(&gid, None, 10).is_empty());
+    assert_eq!(rb.groups_removed.lock().unwrap().as_slice(), std::slice::from_ref(&gid));
+    assert_eq!(b.delete_group(&gid).unwrap_err(), TerraLinkError::GroupNotFound);
+    // C keeps its copy, and B no longer gets what is said there.
+    let m = c.send_group_message(&gid, "still here").unwrap();
+    thread::sleep(Duration::from_millis(800));
+    assert!(!rb.got(&m));
+    assert!(!c.list_groups()[0].left);
+
+    b.stop();
+    drop(b);
+    let (b, _) = start_at("GoneBravo", &dir);
+    assert!(b.list_groups().is_empty(), "still gone after a restart");
+}
+
+#[test]
+fn a_deleted_group_stays_deleted_until_the_owner_invites_again() {
+    let (da, db) = (temp_dir("BackAlpha"), temp_dir("BackBravo"));
+    let (a, ra) = start_at("BackAlpha", &da);
+    let (b, rb) = start_at("BackBravo", &db);
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_both(&a, &b, 1);
+    let gid = make_group(&[(a.clone(), ra), (b.clone(), rb)]);
+    a.stop();
+    wait_until("the owner is away", Duration::from_secs(60), || hops_to(&b, a.peer_id()).is_none());
+    drop(a);
+    b.delete_group(&gid).unwrap();
+    b.stop();
+    drop(b);
+
+    // The owner changes the group before meeting B again, who has restarted too.
+    let (a, ra) = start_at("BackAlpha", &da);
+    a.rename_group(&gid, "Renamed").unwrap();
+    let (b, rb) = start_at("BackBravo", &db);
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_until("the owner hears that B left", Duration::from_secs(30), || member_count(&ra, &gid) == 1);
+    thread::sleep(Duration::from_secs(1));
+    assert!(b.list_groups().is_empty() && rb.groups.lock().unwrap().is_empty(), "it never came back");
+
+    // A new invitation is welcome.
+    a.add_group_members(&gid, &[b.peer_id().to_string()]).unwrap();
+    wait_until("B is in again", Duration::from_secs(30), || member_count(&rb, &gid) == 2);
+    let m = a.send_group_message(&gid, "welcome back").unwrap();
+    wait_until("B reads it", Duration::from_secs(15), || rb.got(&m));
+}
+
+#[test]
+fn a_member_away_when_the_owner_ends_the_group_hears_of_it_later() {
+    let db = temp_dir("EndBravo");
+    let (a, ra) = start_at("EndAlpha", &temp_dir("EndAlpha"));
+    let (b, rb) = start_at("EndBravo", &db);
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_both(&a, &b, 1);
+    let gid = make_group(&[(a.clone(), ra), (b.clone(), rb)]);
+    b.stop();
+    wait_until("B is away", Duration::from_secs(60), || hops_to(&a, b.peer_id()).is_none());
+    drop(b);
+    a.delete_group(&gid).unwrap();
+    assert!(a.list_groups().is_empty());
+
+    let (b, rb) = start_at("EndBravo", &db);
+    assert!(!b.list_groups()[0].left);
+    b.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_until("B is told", Duration::from_secs(30), || rb.groups_removed.lock().unwrap().contains(&gid));
+    assert!(b.list_groups()[0].left, "B keeps the history until it deletes the group");
+    b.delete_group(&gid).unwrap();
+    assert!(b.list_groups().is_empty());
+}
+
 /// A group of `nodes[0]` (admin) with all the others, known to all of them.
 fn make_group(nodes: &[(Arc<Node>, Arc<Recorder>)]) -> String {
     let (a, _) = &nodes[0];

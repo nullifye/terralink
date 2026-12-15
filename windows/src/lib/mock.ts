@@ -359,6 +359,13 @@ export function invoke(cmd: string, a: any): unknown {
       setTimeout(() => emit('group-removed', g.groupId), 20)
       return null
     }
+    case 'delete_group': {
+      const i = groups.findIndex((g) => g.groupId === a.groupId)
+      if (i >= 0) groups.splice(i, 1)
+      delete history[a.groupId]
+      setTimeout(() => emit('group-removed', a.groupId), 20)
+      return null
+    }
     case 'send_group_message': {
       const m = msg({ groupId: a.groupId, body: a.text.trim(), text: a.text.trim() })
       ;(history[a.groupId] ??= []).push(m)

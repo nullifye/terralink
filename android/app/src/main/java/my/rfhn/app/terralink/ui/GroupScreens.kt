@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -250,16 +251,42 @@ private fun AddMembersSheet(g: GroupInfo, onDismiss: () -> Unit) {
     }
 }
 
-/** Group info, from the group chat's header: members, and the admin's and everyone's actions. */
+/** Asks before removing a group and its messages from this device (leaving it first if needed). */
+@Composable
+fun DeleteGroupAlert(g: GroupInfo, onDismiss: () -> Unit, onDeleted: () -> Unit) {
+    IosAlert(
+        title = "Delete ${g.name.ifBlank { "this group" }}?",
+        message = when {
+            g.left -> "The group and its messages are removed from this device."
+            g.isAdmin -> "You created this group, so this ends it for everyone. Its messages are removed from this device."
+            else -> "You'll leave the group, and its messages are removed from this device."
+        },
+        onDismiss = onDismiss,
+        actions = listOf(
+            AlertAction("Cancel") { onDismiss() },
+            AlertAction("Delete", bold = true, destructive = true) {
+                onDismiss()
+                NodeRepository.deleteGroup(g.groupId)
+                onDeleted()
+            },
+        ),
+    )
+}
+
+/**
+ * Group info, from the group chat's header: members, and the admin's and everyone's actions.
+ * [onDeleted] closes the chat once the group is deleted.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun GroupInfoSheet(groupId: String, onDismiss: () -> Unit) {
+fun GroupInfoSheet(groupId: String, onDeleted: () -> Unit, onDismiss: () -> Unit) {
     val groups by NodeRepository.groups.collectAsStateWithLifecycle()
     val g = groups[groupId]
     var adding by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<GroupMember?>(null) }
     var leaving by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -315,16 +342,24 @@ fun GroupInfoSheet(groupId: String, onDismiss: () -> Unit) {
             }
             if (!g.left) SectionFooter("A green dot means the member is in range now.")
 
-            if (!g.left) {
-                Spacer(Modifier.height(28.dp))
-                GroupCard {
+            Spacer(Modifier.height(28.dp))
+            GroupCard {
+                if (!g.left) {
                     ListRow(
                         Icons.AutoMirrored.Filled.ExitToApp, tl.red, "Leave group", titleColor = tl.red,
                         onClick = { leaving = true },
                     )
+                    RowDivider()
                 }
-                if (g.isAdmin) SectionFooter("You created this group: leaving ends it for everyone.")
+                ListRow(Icons.Filled.Delete, tl.red, "Delete group", titleColor = tl.red, onClick = { deleting = true })
             }
+            SectionFooter(
+                when {
+                    g.left -> "Deleting removes the group and its messages from this device."
+                    g.isAdmin -> "You created this group: leaving or deleting it ends it for everyone."
+                    else -> "Leaving keeps the messages on this device; deleting removes them too."
+                },
+            )
         }
     }
 
@@ -344,6 +379,10 @@ fun GroupInfoSheet(groupId: String, onDismiss: () -> Unit) {
                 },
             ),
         )
+    }
+    if (deleting) DeleteGroupAlert(g, onDismiss = { deleting = false }) {
+        onDismiss()
+        onDeleted()
     }
     if (leaving) {
         IosAlert(

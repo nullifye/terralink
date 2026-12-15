@@ -115,6 +115,7 @@ fn main() {
             commands::remove_group_member,
             commands::rename_group,
             commands::leave_group,
+            commands::delete_group,
             commands::send_group_message,
             commands::group_history,
             commands::group_history_before,

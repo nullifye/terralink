@@ -564,8 +564,12 @@ class App {
       this.groups[groupId] = g
       return
     }
+    // Deleted: nothing of it stays.
+    const key = groupKey(groupId)
     delete this.groups[groupId]
     delete this.groupPreviews[groupId]
+    delete this.messages[key]
+    delete this.hasEarlier[key]
     if (this.infoGroup === groupId) this.infoGroup = null
     if (this.selectedGroupId === groupId) this.open(EMERGENCY)
   }
@@ -620,6 +624,29 @@ class App {
       this.lastError = `Couldn't leave the group: ${e}`
       return false
     }
+  }
+
+  /** Leaves the group if still in it (its creator ends it for everyone), then removes it and its
+   *  messages from this PC. Works with the creator gone. */
+  async deleteGroup(groupId: string): Promise<boolean> {
+    try {
+      await call('delete_group', { groupId })
+    } catch (e) {
+      this.lastError = `Couldn't delete the group: ${e}`
+      return false
+    }
+    await this.groupRemoved(groupId)
+    call('clear_notifications', { channelKey: groupKey(groupId) })
+    await this.refreshUnread()
+    return true
+  }
+
+  /** What deleting a group does, for the confirmation. */
+  deleteGroupWarning(g: GroupInfo): string {
+    if (g.left) return 'The group and its messages are removed from this PC.'
+    return g.isAdmin
+      ? 'You created this group, so this ends it for everyone. Its messages are removed from this PC.'
+      : "You'll leave the group, and its messages are removed from this PC."
   }
 
   async placeGroupCall(groupId: string, mode: CallMode) {

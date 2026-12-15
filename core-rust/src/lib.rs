@@ -899,6 +899,11 @@ pub fn leave_group(group_id: String) -> Result<(), TerraLinkError> {
     node()?.leave_group(&group_id)
 }
 
+/// Leaves the group if still in it, then forgets it and its messages on this device.
+pub fn delete_group(group_id: String) -> Result<(), TerraLinkError> {
+    node()?.delete_group(&group_id)
+}
+
 /// Sends a group message (flooded, not confirmed). Returns its message id.
 pub fn send_group_message(group_id: String, text: String) -> Result<String, TerraLinkError> {
     node()?.send_group_message(&group_id, &text)

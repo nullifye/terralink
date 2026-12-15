@@ -322,6 +322,15 @@ impl MessageStore {
                 acked_epoch INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (group_id, peer_id)
             );
+            -- Who still has to hear that this device left, or that they were removed.
+            CREATE TABLE IF NOT EXISTS group_notices (
+                group_id TEXT NOT NULL,
+                peer_id  TEXT NOT NULL,
+                removed  INTEGER NOT NULL,
+                epoch    INTEGER NOT NULL,
+                pending  INTEGER NOT NULL,
+                PRIMARY KEY (group_id, peer_id)
+            );
             ",
         )
         .map_err(err)?;
@@ -1250,6 +1259,56 @@ impl MessageStore {
         ok && tx.commit().is_ok()
     }
 
+    /// Forgets a group: its members, messages and voice clips. Its notices stay.
+    pub fn delete_group(&self, group_id: &str) -> bool {
+        self.delete_group_history(group_id);
+        let Ok(mut conn) = self.conn.lock() else { return false };
+        let Ok(tx) = conn.transaction() else { return false };
+        let ok = tx.execute("DELETE FROM group_members WHERE group_id = ?1", params![group_id]).is_ok()
+            && tx.execute("DELETE FROM groups WHERE group_id = ?1", params![group_id]).is_ok();
+        ok && tx.commit().is_ok()
+    }
+
+    pub fn save_notice(&self, n: &crate::groups::Notice) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "INSERT OR REPLACE INTO group_notices (group_id, peer_id, removed, epoch, pending) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                n.group_id,
+                n.peer,
+                (n.kind == crate::groups::NoticeKind::Removed) as i64,
+                n.epoch as i64,
+                n.pending as i64
+            ],
+        )
+        .is_ok()
+    }
+
+    pub fn delete_notice(&self, group_id: &str, peer: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM group_notices WHERE group_id = ?1 AND peer_id = ?2", params![group_id, peer]);
+        }
+    }
+
+    pub fn load_notices(&self) -> Vec<crate::groups::Notice> {
+        use crate::groups::{Notice, NoticeKind};
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare("SELECT group_id, peer_id, removed, epoch, pending FROM group_notices") else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(Notice {
+                group_id: r.get(0)?,
+                peer: r.get(1)?,
+                kind: if r.get::<_, i64>(2)? != 0 { NoticeKind::Removed } else { NoticeKind::Leave },
+                epoch: r.get::<_, i64>(3)? as u32,
+                pending: r.get::<_, i64>(4)? != 0,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
     /// Every group this device is or was in.
     pub fn load_groups(&self) -> Vec<crate::groups::Group> {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
@@ -1587,6 +1646,40 @@ mod tests {
             group_id: None,
             voice: None,
         }
+    }
+
+    #[test]
+    fn deleting_a_group_forgets_its_messages_and_keeps_the_notice() {
+        use crate::groups::{Group, Notice, NoticeKind};
+        let s = MessageStore::in_memory();
+        let bob = "b".repeat(32);
+        let make = |name: &str| Group::create(name, &"a".repeat(32), "Me", &[(bob.clone(), "Bob".into())], 100);
+        let (gone, kept) = (make("Gone"), make("Kept"));
+        for (g, id) in [(&gone, "m1"), (&kept, "m2")] {
+            assert!(s.save_group(g));
+            let mut m = incoming(id, "bob", false, 10, "hi");
+            m.group_id = Some(g.id.clone());
+            s.insert_message(&m).unwrap();
+        }
+        let mut notice =
+            Notice { group_id: gone.id.clone(), peer: bob.clone(), kind: NoticeKind::Leave, epoch: 1, pending: true };
+        assert!(s.save_notice(&notice));
+
+        assert!(s.delete_group(&gone.id));
+        let left = s.load_groups();
+        assert_eq!((left.len(), left[0].id.as_str(), left[0].members.len()), (1, kept.id.as_str(), 2));
+        assert!(s.group_history(&gone.id, None, 10).is_empty());
+        assert_eq!(s.group_history(&kept.id, None, 10).len(), 1);
+        assert!(!s.unread_counts().iter().any(|c| c.group_id.as_deref() == Some(gone.id.as_str())));
+
+        assert_eq!(s.load_notices(), vec![notice.clone()]);
+        assert!(notice.outdates(9), "not sent yet: nothing from the admin counts");
+        notice.pending = false;
+        assert!(s.save_notice(&notice));
+        assert_eq!(s.load_notices(), vec![notice.clone()]);
+        assert!(notice.outdates(1) && !notice.outdates(2));
+        s.delete_notice(&gone.id, &bob);
+        assert!(s.load_notices().is_empty());
     }
 
     #[test]

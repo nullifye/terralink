@@ -411,6 +411,12 @@ pub fn leave_group(group_id: String) -> Res<()> {
     core::leave_group(group_id).map_err(err)
 }
 
+/// Leaves the group if still in it, then removes it and its messages from this PC.
+#[tauri::command]
+pub fn delete_group(group_id: String) -> Res<()> {
+    core::delete_group(group_id).map_err(err)
+}
+
 /// Floods a message to the group (not confirmed). Returns its message id.
 #[tauri::command]
 pub fn send_group_message(group_id: String, text: String) -> Res<String> {
