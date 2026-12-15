@@ -1,5 +1,6 @@
 package my.rfhn.app.terralink.core
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.util.Log
 import my.rfhn.app.terralink.audio.CallAudio
@@ -8,6 +9,7 @@ import my.rfhn.app.terralink.audio.Ringer
 import my.rfhn.app.terralink.audio.VoicePlayer
 import my.rfhn.app.terralink.net.NetworkWatch
 import my.rfhn.app.terralink.net.WifiDirect
+import my.rfhn.app.terralink.service.KeepAwake
 import my.rfhn.app.terralink.service.Notifications
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -115,7 +117,22 @@ object NodeRepository {
     val speaker: StateFlow<Boolean> = _speaker.asStateFlow()
 
     private val _beaconMode = MutableStateFlow(BeaconMode.EMERGENCY)
+    /** The mode the user chose; [effectiveMode] is the one in use. */
     val beaconMode: StateFlow<BeaconMode> = _beaconMode.asStateFlow()
+
+    private val _lowBattery = MutableStateFlow(false)
+    val lowBattery: StateFlow<Boolean> = _lowBattery.asStateFlow()
+
+    private val _effectiveMode = MutableStateFlow(BeaconMode.EMERGENCY)
+    /** The chosen mode, or Eco while the battery is low. */
+    val effectiveMode: StateFlow<BeaconMode> = _effectiveMode.asStateFlow()
+
+    private val _startAfterReboot = MutableStateFlow(true)
+    val startAfterReboot: StateFlow<Boolean> = _startAfterReboot.asStateFlow()
+
+    /** False after "Stop radio & quit", until the app is opened again: nothing may restart the radio then. */
+    @Volatile var radioWanted = true
+        private set
 
     private val _connectivity = MutableStateFlow(ConnectivityInfo("Offline", null))
     val connectivity: StateFlow<ConnectivityInfo> = _connectivity.asStateFlow()
@@ -166,6 +183,9 @@ object NodeRepository {
         _longRange.value = prefs.getBoolean("ble_long_range", true)
         _beaconMode.value = runCatching { BeaconMode.valueOf(prefs.getString("beacon", "") ?: "") }
             .getOrDefault(BeaconMode.EMERGENCY)
+        _effectiveMode.value = _beaconMode.value
+        _startAfterReboot.value = prefs.getBoolean("start_after_reboot", true)
+        radioWanted = prefs.getBoolean("radio_wanted", true)
         wifiDirect = WifiDirect(app) { refreshConnectivity() }
         networkWatch = NetworkWatch(app) { networkChanged() }
         callAudio = CallAudio(app)
@@ -173,6 +193,19 @@ object NodeRepository {
     }
 
     fun hasIdentity() = _displayName.value.isNotBlank()
+
+    /** Written at once: the process may end right after. */
+    @SuppressLint("ApplySharedPref")
+    fun setRadioWanted(wanted: Boolean) {
+        if (radioWanted == wanted) return
+        radioWanted = wanted
+        prefs.edit().putBoolean("radio_wanted", wanted).commit()
+    }
+
+    fun setStartAfterReboot(on: Boolean) {
+        _startAfterReboot.value = on
+        prefs.edit().putBoolean("start_after_reboot", on).apply()
+    }
 
     /** True the first time it is asked: the setup check is shown once on its own. */
     fun firstSetupCheck(): Boolean {
@@ -218,7 +251,7 @@ object NodeRepository {
                     displayName = name,
                     storageDir = dir.absolutePath,
                     listenPort = LISTEN_PORT,
-                    beaconIntervalSecs = _beaconMode.value.seconds,
+                    beaconIntervalSecs = _effectiveMode.value.seconds,
                     enableDiscovery = true,
                     deviceBrand = android.os.Build.MANUFACTURER.replaceFirstChar { it.titlecase() },
                     deviceModel = android.os.Build.MODEL,
@@ -310,6 +343,24 @@ object NodeRepository {
     fun setBattery(percent: UByte, charging: Boolean) {
         battery = percent to charging
         if (_running.value) uniffi.terralink_core.setBatteryStatus(percent, charging)
+        _lowBattery.value = PowerPolicy.lowBattery(_lowBattery.value, percent.toInt(), charging)
+        applyMode()
+    }
+
+    /** Puts the mode now in force (chosen mode, battery) into effect. */
+    @Synchronized
+    private fun applyMode() {
+        val mode = PowerPolicy.effectiveMode(_beaconMode.value, _lowBattery.value)
+        if (mode == _effectiveMode.value) return
+        _effectiveMode.value = mode
+        uniffi.terralink_core.setBeaconInterval(mode.seconds)
+        ServiceLog.add("mode: ${mode.label}${if (_lowBattery.value) " (low battery)" else ""}")
+    }
+
+    /** The periodic check woke the phone: beacon fast for a moment, so peers see it and send what waits. */
+    fun wakeMesh() {
+        refreshConnectivity()
+        if (_running.value) uniffi.terralink_core.setNetworkMode(_connectivity.value.mode)
     }
 
     /** From [SoundMonitor]; called only when the alert mode or ring volume changes. */
@@ -342,7 +393,7 @@ object NodeRepository {
     fun setBeaconMode(mode: BeaconMode) {
         _beaconMode.value = mode
         prefs.edit().putString("beacon", mode.name).apply()
-        uniffi.terralink_core.setBeaconInterval(mode.seconds)
+        applyMode()
     }
 
     fun setLongRange(on: Boolean) {
@@ -816,6 +867,7 @@ object NodeRepository {
         }
 
         override fun onMessageReceived(message: ChatMessage) {
+            KeepAwake.burst()
             val key = channelKey(message)
             addMessage(key, message)
             // Call-history entries only alert for calls the user missed; message requests
@@ -843,6 +895,7 @@ object NodeRepository {
         }
 
         override fun onCallStateChanged(peerId: String, state: CallState, mode: CallMode, groupId: String?) {
+            KeepAwake.burst()
             when (state) {
                 CallState.RINGING_INCOMING, CallState.RINGING_OUTGOING, CallState.RINGING_REMOTE -> {
                     _call.value = ActiveCall(peerId, state, mode, groupId)

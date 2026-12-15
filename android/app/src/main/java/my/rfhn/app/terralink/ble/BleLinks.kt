@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresApi
+import my.rfhn.app.terralink.service.KeepAwake
 import uniffi.terralink_core.LinkDelegate
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -142,7 +143,10 @@ class BleLinks(
                         val n = input.read(buf)
                         if (n < 0) break
                         prio = applyPriority(prio)
-                        if (n > 0) uniffi.terralink_core.linkData(id.toUInt(), buf.copyOf(n))
+                        if (n > 0) {
+                            KeepAwake.burst() // time to answer before the phone sleeps again
+                            uniffi.terralink_core.linkData(id.toUInt(), buf.copyOf(n))
+                        }
                     }
                 } catch (_: IOException) {
                 }

@@ -41,10 +41,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import my.rfhn.app.terralink.core.BackgroundHealth
+import my.rfhn.app.terralink.core.ServiceLog
 import uniffi.terralink_core.NodeDiagnostics
 import uniffi.terralink_core.PeerDiagnostics
 
@@ -57,9 +60,13 @@ import uniffi.terralink_core.PeerDiagnostics
 fun DiagnosticsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     var diag by remember { mutableStateOf<NodeDiagnostics?>(null) }
+    var background by remember { mutableStateOf<BackgroundFacts?>(null) }
     LaunchedEffect(Unit) {
         while (isActive) {
             diag = withContext(Dispatchers.Default) { runCatching { uniffi.terralink_core.getDiagnostics() }.getOrNull() }
+            background = withContext(Dispatchers.IO) {
+                BackgroundFacts(ServiceLog.runningText(), ServiceLog.exits(context, 3), ServiceLog.entries(8), ServiceLog.report(context))
+            }
             delay(2_000)
         }
     }
@@ -75,7 +82,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                 },
                 title = { Text("Diagnostics", fontWeight = FontWeight.SemiBold, color = tl.text) },
                 actions = {
-                    val report = diag?.report
+                    val report = background?.let { b -> listOfNotNull(diag?.report, b.report).joinToString("\n\n") }
                     IconButton(onClick = { report?.let { copy(context, it) } }, enabled = report != null) {
                         Icon(Icons.Filled.ContentCopy, "Copy report", tint = tl.accent)
                     }
@@ -88,6 +95,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
     ) { pad ->
         val d = diag
         Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())) {
+            background?.let { BackgroundSection(it) }
             if (d == null) {
                 SectionFooter("Start the radio to see diagnostics.")
                 return@Column
@@ -121,6 +129,38 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
             }
             SectionFooter("Counts are since the radio started. Share the report when a device can't see another.")
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+private class BackgroundFacts(
+    val running: String,
+    val exits: List<Pair<Long, String>>,
+    val events: List<ServiceLog.Entry>,
+    val report: String,
+)
+
+/** Whether the service stayed alive and awake; shown with the radio off too. */
+@Composable
+private fun BackgroundSection(b: BackgroundFacts) {
+    val unrestricted by BackgroundHealth.unrestricted.collectAsStateWithLifecycle()
+    SectionHeader("Background")
+    GroupCard {
+        Fact("Running", b.running)
+        RowDivider(16.dp)
+        Fact("Battery", if (unrestricted) "Not restricted" else "Restricted: Android may pause TerraLink")
+        b.exits.forEach { (at, why) ->
+            RowDivider(16.dp)
+            Fact("Process ended", "${ServiceLog.time(at)}\n$why")
+        }
+    }
+    if (b.events.isNotEmpty()) {
+        SectionHeader("Service events")
+        GroupCard {
+            b.events.forEachIndexed { i, e ->
+                if (i > 0) RowDivider(16.dp)
+                Fact(ServiceLog.time(e.at), e.text)
+            }
         }
     }
 }

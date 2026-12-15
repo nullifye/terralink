@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BeaconMode
 import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
+import my.rfhn.app.terralink.core.PowerPolicy
 import my.rfhn.app.terralink.net.P2pRole
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.GroupInfo
@@ -144,6 +145,7 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
     ) { pad ->
         LazyColumn(Modifier.fillMaxSize().padding(pad)) {
             item { UpdateBanner() }
+            item { BatteryBanner() }
             item {
                 SectionHeader("Pinned")
                 GroupCard {
@@ -366,14 +368,20 @@ private fun PeerRow(p: PeerInfo, unread: Int, inCall: Boolean, onMessage: () -> 
 @Composable
 private fun BeaconMenu() {
     val mode by NodeRepository.beaconMode.collectAsStateWithLifecycle()
+    val inUse by NodeRepository.effectiveMode.collectAsStateWithLifecycle()
+    // Emergency was chosen, but the battery is low.
+    val paused = inUse != mode
     var open by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { open = true }) {
-            Icon(
-                if (mode == BeaconMode.EMERGENCY) Icons.Filled.Bolt else Icons.Filled.Eco,
-                "Discovery beacon: ${mode.label}",
-                tint = if (mode == BeaconMode.EMERGENCY) tl.orange else tl.green,
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (paused) Text("Eco · low battery", color = tl.secondary, fontSize = 12.sp)
+            IconButton(onClick = { open = true }) {
+                Icon(
+                    if (inUse == BeaconMode.EMERGENCY) Icons.Filled.Bolt else Icons.Filled.Eco,
+                    "Discovery beacon: ${inUse.label}",
+                    tint = if (inUse == BeaconMode.EMERGENCY) tl.orange else tl.green,
+                )
+            }
         }
         IosMenu(
             expanded = open,
@@ -382,7 +390,11 @@ private fun BeaconMenu() {
                 val emergency = m == BeaconMode.EMERGENCY
                 IosMenuItem(
                     title = m.label,
-                    subtitle = if (emergency) "Fastest discovery" else "Saves battery",
+                    subtitle = when {
+                        emergency && paused -> "Back at ${PowerPolicy.RECOVERED_PERCENT}% or when charging"
+                        emergency -> "Always reachable"
+                        else -> "Saves battery"
+                    },
                     icon = if (emergency) Icons.Filled.Bolt else Icons.Filled.Eco,
                     iconTint = if (emergency) tl.orange else tl.green,
                     checked = m == mode,

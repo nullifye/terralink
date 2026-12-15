@@ -19,6 +19,7 @@ import uniffi.terralink_core.ChatMessage
 
 object Notifications {
     const val CH_RADIO = "radio"
+    private const val CH_PROBLEMS = "problems"
     // Channel sound/vibration can't change after creation, hence the versioned ids.
     const val CH_CALLS = "calls_v2"
     const val CH_MESSAGES = "messages_v2"
@@ -29,6 +30,7 @@ object Notifications {
     val VIBRATE_RING = longArrayOf(0, 1000, 1000)
     const val ID_RADIO = 1
     const val ID_INCOMING_CALL = 2
+    private const val ID_RADIO_OFF = 3
     const val EXTRA_ACCEPT_CALL = "accept_call"
     const val EXTRA_CHANNEL = "channel"
 
@@ -47,6 +49,9 @@ object Notifications {
             listOf(
                 NotificationChannel(CH_RADIO, "Radio status", NotificationManager.IMPORTANCE_LOW).apply {
                     setShowBadge(false)
+                },
+                NotificationChannel(CH_PROBLEMS, "Radio problems", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "When Android keeps TerraLink from running in the background"
                 },
                 NotificationChannel(CH_CALLS, "Incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
                     description = "Rings until you answer or decline"
@@ -83,18 +88,32 @@ object Notifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+    /** Status only: stopping the radio is in Settings, where it can't be tapped by accident. */
     fun radio(ctx: Context, text: String): Notification =
         NotificationCompat.Builder(ctx, CH_RADIO)
             .setSmallIcon(R.drawable.ic_stat_radio)
-            .setContentTitle("TerraLink radio active")
+            .setContentTitle("TerraLink active")
             .setContentText(text)
             .setOngoing(true)
+            .setAutoCancel(false)
             .setContentIntent(openApp(ctx, 0))
-            .addAction(0, "Stop", PendingIntent.getService(
-                ctx, 1, Intent(ctx, TerraLinkService::class.java).setAction(TerraLinkService.ACTION_STOP),
-                PendingIntent.FLAG_IMMUTABLE,
-            ))
             .build()
+
+    /** Android refused to start the radio in the background: opening the app starts it. */
+    fun showRadioOff(ctx: Context) {
+        val n = NotificationCompat.Builder(ctx, CH_PROBLEMS)
+            .setSmallIcon(R.drawable.ic_stat_radio)
+            .setContentTitle("TerraLink is off")
+            .setContentText("Peers can't reach you. Tap to reconnect.")
+            .setAutoCancel(true)
+            .setContentIntent(openApp(ctx, 0))
+            .build()
+        post(ctx, ID_RADIO_OFF, n)
+    }
+
+    fun cancelRadioOff(ctx: Context) {
+        ctx.getSystemService(NotificationManager::class.java).cancel(ID_RADIO_OFF)
+    }
 
     /** `peerName` is the caller, or for a group call "<group> · <host>". */
     fun showIncomingCall(ctx: Context, peerName: String, mode: CallMode, group: Boolean = false) {

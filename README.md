@@ -168,6 +168,21 @@ publishes the release, and the apps find it on their next check.
 - **Network changes** (joining Wi-Fi, starting a hotspot, losing a network) are picked up within about a second,
   and the device beacons fast for half a minute so others find it quickly.
 
+## Running in the background (Android)
+
+- The radio runs in a foreground service with a status-only notification ("Connected to 3 peers · Wi-Fi"). It has no
+  Stop button, so it can't be stopped by accident: use *Settings › Stop radio & quit*. After that it stays off until
+  TerraLink is opened again.
+- Otherwise it starts again by itself after Android or the phone closes it, after an app update and, unless *Settings ›
+  Start after reboot* is off, after a reboot. A check every 10 to 20 minutes (phones may delay it) starts it if it was found stopped. *Force
+  stop* in the phone's settings can't be undone this way: open TerraLink again.
+- **Emergency mode** keeps the processor awake, so peers can reach the phone with the screen off; this costs battery.
+  In **Eco mode** the phone sleeps with the screen off and wakes for activity and that check, so peers may lose
+  it in between and messages can arrive late. Below 15 % battery Emergency works like Eco until 20 % or charging.
+- Both need battery optimisation turned off for TerraLink; the home screen shows a banner when it isn't. Xiaomi, OPPO,
+  realme, OnePlus, vivo, Huawei, Honor and Samsung phones have a setting of their own too: Setup Check shows the steps.
+- Diagnostics lists the service's starts and stops, why Android ended the app, and how much the processor slept.
+
 ## Setup check and diagnostics
 
 - **Setup Check** lists what TerraLink needs, what is ready and what is missing, each with a button that opens the

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Eco
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,6 +43,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BeaconMode
 import my.rfhn.app.terralink.core.NodeRepository
+import my.rfhn.app.terralink.core.PowerPolicy
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -86,6 +88,21 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
     var pickingIcon by remember { mutableStateOf(false) }
     if (pickingIcon) ProfileIconSheet { pickingIcon = false }
     val avatar by NodeRepository.avatar.collectAsStateWithLifecycle()
+    var quitting by remember { mutableStateOf(false) }
+    if (quitting) {
+        IosAlert(
+            title = "Stop the radio?",
+            message = "Peers can't reach you until you open TerraLink again.",
+            onDismiss = { quitting = false },
+            actions = listOf(
+                AlertAction("Cancel") { quitting = false },
+                AlertAction("Stop", bold = true, destructive = true) {
+                    quitting = false
+                    onQuit()
+                },
+            ),
+        )
+    }
     Scaffold(
         containerColor = tl.bg,
         contentWindowInsets = WindowInsets(0),
@@ -134,12 +151,17 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
                         icon = if (emergency) Icons.Filled.Bolt else Icons.Filled.Eco,
                         tint = if (emergency) tl.orange else tl.green,
                         title = m.label,
-                        subtitle = if (emergency) "Fastest discovery, more battery" else "Saves battery, slower discovery",
+                        subtitle = if (emergency) "Reachable with the screen off, more battery" else "Saves battery, sleeps with the screen off",
                         onClick = { NodeRepository.setBeaconMode(m) },
                     ) { if (m == mode) Icon(Icons.Filled.Check, "Selected", tint = tl.accent) }
                 }
             }
-            SectionFooter("Emergency mode finds peers fastest; Eco mode saves battery.")
+            SectionFooter(
+                "Emergency mode finds peers fastest and keeps the processor awake, so peers can reach you with the " +
+                    "screen off. In Eco mode the phone sleeps and checks in every 10 to 20 minutes: between checks peers may " +
+                    "lose you, and messages can arrive late. Below ${PowerPolicy.LOW_PERCENT}% battery, Emergency works like " +
+                    "Eco until ${PowerPolicy.RECOVERED_PERCENT}% or charging.",
+            )
 
             BluetoothLongRangeSection()
             LoraRadioSection()
@@ -211,10 +233,31 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
             SectionFooter("Share the diagnostics report when a device can't see another.")
 
             SectionHeader("Radio")
+            val afterReboot by NodeRepository.startAfterReboot.collectAsStateWithLifecycle()
             GroupCard {
-                ListRow(Icons.Filled.PowerSettingsNew, tl.red, "Stop radio & quit", titleColor = tl.red, onClick = onQuit)
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconTile(Icons.Filled.RestartAlt, tl.accent)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Start after reboot", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Text("Once the phone is unlocked", color = tl.secondary, fontSize = 13.sp)
+                    }
+                    Switch(
+                        checked = afterReboot,
+                        onCheckedChange = { NodeRepository.setStartAfterReboot(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
+                    )
+                }
+                RowDivider()
+                ListRow(Icons.Filled.PowerSettingsNew, tl.red, "Stop radio & quit", titleColor = tl.red, onClick = { quitting = true })
             }
-            SectionFooter("While running, TerraLink keeps a notification so peers can reach you with the screen off.")
+            SectionFooter(
+                "While running, TerraLink keeps a notification so peers can reach you with the screen off. After you stop " +
+                    "the radio, it stays off until you open TerraLink again.",
+            )
             Spacer(Modifier.height(24.dp))
         }
     }

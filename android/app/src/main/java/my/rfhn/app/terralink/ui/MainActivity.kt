@@ -22,9 +22,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.BackgroundHealth
 import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
+import my.rfhn.app.terralink.core.OemBrand
+import my.rfhn.app.terralink.core.StartCause
 import my.rfhn.app.terralink.service.Notifications
+import my.rfhn.app.terralink.service.RestartReceiver
 import my.rfhn.app.terralink.service.TerraLinkService
 
 sealed interface Screen {
@@ -43,8 +47,12 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             // Start regardless: the node works without BLE/mic; features degrade gracefully.
-            TerraLinkService.start(this)
+            TerraLinkService.start(this, StartCause.APP)
+            askedPermissions = true
         }
+
+    /** The first start waits for the permission prompts; later returns to the app don't. */
+    private var askedPermissions = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,6 +68,8 @@ class MainActivity : ComponentActivity() {
             TerraLinkTheme {
                 Box(Modifier.fillMaxSize().background(tl.bg).safeDrawingPadding()) {
                     App()
+                    val guideDue by BackgroundHealth.guideDue.collectAsStateWithLifecycle()
+                    if (guideDue) OemBrand.current()?.let { OemGuideSheet(it) { BackgroundHealth.guideClosed() } }
                     // During a call the bottom holds the call controls, so errors show at the top instead.
                     val inCall = NodeRepository.call.collectAsStateWithLifecycle().value != null
                     ErrorBanner(
@@ -81,6 +91,13 @@ class MainActivity : ComponentActivity() {
         NodeRepository.uiVisible = true
         NodeRepository.screenShown()
         my.rfhn.app.terralink.core.Updater.checkIfDue()
+        // The service ended while the app was away.
+        if (askedPermissions && !NodeRepository.running.value) RestartReceiver.startIfWanted(this, StartCause.APP)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        BackgroundHealth.refresh(this)
     }
 
     override fun onStop() {
@@ -152,7 +169,7 @@ class MainActivity : ComponentActivity() {
                     onDiagnostics = { screen = Screen.Diagnostics },
                     onSetupCheck = { screen = Screen.SetupCheck(Screen.Settings) },
                     onQuit = {
-                        stopService(Intent(this, TerraLinkService::class.java))
+                        TerraLinkService.quit(this)
                         finishAndRemoveTask()
                     },
                 )

@@ -40,6 +40,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The setup check asks to turn battery optimisation off, so the radio keeps running. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- "Start after reboot" in Settings -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- In-app updates: hand the downloaded APK to the system installer -->
@@ -85,5 +87,15 @@
             android:name=".service.TerraLinkService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|microphone" />
+
+        <!-- Starts the radio again after an update or a reboot, unless the user stopped it. -->
+        <receiver
+            android:name=".service.RestartReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

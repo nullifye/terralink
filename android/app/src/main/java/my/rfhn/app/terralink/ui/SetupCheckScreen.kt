@@ -1,17 +1,13 @@
 package my.rfhn.app.terralink.ui
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
-import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
-import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
@@ -38,6 +35,7 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Wifi
@@ -55,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,7 +70,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.ble.BleLinks
+import my.rfhn.app.terralink.core.BackgroundHealth
+import my.rfhn.app.terralink.core.BackgroundHealth.appDetails
+import my.rfhn.app.terralink.core.BackgroundHealth.openScreen
 import my.rfhn.app.terralink.core.NodeRepository
+import my.rfhn.app.terralink.core.OemBrand
 
 /** Ready, missing but TerraLink works without it, or missing and it matters. */
 private enum class Check { READY, OPTIONAL, NEEDED }
@@ -101,6 +104,7 @@ fun SetupCheckScreen(onDone: () -> Unit) {
         val obs = LifecycleEventObserver { _, e ->
             if (e == Lifecycle.Event.ON_RESUME) {
                 NodeRepository.refreshConnectivity()
+                BackgroundHealth.refresh(ctx)
                 tick++
             }
         }
@@ -112,7 +116,7 @@ fun SetupCheckScreen(onDone: () -> Unit) {
     var askedAt by remember { mutableIntStateOf(0) }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         val quick = SystemClock.uptimeMillis().toInt() - askedAt < 400
-        if (quick && granted.values.any { !it }) open(ctx, appDetails(ctx))
+        if (quick && granted.values.any { !it }) openScreen(ctx, appDetails(ctx))
         tick++
     }
     fun request(perms: List<String>) {
@@ -122,6 +126,9 @@ fun SetupCheckScreen(onDone: () -> Unit) {
 
     val items = remember(tick, conn) { checks(ctx, conn.address != null, ::request) }
     val missing = items.count { it.state != Check.READY }
+    val brand = remember { OemBrand.current() }
+    var guide by remember { mutableStateOf(false) }
+    if (guide && brand != null) OemGuideSheet(brand) { guide = false }
 
     Scaffold(
         containerColor = tl.bg,
@@ -152,6 +159,17 @@ fun SetupCheckScreen(onDone: () -> Unit) {
                 items.forEachIndexed { i, item ->
                     if (i > 0) RowDivider()
                     CheckRow(item)
+                }
+            }
+            // Not one of the checks above: no app can read the phone maker's setting.
+            if (brand != null) {
+                SectionHeader("This phone")
+                GroupCard {
+                    ListRow(
+                        Icons.Filled.PhoneAndroid, tl.accent, "Keep TerraLink running",
+                        subtitle = "Extra background settings on ${brand.title}",
+                        onClick = { guide = true },
+                    ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }
                 }
             }
             SectionFooter("Change any of these later in the phone's Settings. This check is in Settings › Troubleshooting.")
@@ -197,7 +215,6 @@ private fun CheckRow(item: Item) {
 private fun granted(ctx: Context, perm: String) =
     ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED
 
-@SuppressLint("BatteryLife")
 private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> Unit): List<Item> = buildList {
     // Network: Wi-Fi, a hotspot or Wi-Fi Direct is fastest; Bluetooth carries messages and calls too.
     val wifiOn = runCatching { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled }
@@ -213,7 +230,7 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
             },
             "Open",
         ) {
-            open(ctx, if (Build.VERSION.SDK_INT >= 29) Intent(Settings.Panel.ACTION_WIFI) else Intent(Settings.ACTION_WIFI_SETTINGS))
+            openScreen(ctx, if (Build.VERSION.SDK_INT >= 29) Intent(Settings.Panel.ACTION_WIFI) else Intent(Settings.ACTION_WIFI_SETTINGS))
         },
     )
 
@@ -228,7 +245,7 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
             else -> Item(
                 Icons.Filled.Bluetooth, "Bluetooth", Check.NEEDED,
                 "Bluetooth is off: nearby devices without Wi-Fi can't find or reach you.", "Turn On",
-            ) { open(ctx, Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+            ) { openScreen(ctx, Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
         },
     )
 
@@ -265,7 +282,7 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
                 if (locOn) Check.READY else Check.NEEDED,
                 if (locOn) "On: Bluetooth scans work." else "Off: this Android version can't scan for Bluetooth devices without it.",
                 "Turn On",
-            ) { open(ctx, Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },
+            ) { openScreen(ctx, Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },
         )
     }
 
@@ -292,14 +309,13 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
             if (Build.VERSION.SDK_INT >= 33 && !granted(ctx, Manifest.permission.POST_NOTIFICATIONS)) {
                 request(listOf(Manifest.permission.POST_NOTIFICATIONS))
             } else {
-                open(ctx, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+                openScreen(ctx, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
             }
         },
     )
 
     // Battery optimisation can stop the radio while the screen is off.
-    val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val unrestricted = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+    val unrestricted = BackgroundHealth.unrestricted.value
     add(
         Item(
             Icons.Filled.BatteryChargingFull, "Battery optimisation",
@@ -307,22 +323,6 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
             if (unrestricted) "Off for TerraLink: peers can reach you with the screen off."
             else "On: Android may pause TerraLink with the screen off, and peers lose you.",
             "Turn Off",
-        ) {
-            val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}"))
-            if (!open(ctx, direct)) open(ctx, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        },
+        ) { BackgroundHealth.askUnrestricted(ctx) },
     )
-}
-
-private fun appDetails(ctx: Context) =
-    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
-
-/** Starts a settings screen; false when this phone has none for it. */
-private fun open(ctx: Context, intent: Intent): Boolean = try {
-    ctx.startActivity(intent)
-    true
-} catch (_: ActivityNotFoundException) {
-    false
-} catch (_: SecurityException) {
-    false
 }
