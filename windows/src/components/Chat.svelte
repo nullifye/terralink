@@ -9,6 +9,7 @@
   import { call } from '../lib/api'
   import { app } from '../lib/app.svelte'
   import { chatSubtitle, coordinates, formatDateTime } from '../lib/format'
+  import { initials } from '../lib/meshLayout'
   import type { Fix, Message } from '../lib/types'
   import { EMERGENCY, groupIdOf } from '../lib/types'
   import Battery from './Battery.svelte'
@@ -329,7 +330,17 @@
           {#if m.call}
             <CallNotice message={m} record={m.call} peerName={name || 'Peer'} highlighted={highlighted === m.messageId} />
           {:else}
-            <MessageBubble message={m} showSender={emergency || !!groupId || !m.isOutgoing} highlighted={highlighted === m.messageId} />
+            <div class="row">
+              <!-- In a group, the sender's avatar sits beside the bubble's last line (never our own). -->
+              {#if groupId && !m.isOutgoing}
+                <ProfileAvatar value={app.peers[m.senderId]?.avatar || app.knownPeer(m.senderId)?.avatar} size={36}>
+                  <span class="avatar sender" title={m.senderName}>{initials(m.senderName)}</span>
+                </ProfileAvatar>
+              {/if}
+              <div class="cell">
+                <MessageBubble message={m} showSender={emergency || !!groupId || !m.isOutgoing} highlighted={highlighted === m.messageId} />
+              </div>
+            </div>
           {/if}
         </div>
       {/each}
@@ -420,6 +431,14 @@
     flex-direction: column;
     gap: 10px;
     padding: 16px 20px;
+  }
+  .row { display: flex; align-items: flex-end; gap: 8px; }
+  .cell { flex: 1; min-width: 0; }
+  .sender {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 13px;
+    font-weight: 600;
   }
   .earlier { display: flex; justify-content: center; }
   .placeholder {

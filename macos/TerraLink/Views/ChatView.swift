@@ -151,16 +151,22 @@ struct ChatView: View {
                                             }
                                         }
                                 } else {
-                                    MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
-                                                  highlighted: highlighted == msg.messageId,
-                                                  showStatus: msg.groupId == nil,
-                                                  onAction: { action in
-                                                      switch action {
-                                                      case .info: infoFor = MessageRef(id: msg.messageId)
-                                                      case .delete: deleting = msg
-                                                      case .cancelSending: cancelling = msg
-                                                      }
-                                                  })
+                                    HStack(alignment: .bottom, spacing: 8) {
+                                        // In a group, the sender's avatar sits beside the bubble's last line (never our own).
+                                        if msg.groupId != nil && !msg.isOutgoing {
+                                            SenderAvatar(avatar: model.avatar(of: msg.senderId), name: msg.senderName)
+                                        }
+                                        MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
+                                                      highlighted: highlighted == msg.messageId,
+                                                      showStatus: msg.groupId == nil,
+                                                      onAction: { action in
+                                                          switch action {
+                                                          case .info: infoFor = MessageRef(id: msg.messageId)
+                                                          case .delete: deleting = msg
+                                                          case .cancelSending: cancelling = msg
+                                                          }
+                                                      })
+                                    }
                                 }
                             }
                             .id(msg.messageId)
@@ -630,6 +636,29 @@ private struct SearchResultRow: View {
     }
 }
 
+/// A group member's avatar beside their message: the profile icon, or their initials.
+/// As tall as a one-line bubble.
+private struct SenderAvatar: View {
+    let avatar: UInt16
+    let name: String
+    private let size: CGFloat = 30
+
+    var body: some View {
+        ProfileAvatar(avatar: avatar, size: size) {
+            Circle()
+                .fill(Color.accentColor)
+                .overlay(
+                    Text(MeshLayout.initials(name))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                )
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
+        .help(name)
+    }
+}
+
 struct MessageBubble: View {
     @EnvironmentObject private var model: AppModel
     let message: ChatMessage
@@ -736,11 +765,15 @@ extension MessageBubble {
     /// on the context menu for copying instead.
     @ViewBuilder
     func bubbleText(_ linked: MessageLinks.Result, plain: String) -> some View {
-        if linked.links.isEmpty {
-            Text(plain).textSelection(.enabled)
-        } else {
-            Text(linked.text)
+        // 14 pt, the same message size as on Android and Windows.
+        Group {
+            if linked.links.isEmpty {
+                Text(plain).textSelection(.enabled)
+            } else {
+                Text(linked.text)
+            }
         }
+        .font(.system(size: 14))
     }
 }
 

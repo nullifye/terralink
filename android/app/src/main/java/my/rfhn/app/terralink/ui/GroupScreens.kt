@@ -61,11 +61,11 @@ import uniffi.terralink_core.GroupMember
 private const val MAX_MEMBERS = 32
 private const val NAME_LIMIT = 64
 
-/** The conversation list's line under a group: its last message, or who is in it. */
+/** The conversation list's single line under a group: its last message (line breaks as spaces), or who is in it. */
 fun groupPreview(g: GroupInfo, last: ChatMessage?): String = when {
     last == null -> if (g.left) "You're no longer in this group" else memberCountLabel(g.members.size)
     last.call != null -> last.text
-    else -> "${if (last.isOutgoing) "You" else last.senderName}: ${my.rfhn.app.terralink.core.messagePreview(last)}"
+    else -> "${if (last.isOutgoing) "You" else last.senderName}: ${my.rfhn.app.terralink.core.messagePreview(last).replace('\n', ' ')}"
 }
 
 fun memberCountLabel(n: Int) = if (n == 1) "1 member" else "$n members"

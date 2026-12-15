@@ -165,7 +165,7 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
                         ListRow(
                             icon = Icons.Filled.Groups, tint = if (g.left) tl.secondary else tl.accent,
                             title = g.name.ifBlank { "Group" },
-                            subtitle = groupPreview(g, messages[channel.key]?.lastOrNull()),
+                            subtitle = groupPreview(g, messages[channel.key]?.lastOrNull()), subtitleLines = 1,
                             onClick = { onOpen(channel) },
                         ) {
                             UnreadBadge(unread[channel.key] ?: 0)
@@ -259,6 +259,7 @@ fun ListRow(
     tint: androidx.compose.ui.graphics.Color,
     title: String,
     subtitle: String? = null,
+    subtitleLines: Int = 2,
     titleColor: androidx.compose.ui.graphics.Color = tl.text,
     onClick: (() -> Unit)? = null,
     trailing: @Composable () -> Unit = {},
@@ -273,7 +274,7 @@ fun ListRow(
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(title, color = titleColor, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (subtitle != null) Text(subtitle, color = tl.secondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) Text(subtitle, color = tl.secondary, fontSize = 13.sp, maxLines = subtitleLines, overflow = TextOverflow.Ellipsis)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) { trailing() }
     }

@@ -200,6 +200,7 @@ private fun LoraBanner() {
 fun ChatScreen(channel: Channel, onBack: () -> Unit) {
     val all by NodeRepository.messages.collectAsStateWithLifecycle()
     val peers by NodeRepository.peers.collectAsStateWithLifecycle()
+    val known by NodeRepository.known.collectAsStateWithLifecycle()
     val call by NodeRepository.call.collectAsStateWithLifecycle()
     val groups by NodeRepository.groups.collectAsStateWithLifecycle()
     val messages = all[channel.key].orEmpty()
@@ -615,11 +616,22 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         else peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer"
                         CallNotice(m, record, who, group = groupId != null, highlighted = lit)
                     } else {
-                        // Group messages go out to the mesh unconfirmed: no delivery marks.
-                        MessageBubble(
-                            m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null,
-                            onInfo = { infoId = m.messageId }, onDelete = { deleting = m },
-                        )
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            // In a group, the sender's avatar sits beside their bubble (never our own).
+                            if (groupId != null && !m.isOutgoing) {
+                                val avatar = peers[m.senderId]?.avatar?.takeIf { it.toInt() != 0 }
+                                    ?: known.firstOrNull { it.peerId == m.senderId }?.avatar ?: 0u
+                                ProfileAvatar(avatar, 34.dp) { InitialAvatar(m.senderName, 34.dp) }
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            // Group messages go out to the mesh unconfirmed: no delivery marks.
+                            Box(Modifier.weight(1f)) {
+                                MessageBubble(
+                                    m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null,
+                                    onInfo = { infoId = m.messageId }, onDelete = { deleting = m },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -790,7 +802,10 @@ private fun MessageBubble(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     m.voice?.let { VoiceClip(m.messageId, it, tl.accent) }
-                    if (linked.text.isNotEmpty()) Text(linked.text, color = tl.text, fontSize = 16.sp)
+                    // Telegram's message size: 14 sp, without Material's wider letter and line spacing.
+                    if (linked.text.isNotEmpty()) {
+                        Text(linked.text, color = tl.text, fontSize = 14.sp, lineHeight = 17.sp, letterSpacing = 0.sp)
+                    }
                     located.location?.let { LocationCard(it, if (mine) "My location" else m.senderName) }
                 }
             }
