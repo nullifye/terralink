@@ -30,6 +30,3 @@ android/keystore.properties
 *.jks
 *.keystore
 *.p12
-
-# Windows Quick Share trial
-windows/trial/target/

@@ -115,6 +115,8 @@ pub fn payload_from_local_name(name: &str) -> Option<Vec<u8>> {
 }
 
 pub use imp::{start, state, stop, update};
+#[cfg(windows)]
+pub use imp::{quiet, Quiet};
 
 #[cfg(not(windows))]
 mod imp {
@@ -169,6 +171,49 @@ mod imp {
         last_rssi: HashMap<[u8; 4], Instant>,
         last_address: HashMap<String, Instant>,
         state: BluetoothState,
+        /// How many `Quiet` stop the advertising, and how many the listening.
+        quiet: [u32; 2],
+    }
+
+    /// While it exists, Quick Share has the radio: no beacon, and no listening if it says so. The
+    /// state on screen doesn't change.
+    pub struct Quiet {
+        listening: bool,
+    }
+
+    pub fn quiet(listening: bool) -> Quiet {
+        count(listening, |n| n + 1);
+        Quiet { listening }
+    }
+
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            count(self.listening, |n| n.saturating_sub(1));
+        }
+    }
+
+    fn count(listening: bool, change: fn(u32) -> u32) {
+        let mut g = BEACON.lock().unwrap();
+        let Some(b) = g.as_mut() else { return };
+        b.quiet[0] = change(b.quiet[0]);
+        if listening {
+            b.quiet[1] = change(b.quiet[1]);
+        }
+        if b.quiet[0] > 0 {
+            if let Some(p) = b.provider.take() {
+                let _ = p.StopAdvertising();
+            }
+            b.advertised = None;
+        } else if b.state.on {
+            advertise(b);
+        }
+        if b.quiet[1] > 0 {
+            if let Some(w) = b.watcher.take() {
+                let _ = w.Stop();
+            }
+        } else if b.state.on {
+            listen(b);
+        }
     }
 
     static BEACON: Mutex<Option<Beacon>> = Mutex::new(None);
@@ -203,6 +248,7 @@ mod imp {
                     last_rssi: HashMap::new(),
                     last_address: HashMap::new(),
                     state: BluetoothState::default(),
+                    quiet: [0; 2],
                 };
                 if let Some(a) = adapter.filter(|a| a.IsLowEnergySupported().unwrap_or(false)) {
                     b.state.available = true;
@@ -272,7 +318,7 @@ mod imp {
     }
 
     fn listen(b: &mut Beacon) {
-        if b.watcher.is_some() || !b.state.available {
+        if b.watcher.is_some() || !b.state.available || b.quiet[1] > 0 {
             return;
         }
         let made = (|| -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
@@ -288,10 +334,12 @@ mod imp {
                 },
             ))?;
             w.Stopped(&TypedEventHandler::<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementWatcherStoppedEventArgs>::new(
-                |_, _| {
-                    std::thread::spawn(|| {
+                |w, _| {
+                    let stopped = w.cloned();
+                    std::thread::spawn(move || {
                         let mut g = BEACON.lock().unwrap();
-                        if let Some(b) = g.as_mut() {
+                        // Not if another has taken its place, or it was stopped for a while.
+                        if let Some(b) = g.as_mut().filter(|b| b.watcher == stopped) {
                             b.watcher = None;
                             b.state.scanning = false;
                             emit_state(b);
@@ -313,7 +361,7 @@ mod imp {
     }
 
     fn advertise(b: &mut Beacon) {
-        if b.state.listen_only || b.wanted == b.advertised {
+        if b.state.listen_only || b.wanted == b.advertised || b.quiet[0] > 0 {
             return;
         }
         if let Some(p) = &b.provider {

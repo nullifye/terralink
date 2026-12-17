@@ -235,7 +235,8 @@ fn sends_and_receives() {
     let big: Vec<u8> = (0..5_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
     let (_s, tx) = send_to(addr, vec![out("a.txt", b"hello".to_vec()), out("empty.bin", vec![]), out("big.bin", big.clone())]);
 
-    let Event::Request { device, kind, code, files, total } = until(&rx, is_request) else { panic!() };
+    let Event::Request { device, kind, code, files, total, moves } = until(&rx, is_request) else { panic!() };
+    assert!(!moves, "they share a network");
     assert_eq!((device.as_deref(), kind, total), (Some("Sender"), DeviceType::Laptop, 5_000_005));
     assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.txt", "empty.bin", "big.bin"]);
     assert_eq!(until(&tx, |e| matches!(e, Event::Code(_))), Event::Code(code), "both sides show the same code");
@@ -949,7 +950,8 @@ mod bluetooth {
         let net = from.clone();
         let open = move || ble::connect(here, net);
         crate::send::send_over(1, open, profile("Sender"), vec![file], None, ev).unwrap();
-        until(&rx, is_request);
+        let Event::Request { total, moves, .. } = until(&rx, is_request) else { panic!() };
+        assert_eq!(moves, total > SMALL);
         r.answer(1, true);
         Sent { dir, rx, tx, air, from, _r: r }
     }

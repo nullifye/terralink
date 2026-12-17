@@ -13,6 +13,12 @@ mod events;
 mod location;
 mod lora;
 mod quick_share;
+#[cfg(windows)]
+mod quick_share_ble;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod quick_share_near;
+#[cfg(windows)]
+mod quick_share_wifi;
 mod setup;
 mod system;
 mod toast;
@@ -187,6 +193,7 @@ fn main() {
             quick_share::quick_share_look,
             quick_share::quick_share_look_away,
             quick_share::quick_share_code,
+            quick_share::quick_share_leaves_wifi,
             quick_share::quick_share_send,
             quick_share::quick_share_show,
             quick_share::quick_share_open,

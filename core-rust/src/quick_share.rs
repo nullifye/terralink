@@ -283,7 +283,7 @@ impl Events for Forward {
         self.0.on_event(
             id,
             match event {
-                Event::Request { device, kind, code, files, total } => QuickShareEvent::Request {
+                Event::Request { device, kind, code, files, total, .. } => QuickShareEvent::Request {
                     device: device.filter(|d| !d.is_empty()).unwrap_or_else(|| "Unnamed device".into()),
                     kind: kind.into(),
                     code,

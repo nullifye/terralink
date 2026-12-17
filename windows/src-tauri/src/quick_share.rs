@@ -2,7 +2,10 @@
 //! it knows no peers, contacts or chats. The `quickshare` crate does the transfers, as in the Mac
 //! and Android apps; what is on screen is kept in `quickshare.svelte.ts`.
 
-use quickshare::{Announcer, Browser, DeviceType, Error, Event, Events, Folder, Found, Hub, Os, OutFile};
+use crate::quick_share_near as near;
+use quickshare::{
+    Announcer, Browser, DeviceType, Error, Event, Events, Folder, Found, Hub, Link, Nearby, Network, Os, OutFile,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,8 +17,10 @@ use tauri_plugin_dialog::DialogExt;
 type Res<T> = Result<T, String>;
 
 pub struct QuickShare {
-    hub: Hub,
+    hub: Arc<Hub>,
     announcer: Mutex<Option<Announcer>>,
+    /// The same for Bluetooth.
+    heard: Mutex<Heard>,
     looking: Mutex<Looking>,
     /// Paths from Explorer's "Send to" menu, until the screen takes them.
     shared: Mutex<Vec<String>>,
@@ -25,12 +30,21 @@ pub struct QuickShare {
 const SHARE_ARG: &str = "--share";
 
 #[derive(Default)]
+struct Heard {
+    host: Option<near::Host>,
+    /// Counts up with each change, because a host takes a while to start.
+    round: u64,
+}
+
+#[derive(Default)]
 struct Looking {
     browser: Option<Browser>,
     /// Counts up with each browser, so that a late word from an earlier one is recognised.
     round: u64,
     /// Service name → its TXT value and addresses.
     found: HashMap<String, (String, Vec<SocketAddr>)>,
+    /// Devices without a shared Wi-Fi.
+    near: Option<near::Finder>,
 }
 
 #[derive(Serialize, Clone)]
@@ -40,6 +54,14 @@ pub struct Device {
     kind: &'static str,
     /// It scanned our code: send to it without asking further.
     scanned: bool,
+    /// Found only by Bluetooth.
+    bluetooth: bool,
+}
+
+impl Device {
+    fn new(n: Nearby, bluetooth: bool) -> Self {
+        Self { id: n.id, name: n.name, kind: kind(n.kind), scanned: n.scanned, bluetooth }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -65,7 +87,8 @@ struct Update {
 #[derive(Serialize, Clone)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum UiEvent {
-    Request { device: String, kind: &'static str, code: String, files: Vec<FileItem>, total: u64 },
+    /// `leaves_wifi`: this PC has to leave its Wi-Fi network for these files.
+    Request { device: String, kind: &'static str, code: String, files: Vec<FileItem>, total: u64, leaves_wifi: bool },
     Code { code: String },
     Accepted,
     Progress { done: u64, bytes_per_sec: u64 },
@@ -97,12 +120,13 @@ struct ToUi(AppHandle);
 impl Events for ToUi {
     fn event(&self, id: u64, event: Event) {
         let event = match event {
-            Event::Request { device, kind: k, code, files, total } => UiEvent::Request {
+            Event::Request { device, kind: k, code, files, total, moves } => UiEvent::Request {
                 device: device.filter(|d| !d.is_empty()).unwrap_or_else(|| "Unnamed device".into()),
                 kind: kind(k),
                 code,
                 files: files.into_iter().map(|f| FileItem { name: f.name, size: f.size }).collect(),
                 total,
+                leaves_wifi: moves && near::on_wifi(),
             },
             Event::Code(code) => UiEvent::Code { code },
             Event::Accepted => UiEvent::Accepted,
@@ -113,13 +137,18 @@ impl Events for ToUi {
         };
         let _ = self.0.emit("quick-share", Update { id, event });
     }
+
+    fn debug(&self, _id: u64, step: &str) {
+        near::log(step.into());
+    }
 }
 
 impl QuickShare {
     pub fn new(app: AppHandle) -> Self {
         Self {
-            hub: Hub::new(DeviceType::Laptop, Os::Windows, Arc::new(ToUi(app))),
+            hub: Arc::new(Hub::new(DeviceType::Laptop, Os::Windows, Arc::new(ToUi(app)))),
             announcer: Mutex::default(),
+            heard: Mutex::default(),
             looking: Mutex::default(),
             shared: Mutex::default(),
         }
@@ -135,8 +164,12 @@ impl QuickShare {
 
     fn devices(&self, l: &Looking) -> Vec<Device> {
         let seen = l.found.iter().filter_map(|(name, (txt, _))| self.hub.nearby(name, txt));
-        let mut all: Vec<_> =
-            seen.map(|n| Device { id: n.id, name: n.name, kind: kind(n.kind), scanned: n.scanned }).collect();
+        let mut all: Vec<_> = seen.map(|n| Device::new(n, false)).collect();
+        for n in l.near.iter().flat_map(near::Finder::devices) {
+            if !all.iter().any(|d| d.id == n.id) {
+                all.push(Device::new(n, true));
+            }
+        }
         all.sort_by_cached_key(|d| (d.name.to_lowercase(), d.id.clone()));
         all
     }
@@ -153,12 +186,67 @@ impl QuickShare {
         let _ = app.emit("quick-share-devices", self.devices(&l));
     }
 
+    /// Bluetooth hears other devices than before.
+    fn near_changed(&self, app: &AppHandle, round: u64) {
+        let l = lock(&self.looking);
+        if l.round == round {
+            let _ = app.emit("quick-share-devices", self.devices(&l));
+        }
+    }
+
+    /// While a transfer uses the radio.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn pause_search(&self, on: bool) {
+        if let Some(n) = &lock(&self.looking).near {
+            n.pause(on);
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn accept_bluetooth<N: Network + 'static>(&self, link: Link, network: impl FnOnce() -> Arc<N>) {
+        self.hub.accept_bluetooth(link, network());
+    }
+
+    /// Lets others find this PC by Bluetooth, as far as it can. In the background, because it takes
+    /// some seconds. Not finding out is fine: the shared Wi-Fi still works.
+    fn be_heard(&self, app: &AppHandle) {
+        let round = {
+            let mut h = lock(&self.heard);
+            h.round += 1;
+            h.host = None;
+            h.round
+        };
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let qs = app.state::<QuickShare>();
+            let Some(host) = qs.hub.bluetooth_advert(0).ok().and_then(|a| near::Host::start(&app, &a)) else { return };
+            let mut h = lock(&qs.heard);
+            if h.round == round {
+                h.host = Some(host);
+            }
+        });
+    }
+
+    fn hush(&self, end: bool) {
+        let mut h = lock(&self.heard);
+        h.round += 1;
+        if end {
+            h.host = None;
+        } else if let Some(host) = &h.host {
+            host.hide();
+        }
+    }
+
     /// When the app quits.
     pub fn stop(&self) {
         // Says goodbye on the network, so other devices don't keep showing this PC.
         *lock(&self.announcer) = None;
-        lock(&self.looking).browser = None;
+        {
+            let mut l = lock(&self.looking);
+            (l.browser, l.near) = (None, None);
+        }
         self.hub.shut_down();
+        self.hush(true);
     }
 }
 
@@ -184,6 +272,7 @@ pub fn quick_share_receive(app: AppHandle, qs: State<QuickShare>, name: String) 
             return Err(words(false)(e));
         }
     }
+    qs.be_heard(&app);
     Ok(())
 }
 
@@ -191,12 +280,14 @@ pub fn quick_share_receive(app: AppHandle, qs: State<QuickShare>, name: String) 
 #[tauri::command(async)]
 pub fn quick_share_hide(qs: State<QuickShare>) {
     *lock(&qs.announcer) = None;
+    qs.hush(false);
 }
 
 #[tauri::command(async)]
 pub fn quick_share_stop(qs: State<QuickShare>) {
     qs.hub.stop_receiving();
     *lock(&qs.announcer) = None;
+    qs.hush(true);
 }
 
 #[tauri::command(async)]
@@ -247,7 +338,9 @@ pub fn quick_share_look(app: AppHandle, qs: State<QuickShare>) -> Res<()> {
     l.found.clear();
     let round = l.round;
     let to = app.clone();
-    l.browser = None;
+    (l.browser, l.near) = (None, None);
+    let hears = app.clone();
+    l.near = near::Finder::start(qs.hub.clone(), move || hears.state::<QuickShare>().near_changed(&hears, round));
     l.browser = Some(Browser::start(move |f| to.state::<QuickShare>().found(&to, round, f)).map_err(words(true))?);
     Ok(())
 }
@@ -258,7 +351,7 @@ pub fn quick_share_look_away(qs: State<QuickShare>) {
     let mut l = lock(&qs.looking);
     l.round += 1;
     l.found.clear();
-    l.browser = None;
+    (l.browser, l.near) = (None, None);
     qs.hub.forget_code();
 }
 
@@ -272,21 +365,35 @@ pub fn quick_share_code(app: AppHandle, qs: State<QuickShare>) -> Res<Vec<Vec<bo
     Ok(squares)
 }
 
+/// Whether this PC has to leave its Wi-Fi network to send this much to a device that only Bluetooth
+/// found.
+#[tauri::command(async)]
+pub fn quick_share_leaves_wifi(total: u64) -> bool {
+    quickshare::moves_to_wifi(total) && near::on_wifi()
+}
+
 /// Returns the id that comes with the "quick-share" events.
 #[tauri::command(async)]
-pub fn quick_share_send(qs: State<QuickShare>, name: String, device: String, paths: Vec<String>) -> Res<u64> {
-    let (to, scanned) = {
-        let l = lock(&qs.looking);
-        l.found
-            .iter()
-            .find_map(|(service, (txt, addrs))| {
-                let n = qs.hub.nearby(service, txt).filter(|n| n.id == device)?;
-                Some((addrs.iter().map(SocketAddr::to_string).collect(), n.scanned))
-            })
-            .ok_or(Error::Unreachable)
-            .map_err(words(true))?
-    };
+pub fn quick_share_send(app: AppHandle, qs: State<QuickShare>, name: String, device: String, paths: Vec<String>) -> Res<u64> {
     let files = paths.iter().map(|p| OutFile::open(p.as_ref())).collect::<Result<_, _>>().map_err(words(true))?;
+    let l = lock(&qs.looking);
+    let found = l.found.iter().find_map(|(service, (txt, addrs))| {
+        let n = qs.hub.nearby(service, txt).filter(|n| n.id == device)?;
+        Some((addrs.iter().map(SocketAddr::to_string).collect::<Vec<_>>(), n.scanned))
+    });
+    // Only by Bluetooth if there is no other way: leaving the Wi-Fi was asked for that case alone.
+    let Some((to, scanned)) = found else {
+        let near = l.near.as_ref().and_then(|n| {
+            let scanned = n.devices().into_iter().any(|d| d.id == device && d.scanned);
+            Some((n.address(&device)?, scanned))
+        });
+        // It pauses the search, which needs this.
+        drop(l);
+        let way = near.and_then(|(at, scanned)| Some((near::way(&app, at)?, scanned)));
+        let (way, scanned) = way.ok_or(Error::Unreachable).map_err(words(true))?;
+        return qs.hub.send(&name, vec![], Some(way), files, scanned).map_err(words(true));
+    };
+    drop(l);
     qs.hub.send(&name, to, None, files, scanned).map_err(words(true))
 }
 

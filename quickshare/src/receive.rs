@@ -313,7 +313,8 @@ impl Session<'_> {
         }
         self.asked = true;
         let info = from.info.unwrap_or(EndpointInfo { name: None, device: crate::DeviceType::Unknown, qr: None });
-        self.event(Event::Request { device: info.name, kind: info.device, code: pin, files: list, total });
+        let moves = crate::moves_to_wifi(total) && conn.is_slow();
+        self.event(Event::Request { device: info.name, kind: info.device, code: pin, files: list, total, moves });
         if files.values().any(|f| f.size > MAX_FILE_BYTES) {
             return refuse(conn, share::STATUS_REJECT, Error::TooLarge);
         }

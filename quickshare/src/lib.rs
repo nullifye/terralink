@@ -42,6 +42,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Whether files of this size in total move to a Wi-Fi network of the devices' own, if they share
+/// none. Smaller ones stay on Bluetooth.
+pub fn moves_to_wifi(total: u64) -> bool {
+    total > network::SMALL
+}
+
 /// The largest file accepted or sent.
 pub const MAX_FILE_BYTES: u64 = 4 << 30;
 
@@ -53,8 +59,9 @@ pub struct FileInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Receiving: someone wants to send these files. Reply with `Receiver::answer`.
-    Request { device: Option<String>, kind: DeviceType, code: String, files: Vec<FileInfo>, total: u64 },
+    /// Receiving: someone wants to send these files. Reply with `Receiver::answer`. `moves`: the
+    /// devices change to a Wi-Fi network of their own once this is accepted.
+    Request { device: Option<String>, kind: DeviceType, code: String, files: Vec<FileInfo>, total: u64, moves: bool },
     /// Sending: connected; the other person is being asked. Both screens show this code.
     Code(String),
     Accepted,

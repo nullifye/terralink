@@ -1,7 +1,8 @@
 <!-- Quick Share, one step at a time: the same steps and words as in the Mac and Android apps. -->
 <script lang="ts">
   import { bytes, fileNames, formatDateTime, minSec } from '../lib/format'
-  import { fileCount, filesDone, percent, quickShare as share, timeLeft, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
+  import { app } from '../lib/app.svelte'
+  import { LEAVES_WIFI, fileCount, filesDone, percent, quickShare as share, timeLeft, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
   import Dialog from './Dialog.svelte'
   import Icon, { type IconName } from './Icon.svelte'
 
@@ -13,6 +14,8 @@
   let newName = $state('')
 
   const t = $derived(share.transfer)
+  /** Then devices don't need the same Wi-Fi. */
+  const bluetooth = $derived(!!app.bluetooth?.available && app.bluetooth.on)
   const title = $derived.by(() => {
     if (!t) return share.picked.length ? 'Send' : 'Quick Share'
     if (t.step === 'moving') return t.sending ? 'Sending' : 'Receiving'
@@ -94,6 +97,7 @@
             </div>
             <div class="buttons"><button class="btn" onclick={() => share.cancel()}>Cancel</button></div>
           {:else}
+            {#if t.leavesWifi}<p class="secondary">{LEAVES_WIFI}</p>{/if}
             <div class="buttons">
               <button class="btn accent" onclick={() => share.answer(true)}>Accept</button>
               <button class="btn" onclick={() => share.answer(false)}>Decline</button>
@@ -192,23 +196,32 @@
             <span class="spinner" aria-hidden="true"></span><span class="secondary">{share.starting ? 'Connecting…' : 'Looking…'}</span>
           </div>
           {#if !share.devices.length}
-            <p class="secondary">Devices on the same Wi-Fi appear here. On a computer, turn on receiving first.</p>
+            <p class="secondary">Nearby devices appear here. On a computer, turn on receiving first.</p>
           {/if}
           <div class="devices">
             {#each share.devices as d (d.id)}
               <button class="device" disabled={share.busy} aria-label="Send to {d.name}" onclick={() => share.send(d)}>
                 <span class="circle"><Icon name={kindIcon[d.kind]} size={30} /></span>
                 <span class="device-name">{d.name}</span>
+                {#if d.bluetooth}<span class="caption secondary">Bluetooth</span>{/if}
               </button>
             {/each}
           </div>
-          <p class="secondary last">Both devices need the same Wi-Fi.</p>
+          <p class="secondary last">
+            {bluetooth
+              ? "Phones don't need the same Wi-Fi, only Wi-Fi and Bluetooth switched on. Computers need the same Wi-Fi."
+              : 'Both devices need the same Wi-Fi.'}
+          </p>
         </section>
         {#if share.code}
           <section class="card scan">
             <svg viewBox="0 0 {side} {side}" role="img" aria-label="Quick Share QR code" class:dim={share.busy} shape-rendering="crispEdges"><path d={path} /></svg>
             <h2 class="body-strong">Sending to a phone?</h2>
-            <p class="secondary">Scan this with its camera. Phones usually appear only after that.</p>
+            <p class="secondary">
+              {bluetooth
+                ? 'Open Quick Share on it to receive. On the same Wi-Fi, you can scan this with its camera instead.'
+                : 'Scan this with its camera. Phones usually appear only after that.'}
+            </p>
           </section>
         {/if}
       </div>
@@ -238,7 +251,7 @@
             <div class="actions"><button class="btn" onclick={() => share.setReceiving(true)}>Turn On</button></div>
           {:else}
             <h2 class="subtitle">Receiving is on</h2>
-            <p class="secondary">Others on this Wi-Fi see this computer as</p>
+            <p class="secondary">{bluetooth ? 'Others nearby' : 'Others on this Wi-Fi'} see this computer as</p>
             <button class="subtle name" title="Change the name other devices see" onclick={startRename}>
               <span class="body-strong ellipsis">{share.name}</span><span class="now"><Icon name="edit" size={16} /></span>
             </button>
@@ -275,6 +288,19 @@
   </div>
   {#if share.dropping}<div class="drop"><span class="subtitle">Drop to send</span></div>{/if}
 </div>
+
+{#if share.leaving}
+  <Dialog title="Leave your Wi-Fi for a moment?" onclose={() => share.leaveWifi(false)}>
+    <p>
+      To send to {share.leaving.name}, this PC leaves its Wi-Fi and joins a temporary network between the two devices. Its internet
+      may stop until the files are sent. Then it goes back by itself.
+    </p>
+    {#snippet footer()}
+      <button class="btn accent" onclick={() => share.leaveWifi(true)}>Send</button>
+      <button class="btn" onclick={() => share.leaveWifi(false)}>Cancel</button>
+    {/snippet}
+  </Dialog>
+{/if}
 
 {#if renaming}
   <Dialog title="Name in Quick Share" onclose={() => (renaming = false)}>

@@ -22,6 +22,8 @@ export interface ShareDevice {
   kind: DeviceKind
   /** It scanned our code: send to it without asking further. */
   scanned: boolean
+  /** Found only by Bluetooth: large files go over a Wi-Fi network between the two devices. */
+  bluetooth: boolean
 }
 
 /** connecting: looking for the way to the other device; asking: the receiving person is being asked. */
@@ -44,6 +46,8 @@ export interface Transfer {
   why: string
   /** It failed, and better Wi-Fi may help. */
   network: boolean
+  /** Receiving: this PC leaves its Wi-Fi for these files. */
+  leavesWifi: boolean
   doneBytes: number
   bytesPerSec: number
   saved: SavedFile[]
@@ -71,7 +75,7 @@ export interface ShareRecord {
 }
 
 type ShareEvent = { id: number } & (
-  | { type: 'request'; device: string; kind: DeviceKind; code: string; files: ShareFile[]; total: number }
+  | { type: 'request'; device: string; kind: DeviceKind; code: string; files: ShareFile[]; total: number; leavesWifi: boolean }
   | { type: 'code'; code: string }
   | { type: 'accepted' }
   | { type: 'progress'; done: number; bytesPerSec: number }
@@ -85,6 +89,8 @@ const LONGEST_VISIBLE_MS = 60 * 60_000
 /** More would make the saved list large. */
 const MOST_REMEMBERED = 100
 const MAX_BYTES = 4 * 1024 ** 3
+
+export const LEAVES_WIFI = 'This PC leaves its Wi-Fi until the files are here, so its internet may stop.'
 
 /** "a file" or "3 files". */
 export const fileCount = (n: number) => (n === 1 ? 'a file' : `${n} files`)
@@ -132,6 +138,8 @@ class QuickShare {
   transfer = $state<Transfer | null>(null)
   history = $state<ShareRecord[]>(savedHistory())
   problem = $state<string | null>(null)
+  /** Asking whether this PC may leave its Wi-Fi to send to this device. */
+  leaving = $state<ShareDevice | null>(null)
   /** The window to choose files is open. */
   choosing = $state(false)
   /** Files are held over the window. */
@@ -153,7 +161,7 @@ class QuickShare {
   }
 
   get busy(): boolean {
-    return this.starting || isActive(this.transfer)
+    return this.starting || this.leaving !== null || isActive(this.transfer)
   }
 
   /** Someone is waiting for Accept or Decline. */
@@ -359,6 +367,29 @@ class QuickShare {
 
   async send(device: ShareDevice) {
     if (!this.picked.length || this.busy) return
+    this.starting = true
+    const total = this.picked.reduce((n, f) => n + f.size, 0)
+    const asks = device.bluetooth && (await call<boolean>('quick_share_leaves_wifi', { total }).catch(() => false))
+    if (asks) this.leaving = device
+    this.starting = false
+    if (asks) {
+      // Someone may have asked to send us something meanwhile.
+      for (const e of this.early.splice(0)) this.handle(e)
+      return
+    }
+    await this.sendNow(device)
+  }
+
+  /** The answer to whether this PC may leave its Wi-Fi. */
+  leaveWifi(yes: boolean) {
+    const device = this.leaving
+    this.leaving = null
+    if (yes && device && !this.busy) this.sendNow(device)
+    // Or the device that scanned the code would be asked about again.
+    else if (device?.scanned) this.renewCode()
+  }
+
+  private async sendNow(device: ShareDevice) {
     const files = this.picked.map((f) => ({ name: f.name, size: f.size }))
     this.starting = true
     try {
@@ -366,7 +397,7 @@ class QuickShare {
       this.transfer = {
         id, sending: true, device: device.name, deviceId: device.id, sources: [...this.picked], kind: device.kind,
         files, total: files.reduce((n, f) => n + f.size, 0),
-        code: null, step: 'connecting', why: '', network: false, doneBytes: 0, bytesPerSec: 0, saved: [],
+        code: null, step: 'connecting', why: '', network: false, leavesWifi: false, doneBytes: 0, bytesPerSec: 0, saved: [],
       }
     } catch (e) {
       this.problem = String(e)
@@ -413,14 +444,15 @@ class QuickShare {
       return
     }
     if (e.type === 'request') {
+      this.leaving = null
       this.transfer = {
         id: e.id, sending: false, device: e.device, deviceId: '', sources: [], kind: e.kind, files: e.files, total: e.total,
-        code: e.code, step: 'asking', why: '', network: false, doneBytes: 0, bytesPerSec: 0, saved: [],
+        code: e.code, step: 'asking', why: '', network: false, leavesWifi: e.leavesWifi, doneBytes: 0, bytesPerSec: 0, saved: [],
       }
       this.endedHere = false
       this.notify(
         `${e.device} wants to send you ${fileCount(e.files.length)}`,
-        `Code ${e.code}. Accept only if the other device shows the same code.`,
+        `Code ${e.code}. Accept only if the other device shows the same code.${e.leavesWifi ? ` ${LEAVES_WIFI}` : ''}`,
         e.id,
       )
       this.stayAwake()

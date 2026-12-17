@@ -194,16 +194,15 @@ pub fn ask(a: Address, log: fn(String)) -> std::result::Result<Asked, String> {
     Ok(Asked { advert, bluetooth_name: name.ok().filter(|n| !n.trim().is_empty()) })
 }
 
-/// Connects for a transfer. `small`: in the smallest packets, for devices that take no others.
-/// The error is for a log.
-pub fn connect(a: Address, small: bool, log: fn(String)) -> std::result::Result<Link, String> {
+/// Connects for a transfer. The error is for a log.
+pub fn connect(a: Address, log: fn(String)) -> std::result::Result<Link, String> {
     let r = Remote::open(a, log)?;
-    let gatt = gatt_to(&r, small, log).unwrap_or_else(|e| Err(format!("subscribing failed: {e}")));
+    let gatt = gatt_to(&r, log).unwrap_or_else(|e| Err(format!("subscribing failed: {e}")));
     let gatt = gatt.inspect_err(|_| r.close())?;
     Link::gatt(gatt, true).map_err(|e| format!("no answer to the connection request: {e:?}"))
 }
 
-fn gatt_to(r: &Remote, small: bool, log: fn(String)) -> Result<std::result::Result<Gatt, String>> {
+fn gatt_to(r: &Remote, log: fn(String)) -> Result<std::result::Result<Gatt, String>> {
     let (Some(to), Some(from)) = (r.find(GATT_WRITE), r.find(GATT_INDICATE)) else {
         return Ok(Err("it takes no connections".into()));
     };
@@ -232,7 +231,6 @@ fn gatt_to(r: &Remote, small: bool, log: fn(String)) -> Result<std::result::Resu
         return Ok(Err(format!("subscribing failed: {status:?}")));
     }
     let max_packet = usize::from(session.MaxPduSize()?).saturating_sub(ATT);
-    let max_packet = if small { GATT_SMALL } else { max_packet };
     log(format!("subscribed; packets of {max_packet} bytes, replies of {GATT_SMALL}"));
 
     let (to, from, closed) = (to.clone(), from.clone(), AtomicBool::new(false));
@@ -284,20 +282,20 @@ pub struct Host {
 }
 
 impl Host {
-    /// `advert` is from `Hub::bluetooth_advert(0)`. `connected` runs on a thread of its own.
+    /// `advert` is from `Hub::bluetooth_advert(0)`. `connected` runs on a thread of its own. Takes
+    /// some seconds if Windows refuses.
     pub fn start(
         advert: &BleAdvert,
-        connected: impl Fn(Link) + Send + Sync + 'static,
+        connected: Arc<dyn Fn(Link) + Send + Sync>,
         log: fn(String),
     ) -> std::result::Result<Self, String> {
-        let connected: Arc<dyn Fn(Link) + Send + Sync> = Arc::new(connected);
-        // An announcement holds 31 bytes, and Windows needs some itself. All devices read the long
-        // form, so it goes first. The last two bytes are the
-        // number of the channel, which may be left out.
+        // An announcement holds 31 bytes, and Windows needs some itself. It took only the short form
+        // where this was tried. The long one is for devices that don't read that. The last two bytes
+        // are the number of the channel, which may be left out.
         let short = &advert.short_header[..];
         let shortest = short.get(..SHORTEST_HEADER).unwrap_or(short);
         let long = &advert.header[..];
-        for (discoverable, data) in [(true, long), (false, long), (true, short), (true, shortest)] {
+        for (discoverable, data) in [(true, short), (false, long), (true, shortest)] {
             match Self::make(advert, data, connected.clone(), discoverable, log) {
                 Ok(Ok(host)) => return Ok(host),
                 Ok(Err(e)) => log(e),
@@ -405,9 +403,16 @@ impl Host {
     }
 }
 
+impl Host {
+    /// Nobody new can connect, but open connections go on.
+    pub fn hide(&self) {
+        let _ = self.provider.StopAdvertising();
+    }
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.provider.StopAdvertising();
+        self.hide();
         lock(&self.open).clear();
     }
 }

@@ -50,6 +50,9 @@ pub struct Wifi {
     closed: AtomicBool,
     made: Mutex<Option<Made>>,
     joined: Mutex<Option<Joined>>,
+    /// Turned a network down already, for its channel.
+    picky: AtomicBool,
+    during: Mutex<Option<Box<dyn Send>>>,
 }
 
 struct Made {
@@ -65,8 +68,16 @@ struct Joined {
 }
 
 impl Wifi {
-    pub fn new(log: fn(String)) -> Arc<Self> {
-        Arc::new(Self { log, closed: AtomicBool::new(false), made: Mutex::default(), joined: Mutex::default() })
+    /// `during` is dropped when the transfer is over.
+    pub fn new(log: fn(String), during: Box<dyn Send>) -> Arc<Self> {
+        Arc::new(Self {
+            log,
+            closed: AtomicBool::new(false),
+            made: Mutex::default(),
+            joined: Mutex::default(),
+            picky: AtomicBool::new(false),
+            during: Mutex::new(Some(during)),
+        })
     }
 
     fn over(&self) -> bool {
@@ -208,6 +219,13 @@ impl Network for Wifi {
 
     fn join(&self, n: &WifiNetwork, port: u16) -> Option<TcpStream> {
         (self.log)(format!("offered a network: direct {}, {} MHz, address {}", n.direct, n.frequency, n.gateway));
+        // Many PCs don't hear 12 and 13 of the 2.4 GHz channels. Phones that are told so at once make
+        // another network, on a channel chosen anew.
+        let odd = (2400..2500).contains(&n.frequency) && !CHANNELS.contains(&n.frequency);
+        if odd && !self.picky.swap(true, Ordering::SeqCst) {
+            (self.log)("turned it down, for its channel".into());
+            return None;
+        }
         let at = Instant::now();
         match self.enter(n, port) {
             Ok(s) => {
@@ -242,14 +260,20 @@ impl Network for Wifi {
         }
         if let Some(j) = lock(&self.joined).take() {
             // Without a name Windows goes back by itself, once the other device ends its network.
-            let Some(before) = j.before else { return };
-            let back = Wlan::open().and_then(|w| {
+            let back = j.before.map(|before| {
+                let w = Wlan::open()?;
                 w.disconnect();
                 w.connect(wlan_connection_mode_profile, &before)
             });
             (self.log)(format!("back to the Wi-Fi from before: {back:?}"));
         }
+        drop(lock(&self.during).take());
     }
+}
+
+/// Whether this PC is on a Wi-Fi network, which it has to leave to join another.
+pub fn on_wifi() -> bool {
+    Wlan::open().is_ok_and(|w| w.state() == Some(wlan_interface_state_connected))
 }
 
 fn profile(n: &WifiNetwork) -> String {

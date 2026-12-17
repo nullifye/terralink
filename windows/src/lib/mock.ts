@@ -555,7 +555,7 @@ function quickShare(cmd: string, a: any): unknown {
     case 'quick_share_receive': {
       const id = ++shareId
       setTimeout(() => share(id, 'request', {
-        device: 'Aina’s Pixel', kind: 'phone', code: '4821', files: [{ name: 'Flooded road.mp4', size: 182_000_000 }, { name: 'Map.pdf', size: 2_400_000 }], total: 184_400_000,
+        device: 'Aina’s Pixel', kind: 'phone', code: '4821', files: [{ name: 'Flooded road.mp4', size: 182_000_000 }, { name: 'Map.pdf', size: 2_400_000 }], total: 184_400_000, leavesWifi: true,
       }), 2000)
       return null
     }
@@ -582,9 +582,12 @@ function quickShare(cmd: string, a: any): unknown {
       return fakeCode()
     case 'quick_share_look':
       setTimeout(() => emit('quick-share-devices', [
-        { id: 'Zx1Q', name: 'Hafiz’s MacBook', kind: 'laptop', scanned: false }, { id: 'p9aB', name: 'Galaxy Tab', kind: 'tablet', scanned: false },
+        { id: 'Zx1Q', name: 'Hafiz’s MacBook', kind: 'laptop', scanned: false, bluetooth: false }, { id: 'p9aB', name: 'Galaxy Tab', kind: 'tablet', scanned: false, bluetooth: false },
+        { id: 'bluetooth-1', name: 'Android phone', kind: 'phone', scanned: false, bluetooth: true },
       ]), 1500)
       return null
+    case 'quick_share_leaves_wifi':
+      return true
     case 'quick_share_send': {
       const id = ++shareId
       setTimeout(() => share(id, 'code', { code: '0917' }), 800)
