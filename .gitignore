@@ -1,5 +1,6 @@
 # Rust
 core-rust/target/
+quickshare/target/
 
 # Android
 android/.gradle/

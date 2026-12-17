@@ -1,7 +1,7 @@
 // TerraLink for Windows: a Tauri shell around the shared Rust core. The core does the mesh,
 // crypto, storage and calls; this crate supplies the window, call audio and voice-message
 // recording, system status (network, battery, sound), notifications, location, the Bluetooth
-// beacon, LoRa radios and updates. It also runs on macOS for development, where the Windows-only services are stubs.
+// beacon, LoRa radios, Quick Share and updates. It also runs on macOS for development, where the Windows-only services are stubs.
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod audio;
@@ -12,6 +12,7 @@ mod commands;
 mod events;
 mod location;
 mod lora;
+mod quick_share;
 mod setup;
 mod system;
 mod toast;
@@ -80,6 +81,7 @@ fn main() {
     toast::set_app_id();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             commands::start,
@@ -166,9 +168,26 @@ fn main() {
             commands::update_download,
             commands::update_cancel,
             commands::update_install,
+            quick_share::quick_share_default_name,
+            quick_share::quick_share_receive,
+            quick_share::quick_share_hide,
+            quick_share::quick_share_stop,
+            quick_share::quick_share_answer,
+            quick_share::quick_share_cancel,
+            quick_share::quick_share_pick,
+            quick_share::quick_share_look,
+            quick_share::quick_share_look_away,
+            quick_share::quick_share_code,
+            quick_share::quick_share_send,
+            quick_share::quick_share_show,
+            quick_share::quick_share_open,
+            quick_share::quick_share_awake,
+            quick_share::quick_share_notify,
+            quick_share::quick_share_clear_notification,
         ])
         .setup(|app| {
             toast::register(app.handle());
+            app.manage(quick_share::QuickShare::new(app.handle().clone()));
             tray(app)?;
             system::start(app.handle().clone());
             Ok(())
@@ -186,6 +205,7 @@ fn main() {
         if let RunEvent::Exit = event {
             app.state::<AppState>().audio.lock().unwrap().stop();
             voice::cancel();
+            app.state::<quick_share::QuickShare>().stop();
             ble::stop();
             lora::stop();
             terralink_core::stop_node();

@@ -1,4 +1,4 @@
-//! Windows toast notifications for messages and incoming calls. A portable exe has no Start menu
+//! Windows toast notifications for messages, incoming calls and Quick Share. A portable exe has no Start menu
 //! shortcut, so TerraLink registers its app ID (name and icon) under HKCU at start; toasts then
 //! show as "TerraLink". Clicking a message opens its conversation; a call toast rings with the
 //! system call sound and has Answer and Decline.
@@ -17,6 +17,8 @@ mod imp {
     pub fn incoming_call(_app: &AppHandle, _name: &str, _ptt: bool) {}
     pub fn clear_call(_app: &AppHandle) {}
     pub fn clear(_app: &AppHandle, _key: &str) {}
+    pub fn quick_share(_app: &AppHandle, _body: &str) {}
+    pub fn clear_quick_share(_app: &AppHandle) {}
 }
 
 #[cfg(windows)]
@@ -103,6 +105,10 @@ mod imp {
                 }
                 let _ = app.emit("call-action", action.to_string());
             }
+            Some(("quickshare", _)) => {
+                crate::show_main(app);
+                let _ = app.emit("open-quick-share", ());
+            }
             _ => crate::show_main(app),
         }
     }
@@ -144,6 +150,19 @@ mod imp {
 
     pub fn clear(_app: &AppHandle, key: &str) {
         remove(&tag(key), "messages");
+    }
+
+    /// Someone wants to send files. The answer is given in the app, where the code is.
+    pub fn quick_share(_app: &AppHandle, body: &str) {
+        let xml = format!(
+            r#"<toast launch="quickshare:open"><visual><binding template="ToastGeneric"><text>Quick Share</text><text>{b}</text></binding></visual></toast>"#,
+            b = escape(body),
+        );
+        let _ = show(&xml, "quickshare", "quickshare");
+    }
+
+    pub fn clear_quick_share(_app: &AppHandle) {
+        remove("quickshare", "quickshare");
     }
 }
 

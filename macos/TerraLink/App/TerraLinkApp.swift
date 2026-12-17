@@ -5,15 +5,18 @@ import SwiftUI
 struct TerraLinkApp: App {
     @StateObject private var model = AppModel()
     @StateObject private var updater = Updater()
+    @StateObject private var quickShare = QuickShareModel()
 
     var body: some Scene {
         WindowGroup("TerraLink") {
             RootView()
                 .environmentObject(model)
                 .environmentObject(updater)
+                .environmentObject(quickShare)
                 .frame(minWidth: 780, minHeight: 520)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.shutdown()
+                    quickShare.shutdown()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     model.appBecameActive()

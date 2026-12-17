@@ -47,9 +47,21 @@
     <!-- In-app updates: hand the downloaded APK to the system installer -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Quick Share saves to Downloads; newer Android needs no permission for that. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <!-- To know whether the phone's own Quick Share has a receive screen to open. -->
+    <queries>
+        <intent>
+            <action android:name="com.google.android.gms.RECEIVE_NEARBY" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
 
     <application
         android:name=".TerraLinkApp"
@@ -87,6 +99,12 @@
             android:name=".service.TerraLinkService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|microphone" />
+
+        <!-- Quick Share, apart from the radio: only while receiving is on or files are moving. -->
+        <service
+            android:name=".service.QuickShareService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <!-- Starts the radio again after an update or a reboot, unless the user stopped it. -->
         <receiver

@@ -5,6 +5,7 @@ import my.rfhn.app.terralink.core.BackgroundHealth
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.ServiceLog
 import my.rfhn.app.terralink.core.Updater
+import my.rfhn.app.terralink.quickshare.QuickShareModel
 import my.rfhn.app.terralink.service.Notifications
 
 class TerraLinkApp : Application() {
@@ -15,5 +16,6 @@ class TerraLinkApp : Application() {
         NodeRepository.init(this)
         BackgroundHealth.refresh(this)
         Updater.init(this)
+        QuickShareModel.init(this)
     }
 }

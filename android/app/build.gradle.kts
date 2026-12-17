@@ -135,6 +135,8 @@ val cargoNdkBuild by tasks.registering(Exec::class) {
     workingDir = rustDir
     inputs.dir(rustDir.resolve("src"))
     inputs.file(rustDir.resolve("Cargo.toml"))
+    inputs.dir(rustDir.resolve("../quickshare/src"))
+    inputs.file(rustDir.resolve("../quickshare/Cargo.toml"))
     outputs.dir(rustJniDir)
     environment("PATH", toolPath)
     environment("ANDROID_NDK_HOME", ndkDir)

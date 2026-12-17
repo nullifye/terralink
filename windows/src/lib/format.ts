@@ -45,5 +45,20 @@ export const minSec = (secs: number) => `${Math.floor(secs / 60)}:${pad2(Math.fl
 /** "Voice message (0:12)", for previews and notifications. */
 export const voiceLabel = (v: VoiceInfo) => `Voice message (${minSec(Math.round(v.durationMs / 1000))})`
 
+/** "820 KB", "1.2 GB", counted as Windows Explorer does. */
+export function bytes(n: number): string {
+  const units = ['bytes', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  while (n >= 1000 && i < units.length - 1) {
+    n /= 1024
+    i++
+  }
+  return `${n.toLocaleString(undefined, { maximumFractionDigits: i > 1 && n < 100 ? 1 : 0 })} ${units[i]}`
+}
+
+/** "a.jpg" or "a.jpg and 2 more". */
+export const fileNames = (names: string[]) =>
+  names.length === 0 ? 'No files' : names.length === 1 ? names[0] : `${names[0]} and ${names.length - 1} more`
+
 /** A message's text for previews: a voice message's label, a location, or its text. */
 export const previewText = (m: Message) => (m.voice ? voiceLabel(m.voice) : m.body || (m.location ? 'Shared a location' : m.text))

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +88,7 @@ import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.PowerPolicy
 import my.rfhn.app.terralink.net.P2pRole
+import my.rfhn.app.terralink.quickshare.QuickShareModel
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.GroupInfo
 import uniffi.terralink_core.PeerInfo
@@ -94,7 +96,7 @@ import uniffi.terralink_core.RouteKind
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
+fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit, onQuickShare: () -> Unit) {
     val peers by NodeRepository.peers.collectAsStateWithLifecycle()
     val unread by NodeRepository.unread.collectAsStateWithLifecycle()
     val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
@@ -157,6 +159,18 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit) {
                         UnreadBadge(unread[Channel.Emergency.key] ?: 0, tl.red)
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary)
                     }
+                    RowDivider()
+                    val share by QuickShareModel.state.collectAsStateWithLifecycle()
+                    ListRow(
+                        icon = Icons.Filled.SwapVert, tint = tl.accent,
+                        title = "Quick Share",
+                        subtitle = when {
+                            share.busy -> "Sharing files…"
+                            share.receivingUntil != null -> "Visible to nearby devices"
+                            else -> "Files to and from any nearby device"
+                        },
+                        onClick = onQuickShare,
+                    ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }
                 }
             }
             item {

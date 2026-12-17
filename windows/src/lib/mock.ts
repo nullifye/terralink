@@ -221,6 +221,7 @@ let call: { peerId: string; mode: CallMode; since: number; groupId: string | nul
 let participants: string[] = []
 
 export function invoke(cmd: string, a: any): unknown {
+  if (cmd.startsWith('quick_share_')) return quickShare(cmd, a)
   switch (cmd) {
     case 'start':
     case 'identity':
@@ -509,6 +510,86 @@ export function invoke(cmd: string, a: any): unknown {
       return null
     case 'update_install':
       return null
+    default:
+      return null
+  }
+}
+
+// ---- Quick Share: one device to send to, and one that asks 2 s after Receive is switched on ----
+
+let shareId = 0
+let shareTimer: ReturnType<typeof setInterval> | undefined
+const share = (id: number, type: string, more = {}) => emit('quick-share', { id, type, ...more })
+
+/** Not a real code: the right size and corners, the rest at random. */
+function fakeCode(): boolean[][] {
+  const n = 33
+  return Array.from({ length: n }, (_, y) => Array.from({ length: n }, (_, x) => {
+    for (const [cx, cy] of [[3, 3], [n - 4, 3], [3, n - 4]]) {
+      const d = Math.max(Math.abs(x - cx), Math.abs(y - cy))
+      if (d <= 4) return d !== 4 && d !== 2
+    }
+    return Math.random() < 0.5
+  }))
+}
+
+function moveFiles(id: number, total: number, end: () => void) {
+  const speed = 24_000_000
+  let done = 0
+  share(id, 'accepted')
+  clearInterval(shareTimer)
+  shareTimer = setInterval(() => {
+    done = Math.min(total, done + speed / 4)
+    share(id, 'progress', { done, total, bytesPerSec: speed })
+    if (done < total) return
+    clearInterval(shareTimer)
+    end()
+    share(id, 'finished')
+  }, 250)
+}
+
+function quickShare(cmd: string, a: any): unknown {
+  switch (cmd) {
+    case 'quick_share_default_name':
+      return 'Raf-Surface'
+    case 'quick_share_receive': {
+      const id = ++shareId
+      setTimeout(() => share(id, 'request', {
+        device: 'Aina’s Pixel', kind: 'phone', code: '4821', files: [{ name: 'Flooded road.mp4', size: 182_000_000 }, { name: 'Map.pdf', size: 2_400_000 }], total: 184_400_000,
+      }), 2000)
+      return null
+    }
+    case 'quick_share_answer':
+      if (!a.accept) share(a.id, 'failed', { why: 'You declined.' })
+      else moveFiles(a.id, 184_400_000, () => {
+        for (const f of ['Flooded road.mp4', 'Map.pdf']) share(a.id, 'saved', { place: `C:\\Users\\Raf\\Downloads\\${f}` })
+      })
+      return null
+    case 'quick_share_cancel':
+      clearInterval(shareTimer)
+      share(a.id, 'failed', { why: 'Cancelled.' })
+      return null
+    case 'quick_share_pick':
+      return [
+        { path: 'C:\\Users\\Raf\\Videos\\Rescue drill at the community hall, full recording.mp4', name: 'Rescue drill at the community hall, full recording.mp4', size: 1_310_000_000 },
+        { path: 'C:\\Users\\Raf\\Documents\\Contacts.xlsx', name: 'Contacts.xlsx', size: 48_200 },
+      ]
+    case 'quick_share_code':
+      return fakeCode()
+    case 'quick_share_look':
+      setTimeout(() => emit('quick-share-devices', [
+        { id: 'Zx1Q', name: 'Hafiz’s MacBook', kind: 'laptop', scanned: false }, { id: 'p9aB', name: 'Galaxy Tab', kind: 'tablet', scanned: false },
+      ]), 1500)
+      return null
+    case 'quick_share_send': {
+      const id = ++shareId
+      setTimeout(() => share(id, 'code', { code: '0917' }), 800)
+      setTimeout(() => moveFiles(id, 1_310_048_200, () => {}), 3500)
+      return id
+    }
+    case 'quick_share_open':
+    case 'quick_share_show':
+      return false
     default:
       return null
   }

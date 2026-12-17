@@ -35,7 +35,11 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>TerraLink shares your position in the Emergency Channel only when you tap Share my location.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>TerraLink talks directly to nearby devices on your local network, hotspot or Wi-Fi Direct group — no internet needed.</string>
+	<string>TerraLink talks directly to nearby devices on your local network, hotspot or Wi-Fi Direct group, and finds Quick Share devices there — no internet needed.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_FC9F5ED42C8A._tcp</string>
+	</array>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>

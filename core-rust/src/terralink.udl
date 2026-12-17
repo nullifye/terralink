@@ -190,6 +190,10 @@ namespace terralink_core {
     // 1 + icon * 16 + colour (icon 0–15, colour 0–9); 0 = the default.
     void set_avatar(u16 avatar);
     u16 get_avatar();
+
+    // ---- Quick Share (see the QuickShare interface below) -------------------
+    // The mDNS service type to announce and look for.
+    string quick_share_service_type();
 };
 
 dictionary NodeConfig {
@@ -576,4 +580,103 @@ callback interface NodeEventHandler {
     void on_call_participants(sequence<string> participants);
     void on_group_updated(GroupInfo group);
     void on_group_removed(string group_id);
+};
+
+// ---- Quick Share ------------------------------------------------------------
+// File transfer with any nearby device that has Quick Share. Independent of everything above:
+// it needs no running node, and knows no peers.
+
+[Error]
+enum QuickShareError {
+    "Failed", // the message says why, in words for the screen
+};
+
+enum QuickShareKind {
+    "Unknown",
+    "Phone",
+    "Tablet",
+    "Laptop",
+};
+
+dictionary QuickShareFile {
+    string name;
+    u64 size;
+};
+
+dictionary QuickShareDevice {
+    string id;
+    string name;
+    QuickShareKind kind;
+    boolean scanned; // it scanned our code: send without asking further
+};
+
+// What the platform announces by mDNS while receiving is on. txt is the TXT record "n".
+dictionary QuickShareAnnouncement {
+    string service_name;
+    string txt;
+    u16 port;
+};
+
+[Enum]
+interface QuickShareEvent {
+    // Someone wants to send files here: reply with answer(). Nothing is saved before that.
+    Request(string device, QuickShareKind kind, string code, sequence<QuickShareFile> files, u64 total);
+    // Sending: connected, and the other person is being asked. Both screens show this code.
+    Code(string code);
+    Accepted();
+    Progress(u64 done, u64 total, u64 bytes_per_sec); // at most 4 a second
+    FileSaved(string name, string place);
+    Finished();
+    Failed(string why);
+};
+
+// Invoked on Quick Share's own threads: hand off to the UI thread quickly.
+callback interface QuickShareEvents {
+    void on_event(u64 id, QuickShareEvent event);
+};
+
+// A file the app opened (Android). The file descriptor is closed by the library.
+dictionary QuickShareOpenFile {
+    string name;
+    u64 size;
+    i32 fd;
+};
+
+dictionary QuickShareSlot {
+    string place; // such as a content URI
+    i32 fd;       // open for writing; closed by the library
+};
+
+// Saves received files the app's own way (Android's shared Downloads folder). Must not throw.
+callback interface QuickShareStorage {
+    u64? free_space();
+    QuickShareSlot? create(string name);
+    boolean finish(string place); // complete: make it visible
+    void discard(string place);   // incomplete: delete it
+};
+
+interface QuickShare {
+    constructor(QuickShareEvents events);
+    // Switches receiving on, or restarts it under a new name.
+    [Throws=QuickShareError]
+    QuickShareAnnouncement start_receiving(string name, string folder);
+    [Throws=QuickShareError]
+    QuickShareAnnouncement start_receiving_into(string name, QuickShareStorage storage);
+    // Also ends a transfer that is being received.
+    void stop_receiving();
+    // For when the app quits: ends everything, and waits for it up to 2 seconds.
+    void shut_down();
+    void answer(u64 id, boolean accept);
+    void cancel(u64 id);
+    // A new QR code as rows of squares, true for dark. Replaces the last one.
+    [Throws=QuickShareError]
+    sequence<sequence<boolean>> new_code();
+    void forget_code();
+    // Reads a discovered service; null when it isn't a device to show.
+    QuickShareDevice? nearby(string service_name, string txt);
+    // to: "host:port" entries of the discovered service. Returns the id used in the events.
+    [Throws=QuickShareError]
+    u64 send_paths(string name, sequence<string> to, sequence<string> paths, boolean scanned);
+    [Throws=QuickShareError]
+    u64 send_open_files(string name, sequence<string> to, sequence<QuickShareOpenFile> files, boolean scanned);
 };

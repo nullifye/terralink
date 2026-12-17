@@ -30,6 +30,8 @@
 		7EC2E9634278F27331B262E6 /* LoraRadio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B68ACA6FE6351C83BD52E7B /* LoraRadio.swift */; };
 		85A6C1E761156A4A41D9A191 /* MessageLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */; };
 		8F19676EB599635DDCA9D4F9 /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE4F75610BE153C206DCA206 /* MainView.swift */; };
+		90D2984A26316CDBE468FC17 /* QuickShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F3F01FBB0DD0FAB9B1FBD56 /* QuickShareView.swift */; };
+		9EE256167D08F151CCC66B4A /* QuickShareBonjour.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F0B6A2840601EFFD5CF4DA7 /* QuickShareBonjour.swift */; };
 		A0433D643AC53B0D7E603F47 /* TerraLinkApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */; };
 		A05DC0BA7D6BFD0957F5975D /* KnownPeers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B90F416B6E50E379CE1E6B5 /* KnownPeers.swift */; };
 		AD0AE90D7999E73EFBB121C7 /* ProfileIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAC5FC7EEAA494B29F684FB7 /* ProfileIcon.swift */; };
@@ -37,6 +39,7 @@
 		C449861DAD5772CF412B2358 /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2DFE05B115FBDE8857BB5B6 /* CallView.swift */; };
 		C4D9D16D75B6B51E34E43C29 /* SetupCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */; };
 		D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */; };
+		E5DA654E7DBBC1ECAB14BC79 /* QuickShareModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 895817DD84F642240951C12D /* QuickShareModel.swift */; };
 		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
 		EFAAAA7949395775F8E8E753 /* LocationProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BC499684D2C6BF39478E418 /* LocationProvider.swift */; };
 		F8A1E2783E335C9BF170254E /* MeshMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB4DE8DBE938B50B3569FCC2 /* MeshMapView.swift */; };
@@ -47,6 +50,7 @@
 		0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTelemetry.swift; sourceTree = "<group>"; };
 		120685FB0C66D825454CA20B /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
+		1F0B6A2840601EFFD5CF4DA7 /* QuickShareBonjour.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickShareBonjour.swift; sourceTree = "<group>"; };
 		1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageLinks.swift; sourceTree = "<group>"; };
 		2B68ACA6FE6351C83BD52E7B /* LoraRadio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoraRadio.swift; sourceTree = "<group>"; };
 		32319CC4842A5D7257DCA97B /* Ringback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ringback.swift; sourceTree = "<group>"; };
@@ -63,7 +67,9 @@
 		783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TerraLink-Bridging-Header.h"; sourceTree = "<group>"; };
 		7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateViews.swift; sourceTree = "<group>"; };
 		8652A44E2B319195369939B8 /* VoiceMessageViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceMessageViews.swift; sourceTree = "<group>"; };
+		895817DD84F642240951C12D /* QuickShareModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickShareModel.swift; sourceTree = "<group>"; };
 		9BC499684D2C6BF39478E418 /* LocationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationProvider.swift; sourceTree = "<group>"; };
+		9F3F01FBB0DD0FAB9B1FBD56 /* QuickShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickShareView.swift; sourceTree = "<group>"; };
 		AD75CC3C64DFB04C5376F619 /* GroupViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupViews.swift; sourceTree = "<group>"; };
 		ADCED58C6FE7F0B643AADBDB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B0E8BB4A32D02487A770B01E /* Updater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Updater.swift; sourceTree = "<group>"; };
@@ -124,6 +130,8 @@
 				1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */,
 				9BC499684D2C6BF39478E418 /* LocationProvider.swift */,
 				E325387BC1A043695C613549 /* Notifier.swift */,
+				1F0B6A2840601EFFD5CF4DA7 /* QuickShareBonjour.swift */,
+				895817DD84F642240951C12D /* QuickShareModel.swift */,
 				32319CC4842A5D7257DCA97B /* Ringback.swift */,
 				783D385F4FF93A221B86EB11 /* TerraLink-Bridging-Header.h */,
 				0383686A26388E91A4BF77B9 /* TerraLinkApp.swift */,
@@ -165,6 +173,7 @@
 				BB4B11BFBE5D80ADC8AEDF80 /* PeerInfoView.swift */,
 				F08BB44AF1D6B449012B0305 /* PeerTelemetry.swift */,
 				DAC5FC7EEAA494B29F684FB7 /* ProfileIcon.swift */,
+				9F3F01FBB0DD0FAB9B1FBD56 /* QuickShareView.swift */,
 				0FD4AA8E57DC229E1B71BF31 /* SettingsView.swift */,
 				DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */,
 				7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */,
@@ -336,6 +345,9 @@
 				7418A9CBBAB93A9C3331BBD3 /* PeerInfoView.swift in Sources */,
 				49D0484402362A5DB72B474B /* PeerTelemetry.swift in Sources */,
 				AD0AE90D7999E73EFBB121C7 /* ProfileIcon.swift in Sources */,
+				9EE256167D08F151CCC66B4A /* QuickShareBonjour.swift in Sources */,
+				E5DA654E7DBBC1ECAB14BC79 /* QuickShareModel.swift in Sources */,
+				90D2984A26316CDBE468FC17 /* QuickShareView.swift in Sources */,
 				4E07FFC44414D95F7988973F /* Ringback.swift in Sources */,
 				4084F50509E0B7C744EF2AD1 /* SettingsView.swift in Sources */,
 				C4D9D16D75B6B51E34E43C29 /* SetupCheckView.swift in Sources */,

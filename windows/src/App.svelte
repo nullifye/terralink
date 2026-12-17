@@ -10,6 +10,7 @@
   import CallView from './components/CallView.svelte'
   import Chat from './components/Chat.svelte'
   import Diagnostics from './components/Diagnostics.svelte'
+  import Dialog from './components/Dialog.svelte'
   import GroupInfo from './components/GroupInfo.svelte'
   import InfoBar from './components/InfoBar.svelte'
   import LoraPin from './components/LoraPin.svelte'
@@ -19,8 +20,10 @@
   import Onboarding from './components/Onboarding.svelte'
   import PeerInfo from './components/PeerInfo.svelte'
   import PinSite from './components/PinSite.svelte'
+  import QuickShare from './components/QuickShare.svelte'
   import SetupCheck from './components/SetupCheck.svelte'
   import UpdateDialog from './components/UpdateDialog.svelte'
+  import { fileCount, quickShare } from './lib/quickshare.svelte'
   import { updater } from './lib/updater.svelte'
   import Settings from './components/Settings.svelte'
   import Sidebar from './components/Sidebar.svelte'
@@ -54,6 +57,7 @@
     if (!inTauri) document.body.classList.add('no-mica')
     applyAccent()
     app.init()
+    quickShare.init()
     return () => media.removeEventListener('change', onTheme)
   })
 </script>
@@ -69,10 +73,19 @@
           <InfoBar severity="critical" message={app.lastError} onclose={() => (app.lastError = null)} />
         </div>
       {/if}
+      {#if quickShare.request && !quickShare.open}
+        <div class="error">
+          <InfoBar message="{quickShare.request.device} wants to send you {fileCount(quickShare.request.files.length)}">
+            {#snippet actions()}<button class="btn accent" onclick={() => quickShare.show()}>Show</button>{/snippet}
+          </InfoBar>
+        </div>
+      {/if}
       {#if app.view.kind === 'settings'}
         <Settings />
       {:else if app.view.kind === 'map'}
         <MeshMap />
+      {:else if app.view.kind === 'quickshare'}
+        <QuickShare />
       {:else}
         {#key app.view.key}
           <Chat channelKey={app.view.key} />
@@ -92,6 +105,12 @@
   {#if app.showDiagnostics}<Diagnostics />{/if}
   {#if app.showSetupCheck}<SetupCheck />{/if}
   {#if updater.showDialog}<UpdateDialog />{/if}
+  {#if quickShare.problem}
+    <Dialog title="Quick Share" onclose={() => (quickShare.problem = null)}>
+      <p style="margin:0">{quickShare.problem}</p>
+      {#snippet footer()}<button class="btn accent" onclick={() => (quickShare.problem = null)}>OK</button>{/snippet}
+    </Dialog>
+  {/if}
   {#if app.lora.pinNeeded}<LoraPin />{/if}
   {#if app.call}<CallView call={app.call} />{/if}
 {/if}

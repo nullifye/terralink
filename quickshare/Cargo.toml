@@ -1,0 +1,50 @@
+[package]
+name = "quickshare"
+version = "0.1.0"
+edition = "2021"
+description = "Quick Share (Nearby Share) file transfer, independent of the TerraLink mesh"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Discovery without help from the system: Windows and the command-line tool. The Mac and Android
+# apps use Bonjour and NsdManager instead.
+mdns = ["dep:mdns-sd"]
+
+[dependencies]
+# Message encoding. The messages are written by hand in proto.rs, so no protoc is needed.
+prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
+bytes = "1"
+
+# UKEY2 key exchange and SecureMessage encryption
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+aes-gcm = "0.11"
+hmac = "0.13"
+sha2 = "0.11"
+hkdf = "0.13"
+getrandom = "0.4"
+
+base64 = "0.23"
+qrcodegen = "1.8"
+mdns-sd = { version = "0.23", optional = true }
+fs4 = "1.1.1"
+
+[[example]]
+name = "qs"
+required-features = ["mdns"]
+
+# Transfers are limited by encryption on slow phones, so this one is built for speed.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"

@@ -23,8 +23,8 @@ export interface Confirmation {
   run: () => void
 }
 
-/** What the content pane shows: a conversation (Emergency, a peer or a group), the mesh map or Settings. */
-export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'settings' }
+/** What the content pane shows: a conversation (Emergency, a peer or a group), the mesh map, Quick Share or Settings. */
+export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'quickshare' } | { kind: 'settings' }
 
 const PAGE = 200
 
@@ -352,6 +352,10 @@ class App {
 
   openMap() {
     this.view = { kind: 'map' }
+  }
+
+  openQuickShare() {
+    this.view = { kind: 'quickshare' }
   }
 
   private async loadView() {

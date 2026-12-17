@@ -53,7 +53,18 @@
   import trash from '@fluentui/svg-icons/icons/delete_20_regular.svg?raw'
   import more from '@fluentui/svg-icons/icons/more_horizontal_20_regular.svg?raw'
   import mailbox from '@fluentui/svg-icons/icons/mail_inbox_20_regular.svg?raw'
-  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave, play, pause, trash, more, mailbox }
+  import quickShare from '@fluentui/svg-icons/icons/arrow_bidirectional_up_down_20_regular.svg?raw'
+  import receive from '@fluentui/svg-icons/icons/arrow_download_20_regular.svg?raw'
+  import sendOutline from '@fluentui/svg-icons/icons/send_20_regular.svg?raw'
+  import document from '@fluentui/svg-icons/icons/document_20_regular.svg?raw'
+  import folder from '@fluentui/svg-icons/icons/folder_20_regular.svg?raw'
+  import up from '@fluentui/svg-icons/icons/arrow_up_20_regular.svg?raw'
+  import down from '@fluentui/svg-icons/icons/arrow_down_20_regular.svg?raw'
+  import phone from '@fluentui/svg-icons/icons/phone_20_regular.svg?raw'
+  import tablet from '@fluentui/svg-icons/icons/tablet_20_regular.svg?raw'
+  import laptop from '@fluentui/svg-icons/icons/laptop_20_regular.svg?raw'
+  import question from '@fluentui/svg-icons/icons/question_circle_20_regular.svg?raw'
+  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave, play, pause, trash, more, mailbox, quickShare, receive, sendOutline, document, folder, up, down, phone, tablet, laptop, question }
   export type IconName = keyof typeof icons
 </script>
 

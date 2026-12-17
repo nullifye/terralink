@@ -3,6 +3,7 @@ import SwiftUI
 /// PRD §5.2 — Radar / Nearby Peers home screen with the chat detail pane.
 struct MainView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var quickShare: QuickShareModel
     @State private var showAddPeer = false
     @State private var showNewGroup = false
 
@@ -22,6 +23,9 @@ struct MainView: View {
         .background(EmptyView().sheet(isPresented: $showNewGroup) { NewGroupSheet().environmentObject(model) })
         .modifier(BlockConfirmation())
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
+        .overlay(alignment: .top) { QuickShareBanner() }
+        // A chat opened from elsewhere, such as a notification, replaces Quick Share.
+        .onChange(of: model.selection) { if $0 != nil { quickShare.open = false } }
     }
 
     /// On macOS 26+ the flexible spaces are the system's own (`ToolbarSpacer`), so the sidebar's
@@ -94,7 +98,9 @@ struct MainView: View {
 
     @ViewBuilder
     private var detail: some View {
-        if let sel = model.selection {
+        if quickShare.open {
+            QuickShareView()
+        } else if let sel = model.selection {
             // One view per chat: each opens at its newest message, with its own draft.
             ChatView(channel: sel).id(sel.key)
         } else {
@@ -198,14 +204,16 @@ struct ConnectivityBadge: View {
     }
 }
 
-/// A sidebar row: the mesh map (shown whenever no chat is open) or a chat channel.
+/// A sidebar row: the mesh map (shown whenever no chat is open), Quick Share or a chat channel.
 enum SidebarItem: Hashable {
     case map
+    case quickShare
     case channel(Channel)
 }
 
 struct RadarSidebar: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var quickShare: QuickShareModel
     @Binding var showAddPeer: Bool
     @Binding var showNewGroup: Bool
     @State private var showRename = false
@@ -214,8 +222,9 @@ struct RadarSidebar: View {
     /// The map is "no chat selected", so it needs no state of its own.
     private var selection: Binding<SidebarItem?> {
         Binding(
-            get: { model.selection.map(SidebarItem.channel) ?? .map },
+            get: { quickShare.open ? .quickShare : model.selection.map(SidebarItem.channel) ?? .map },
             set: { item in
+                quickShare.open = item == .quickShare
                 if case .channel(let c) = item { model.selection = c } else { model.selection = nil }
             }
         )
@@ -237,7 +246,7 @@ struct RadarSidebar: View {
                 .tag(SidebarItem.channel(.emergency))
                 HStack {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .foregroundColor(model.selection == nil ? .primary : .accentColor)
+                        .foregroundColor(selection.wrappedValue == .map ? .primary : .accentColor)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Mesh Map").font(.headline)
                         Text("Who's reachable and how").font(.caption).foregroundColor(.secondary)
@@ -245,6 +254,19 @@ struct RadarSidebar: View {
                 }
                 .padding(.vertical, 3)
                 .tag(SidebarItem.map)
+                HStack {
+                    Image(systemName: "arrow.up.arrow.down.circle")
+                        .foregroundColor(quickShare.open ? .primary : .accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Quick Share").font(.headline)
+                        Text(quickShare.busy ? "Sharing files…"
+                             : quickShare.receivingUntil != nil ? "Visible to nearby devices"
+                             : "Files to and from any nearby device")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .padding(.vertical, 3)
+                .tag(SidebarItem.quickShare)
             }
 
             Section {

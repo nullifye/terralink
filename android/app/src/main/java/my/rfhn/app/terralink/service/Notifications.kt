@@ -31,6 +31,11 @@ object Notifications {
     const val ID_RADIO = 1
     const val ID_INCOMING_CALL = 2
     private const val ID_RADIO_OFF = 3
+    const val ID_SHARE = 4
+    private const val ID_SHARE_REQUEST = 5
+    private const val CH_SHARE = "share"
+    private const val CH_SHARE_REQUEST = "share_request"
+    const val EXTRA_SHARE = "quick_share"
     const val EXTRA_ACCEPT_CALL = "accept_call"
     const val EXTRA_CHANNEL = "channel"
 
@@ -75,6 +80,13 @@ object Notifications {
                     enableLights(true)
                     lightColor = Color.RED
                     lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                },
+                NotificationChannel(CH_SHARE, "Quick Share", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "While this phone is visible to nearby devices, or files are on their way"
+                    setShowBadge(false)
+                },
+                NotificationChannel(CH_SHARE_REQUEST, "Quick Share requests", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "When someone nearby wants to send you files"
                 },
             ),
         )
@@ -197,6 +209,43 @@ object Notifications {
 
     fun cancelMessages(ctx: Context, channelKey: String) {
         ctx.getSystemService(NotificationManager::class.java).cancel(1000 + (channelKey.hashCode() and 0xffff))
+    }
+
+    /** Quick Share's own status, for [QuickShareService]. `percent` is null when there is nothing to measure. */
+    fun share(ctx: Context, title: String, text: String, percent: Int?, stop: String): Notification {
+        val stopIt = PendingIntent.getService(
+            ctx, 21, Intent(ctx, QuickShareService::class.java).setAction(QuickShareService.ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(ctx, CH_SHARE)
+            .setSmallIcon(R.drawable.ic_stat_radio)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(openApp(ctx, 20) { putExtra(EXTRA_SHARE, true) })
+            .addAction(0, stop, stopIt)
+            .apply { if (percent != null) setProgress(100, percent, false) }
+            .build()
+    }
+
+    /** Accepting happens in the app, where the code can be compared. */
+    fun showShareRequest(ctx: Context, text: String) {
+        val n = NotificationCompat.Builder(ctx, CH_SHARE_REQUEST)
+            .setSmallIcon(R.drawable.ic_stat_radio)
+            .setContentTitle("Quick Share")
+            .setContentText(text)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(openApp(ctx, 20) { putExtra(EXTRA_SHARE, true) })
+            .build()
+        post(ctx, ID_SHARE_REQUEST, n)
+    }
+
+    fun cancelShareRequest(ctx: Context) {
+        ctx.getSystemService(NotificationManager::class.java).cancel(ID_SHARE_REQUEST)
     }
 
     private fun post(ctx: Context, id: Int, n: Notification) {

@@ -1,0 +1,394 @@
+//! Receiving: waits for connections while switched on, and asks before saving anything.
+
+use crate::{
+    conn::{Chunk, Conn, Msg},
+    endpoint::{EndpointInfo, Profile},
+    error::{Error, Result},
+    files::{clean_name, Sink, Storage},
+    proto::*,
+    ukey,
+    wire::{read_frame, Link, MAX_PLAIN_FRAME},
+    Control, Event, Events, FileInfo, Meter, MAX_FILE_BYTES,
+};
+use prost::Message;
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// From connecting to saying which files: quick for an honest device.
+const SETUP: Duration = Duration::from_secs(20);
+/// How long the question stays open. Phones give up at about the same time.
+const ASK: Duration = Duration::from_secs(60);
+/// Connections that haven't offered files yet.
+const MAX_WAITING: usize = 4;
+const MAX_FILES: usize = 1000;
+
+struct Shared {
+    profile: Profile,
+    storage: Arc<dyn Storage>,
+    events: Arc<dyn Events>,
+    stop: AtomicBool,
+    next_id: AtomicU64,
+    waiting: AtomicUsize,
+    /// A question is open or files are moving, in either direction.
+    busy: Arc<AtomicBool>,
+    sessions: Mutex<HashMap<u64, Arc<Control>>>,
+}
+
+/// Switched-on receiving. Dropping it, or `stop`, ends it and any transfer in progress.
+pub struct Receiver {
+    shared: Arc<Shared>,
+    port: u16,
+    txt: String,
+}
+
+impl Receiver {
+    pub fn start(profile: Profile, storage: Arc<dyn Storage>, events: Arc<dyn Events>) -> Result<Self> {
+        Self::start_sharing(profile, storage, events, Arc::default())
+    }
+
+    /// `busy` is shared with whatever else must not run at the same time.
+    pub(crate) fn start_sharing(
+        profile: Profile,
+        storage: Arc<dyn Storage>,
+        events: Arc<dyn Events>,
+        busy: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let (listeners, port) = listen().map_err(|_| Error::Internal)?;
+        let txt = profile.txt()?;
+        let shared = Arc::new(Shared {
+            profile,
+            storage,
+            events,
+            stop: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            waiting: AtomicUsize::new(0),
+            busy,
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let s = shared.clone();
+        thread::Builder::new()
+            .name("quickshare-accept".into())
+            .spawn(move || {
+                while !s.stop.load(Ordering::Relaxed) {
+                    let mut quiet = true;
+                    for (stream, from) in listeners.iter().filter_map(|l| l.accept().ok()) {
+                        quiet = false;
+                        s.events.debug(0, &format!("connection from {from}"));
+                        match Link::tcp(stream) {
+                            Ok(link) => Shared::accept(&s, link),
+                            Err(e) => s.events.debug(0, &format!("unusable connection: {e}")),
+                        }
+                    }
+                    if quiet {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            })
+            .map_err(|_| Error::Internal)?;
+        Ok(Self { shared, port, txt })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The mDNS instance name and TXT value to announce, under `SERVICE_TYPE`.
+    pub fn announcement(&self) -> (String, String) {
+        (self.shared.profile.service_name(), self.txt.clone())
+    }
+
+    /// Takes a connection that came in some other way than the listening port.
+    pub fn accept(&self, link: Link) {
+        Shared::accept(&self.shared, link);
+    }
+
+    pub fn answer(&self, id: u64, accept: bool) {
+        if let Some(c) = self.shared.session(id) {
+            c.answer(accept);
+        }
+    }
+
+    pub fn cancel(&self, id: u64) {
+        if let Some(c) = self.shared.session(id) {
+            c.cancel();
+        }
+    }
+
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Ok(s) = self.shared.sessions.lock() {
+            s.values().for_each(|c| c.cancel());
+        }
+    }
+}
+
+/// One port for IPv4 and IPv6: phones use either. Elsewhere one IPv6 socket takes both, but
+/// Windows needs two.
+fn listen() -> io::Result<(Vec<TcpListener>, u16)> {
+    let both = if cfg!(windows) { None } else { TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).ok() };
+    let first = both.map_or_else(|| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)), Ok)?;
+    let port = first.local_addr()?.port();
+    let mut all = vec![first];
+    if cfg!(windows) {
+        all.extend(TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)));
+    }
+    for l in &all {
+        l.set_nonblocking(true)?;
+    }
+    Ok((all, port))
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Shared {
+    fn session(&self, id: u64) -> Option<Arc<Control>> {
+        self.sessions.lock().ok()?.get(&id).cloned()
+    }
+
+    fn accept(this: &Arc<Self>, link: Link) {
+        if this.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
+            this.waiting.fetch_sub(1, Ordering::Relaxed);
+            (link.close)();
+            return;
+        }
+        let id = this.next_id.fetch_add(1, Ordering::Relaxed);
+        let ctl = Arc::new(Control::default());
+        if let Ok(mut s) = this.sessions.lock() {
+            s.insert(id, ctl.clone());
+        }
+        let s = this.clone();
+        let spawned = thread::Builder::new().name("quickshare-receive".into()).spawn(move || {
+            let mut session = Session { id, shared: &s, ctl, waiting: true, asked: false };
+            let result = session.run(link);
+            s.events.debug(id, &format!("ended: {result:?}"));
+            let asked = session.asked;
+            drop(session);
+            if let Ok(mut m) = s.sessions.lock() {
+                m.remove(&id);
+            }
+            // Before the question, nobody has seen this connection, so its end isn't news.
+            if asked {
+                s.events.event(id, result.map_or_else(Event::Failed, |()| Event::Finished));
+            }
+        });
+        if spawned.is_err() {
+            this.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct Session<'a> {
+    id: u64,
+    shared: &'a Arc<Shared>,
+    ctl: Arc<Control>,
+    waiting: bool,
+    asked: bool,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.stop_waiting();
+        if self.asked {
+            self.shared.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct Incoming {
+    name: String,
+    mime: String,
+    size: u64,
+    done: u64,
+    sink: Option<Box<dyn Sink>>,
+}
+
+impl Session<'_> {
+    fn stop_waiting(&mut self) {
+        if std::mem::take(&mut self.waiting) {
+            self.shared.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn event(&self, e: Event) {
+        self.shared.events.event(self.id, e);
+    }
+
+    fn debug(&self, step: &str) {
+        self.shared.events.debug(self.id, step);
+    }
+
+    fn run(&mut self, mut link: Link) -> Result<()> {
+        let deadline = Instant::now() + SETUP;
+        let close = link.close.clone();
+        let setup = (|| -> Result<_> {
+            let request = read_frame(&mut *link.read, MAX_PLAIN_FRAME, deadline)?;
+            let from = OfflineFrame::decode(request)
+                .ok()
+                .and_then(|f| f.v1)
+                .filter(|v| v.frame_type == Some(frame::CONNECTION_REQUEST))
+                .and_then(|v| v.connection_request)
+                .ok_or(Error::Protocol("expected a connection request"))?;
+            let info = from.endpoint_info.as_deref().and_then(EndpointInfo::parse);
+            self.debug(&format!("connection request from {info:?}"));
+            let keys = ukey::server(&mut *link.read, &mut link.write, deadline)?;
+            self.debug("keys exchanged");
+            let conn = Conn::start(link, &keys, self.shared.profile.os, self.ctl.clone(), deadline)?;
+            Ok((info, keys.pin(), conn))
+        })();
+        let (info, pin, mut conn) = setup.inspect_err(|_| close())?;
+        let result = self.transfer(&mut conn, info, pin, deadline);
+        conn.end(result == Err(Error::Cancelled));
+        result
+    }
+
+    fn transfer(&mut self, conn: &mut Conn, from: Option<EndpointInfo>, pin: String, deadline: Instant) -> Result<()> {
+        self.debug("both sides accepted the connection");
+        conn.paired_key(None)?;
+        let offered = self.introduction(conn, deadline)?;
+        self.stop_waiting();
+
+        let mut files: HashMap<i64, Incoming> = HashMap::new();
+        let mut list = Vec::new();
+        let mut total = 0u64;
+        for f in offered {
+            let size = f.size.and_then(|s| u64::try_from(s).ok()).ok_or(Error::Protocol("bad file size"))?;
+            let id = f.payload_id.ok_or(Error::Protocol("file without an id"))?;
+            let name = clean_name(f.name.as_deref().unwrap_or(""));
+            let mime = f.mime_type.unwrap_or_else(|| "application/octet-stream".into());
+            total = total.saturating_add(size);
+            list.push(FileInfo { name: name.clone(), size });
+            conn.expect_file(id);
+            if files.insert(id, Incoming { name, mime, size, done: 0, sink: None }).is_some() {
+                return Err(Error::Protocol("two files with the same id"));
+            }
+        }
+
+        let refuse = |conn: &mut Conn, status: i32, why: Error| {
+            respond(conn, status)?;
+            Err(why)
+        };
+        if self.shared.busy.swap(true, Ordering::Acquire) {
+            return refuse(conn, share::STATUS_REJECT, Error::Busy);
+        }
+        self.asked = true;
+        let info = from.unwrap_or(EndpointInfo { name: None, device: crate::DeviceType::Unknown, qr: None });
+        self.event(Event::Request { device: info.name, kind: info.device, code: pin, files: list, total });
+        if files.values().any(|f| f.size > MAX_FILE_BYTES) {
+            return refuse(conn, share::STATUS_REJECT, Error::TooLarge);
+        }
+        // Leave some room for the rest of the system.
+        if self.shared.storage.free_space().is_some_and(|free| total.saturating_add(50 << 20) > free) {
+            return refuse(conn, share::STATUS_NOT_ENOUGH_SPACE, Error::NotEnoughSpace);
+        }
+
+        let until = Instant::now() + ASK;
+        let accepted = loop {
+            if let Some(a) = self.ctl.answered() {
+                break a;
+            }
+            if Instant::now() > until {
+                return refuse(conn, share::STATUS_TIMED_OUT, Error::TimedOut);
+            }
+            if conn.poll(Duration::from_millis(100))?.is_some_and(|m| matches!(m, Msg::Chunk(_))) {
+                return Err(Error::Protocol("files sent before they were accepted"));
+            }
+        };
+        if !accepted {
+            return refuse(conn, share::STATUS_REJECT, Error::Declined);
+        }
+        respond(conn, share::STATUS_ACCEPT)?;
+        self.event(Event::Accepted);
+
+        let mut meter = Meter::new(total);
+        while !files.is_empty() {
+            if let Msg::Chunk(c) = conn.next(Instant::now() + Duration::from_secs(60))? {
+                if let Some(p) = meter.add(c.body.len()) {
+                    self.event(p);
+                }
+                self.save(&mut files, c)?;
+            }
+        }
+        self.event(meter.last());
+        Ok(())
+    }
+
+    /// Waits for the list of files.
+    fn introduction(&self, conn: &mut Conn, deadline: Instant) -> Result<Vec<FileMetadata>> {
+        let mut files = Vec::new();
+        loop {
+            let Msg::Share(v1) = conn.next(deadline)? else {
+                return Err(Error::Protocol("files sent before they were announced"));
+            };
+            self.debug(&format!("message type {:?}", v1.frame_type));
+            match v1.frame_type {
+                Some(share::PAIRED_KEY_ENCRYPTION) => conn.share(share::PAIRED_KEY_RESULT, |v| {
+                    v.paired_key_result = Some(PairedKeyResult { status: Some(share::PAIRED_KEY_UNABLE) });
+                })?,
+                Some(share::INTRODUCTION) => {
+                    let intro = v1.introduction.unwrap_or_default();
+                    files.extend(intro.files);
+                    let others = intro.texts.len() + intro.wifi.len() + intro.apps.len();
+                    if others > 0 || files.len() > MAX_FILES || (files.is_empty() && intro.expect_more != Some(true)) {
+                        respond(conn, share::STATUS_UNSUPPORTED)?;
+                        return Err(Error::Unsupported);
+                    }
+                    if intro.expect_more != Some(true) {
+                        return Ok(files);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn save(&self, files: &mut HashMap<i64, Incoming>, c: Chunk) -> Result<()> {
+        let f = files.get_mut(&c.id).ok_or(Error::Protocol("a file that wasn't announced"))?;
+        if u64::try_from(c.offset) != Ok(f.done) {
+            return Err(Error::Protocol("file out of order"));
+        }
+        let done = f.done.saturating_add(c.body.len() as u64);
+        if done > f.size {
+            return Err(Error::Protocol("file longer than announced"));
+        }
+        let sink = match &mut f.sink {
+            Some(s) => s,
+            none => none.insert(self.shared.storage.create(&f.name, &f.mime).map_err(file_error)?),
+        };
+        sink.write_all(&c.body).map_err(file_error)?;
+        f.done = done;
+        if c.last {
+            if f.done != f.size {
+                return Err(Error::Protocol("file shorter than announced"));
+            }
+            if let Some(sink) = files.remove(&c.id).and_then(|f| f.sink.map(|s| (f.name, s))) {
+                let place = sink.1.finish().map_err(file_error)?;
+                self.event(Event::FileSaved { name: sink.0, place });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn respond(conn: &mut Conn, status: i32) -> Result<()> {
+    conn.share(share::RESPONSE, |v| v.connection_response = Some(ShareResponse { status: Some(status) }))
+}
+
+fn file_error(e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::NotEnoughSpace,
+        _ => Error::File,
+    }
+}

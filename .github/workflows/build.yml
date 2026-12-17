@@ -40,11 +40,16 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: core-rust
+          workspaces: |
+            core-rust
+            quickshare
           key: core-${{ matrix.os }}
       - name: cargo test
         working-directory: core-rust
         run: cargo test
+      - name: cargo test (Quick Share)
+        working-directory: quickshare
+        run: cargo test --locked --features mdns
 
   android:
     name: Android APKs

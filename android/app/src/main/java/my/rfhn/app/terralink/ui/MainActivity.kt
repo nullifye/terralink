@@ -27,6 +27,7 @@ import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.OemBrand
 import my.rfhn.app.terralink.core.StartCause
+import my.rfhn.app.terralink.quickshare.QuickShareModel
 import my.rfhn.app.terralink.service.Notifications
 import my.rfhn.app.terralink.service.RestartReceiver
 import my.rfhn.app.terralink.service.TerraLinkService
@@ -35,6 +36,7 @@ sealed interface Screen {
     data object Radar : Screen
     data class Chat(val channel: Channel) : Screen
     data object Settings : Screen
+    data object QuickShare : Screen
     data object Diagnostics : Screen
     /** What is ready and what's missing; `back` is where Done goes. */
     data class SetupCheck(val back: Screen) : Screen
@@ -76,6 +78,9 @@ class MainActivity : ComponentActivity() {
                         if (inCall) Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
                         else Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp)
                     )
+                    if (onboarded && !inCall && screen != Screen.QuickShare) {
+                        QuickShareBanner(Modifier.align(Alignment.TopCenter)) { screen = Screen.QuickShare }
+                    }
                 }
             }
         }
@@ -90,6 +95,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         NodeRepository.uiVisible = true
         NodeRepository.screenShown()
+        QuickShareModel.setAppVisible(true)
         my.rfhn.app.terralink.core.Updater.checkIfDue()
         // The service ended while the app was away.
         if (askedPermissions && !NodeRepository.running.value) RestartReceiver.startIfWanted(this, StartCause.APP)
@@ -102,6 +108,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         NodeRepository.uiVisible = false
+        QuickShareModel.setAppVisible(false)
         super.onStop()
     }
 
@@ -114,6 +121,10 @@ class MainActivity : ComponentActivity() {
         intent.getStringExtra(Notifications.EXTRA_CHANNEL)?.let { key ->
             intent.removeExtra(Notifications.EXTRA_CHANNEL)
             screen = Screen.Chat(Channel.fromKey(key))
+        }
+        if (intent.getBooleanExtra(Notifications.EXTRA_SHARE, false)) {
+            intent.removeExtra(Notifications.EXTRA_SHARE)
+            screen = Screen.QuickShare
         }
     }
 
@@ -157,7 +168,12 @@ class MainActivity : ComponentActivity() {
             Screen.Radar -> RadarScreen(
                 onOpen = { screen = Screen.Chat(it) },
                 onSettings = { screen = Screen.Settings },
+                onQuickShare = { screen = Screen.QuickShare },
             )
+            Screen.QuickShare -> {
+                BackHandler { screen = Screen.Radar }
+                QuickShareScreen(onBack = { screen = Screen.Radar })
+            }
             is Screen.Chat -> {
                 BackHandler { screen = Screen.Radar }
                 ChatScreen(s.channel, onBack = { screen = Screen.Radar })
@@ -170,6 +186,7 @@ class MainActivity : ComponentActivity() {
                     onSetupCheck = { screen = Screen.SetupCheck(Screen.Settings) },
                     onQuit = {
                         TerraLinkService.quit(this)
+                        QuickShareModel.shutdown()
                         finishAndRemoveTask()
                     },
                 )

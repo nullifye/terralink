@@ -10,6 +10,7 @@
   import PeerRow from './PeerRow.svelte'
   import ProfileAvatar from './ProfileAvatar.svelte'
   import { previewText } from '../lib/format'
+  import { quickShare } from '../lib/quickshare.svelte'
   import { updater } from '../lib/updater.svelte'
 
   let showAllKnown = $state(false)
@@ -110,6 +111,14 @@
       <div class="text">
         <div class="body-strong">Mesh Map</div>
         <div class="caption secondary">Who's reachable and how</div>
+      </div>
+    </div>
+    <div class="item" class:selected={quickShare.open} role="button" tabindex="0"
+      onclick={() => quickShare.show()} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), quickShare.show())}>
+      <div class="row-icon" style="color:var(--accent-text)"><Icon name="quickShare" size={18} /></div>
+      <div class="text">
+        <div class="body-strong">Quick Share</div>
+        <div class="caption secondary">{quickShare.busy ? 'Sharing files…' : quickShare.receivingUntil !== null ? 'Visible to nearby devices' : 'Files to and from any nearby device'}</div>
       </div>
     </div>
 
