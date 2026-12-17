@@ -15,7 +15,8 @@ use windows::Devices::Bluetooth::Advertisement::{
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristic, GattCharacteristicProperties, GattClientCharacteristicConfigurationDescriptorValue,
     GattCommunicationStatus, GattDeviceService, GattLocalCharacteristic, GattLocalCharacteristicParameters,
-    GattProtectionLevel, GattServiceProvider, GattServiceProviderAdvertisingParameters, GattSession,
+    GattProtectionLevel, GattServiceProvider, GattServiceProviderAdvertisementStatus,
+    GattServiceProviderAdvertisementStatusChangedEventArgs, GattServiceProviderAdvertisingParameters, GattSession,
     GattSessionStatus, GattSessionStatusChangedEventArgs, GattSubscribedClient, GattValueChangedEventArgs,
     GattWriteOption, GattWriteRequestedEventArgs,
 };
@@ -91,74 +92,115 @@ impl Drop for Scanner {
 
 // ---- connecting to a device ----
 
+/// Standard Bluetooth: what a device calls itself.
+const GENERIC_ACCESS: &str = "00001800-0000-1000-8000-00805f9b34fb";
+const DEVICE_NAME: &str = "00002a00-0000-1000-8000-00805f9b34fb";
+
 struct Remote {
     device: BluetoothLEDevice,
     service: GattDeviceService,
     all: Vec<GattCharacteristic>,
+    others: Vec<GattDeviceService>,
 }
 
 impl Remote {
-    fn open(a: Address) -> std::result::Result<Self, String> {
-        let say = |what: &str| format!("{what} failed");
+    fn open(a: Address, log: fn(String)) -> std::result::Result<Self, String> {
         let kind = if a.random { BluetoothAddressType::Random } else { BluetoothAddressType::Public };
-        let open = || -> Result<std::result::Result<Self, String>> {
-            let device = BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(a.at, kind)?.get()?;
-            let found = device.GetGattServicesForUuidWithCacheModeAsync(guid(BLE_SERVICE), BluetoothCacheMode::Uncached)?.get()?;
-            if found.Status()? != GattCommunicationStatus::Success {
-                let _ = device.Close();
-                return Ok(Err(format!("{}: {:?}", say("connecting"), found.Status()?)));
+        let device = BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(a.at, kind)
+            .and_then(|d| d.get())
+            .map_err(|e| format!("Windows doesn't know the address: {e}"))?;
+        Self::look(&device, log).unwrap_or_else(|e| Err(format!("connecting failed: {e}"))).inspect_err(|_| {
+            let _ = device.Close();
+        })
+    }
+
+    /// Asks for all services. Asking for ours alone finds nothing on Android, which offers it in a
+    /// separate, simpler way.
+    fn look(device: &BluetoothLEDevice, log: fn(String)) -> Result<std::result::Result<Self, String>> {
+        for mode in [BluetoothCacheMode::Uncached, BluetoothCacheMode::Uncached, BluetoothCacheMode::Cached] {
+            let found = device.GetGattServicesWithCacheModeAsync(mode)?.get()?;
+            let status = found.Status()?;
+            let mut others: Vec<GattDeviceService> = found.Services()?.into_iter().collect();
+            let ids: Vec<_> = others.iter().filter_map(|s| s.Uuid().ok()).collect();
+            log(format!("services ({mode:?}, {status:?}): {ids:?}"));
+            if let Some(i) = ids.iter().position(|u| *u == guid(BLE_SERVICE)) {
+                let service = others.swap_remove(i);
+                let found = service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get()?;
+                let all: Vec<GattCharacteristic> = found.Characteristics()?.into_iter().collect();
+                let one = |c: &GattCharacteristic| Some(format!("{:?} {:?}", c.Uuid().ok()?, c.CharacteristicProperties().ok()?));
+                let names: Vec<_> = all.iter().filter_map(one).collect();
+                log(format!("characteristics ({:?}): {names:?}", found.Status()?));
+                return Ok(Ok(Self { device: device.clone(), service, all, others }));
             }
-            let Some(service) = found.Services()?.into_iter().next() else {
-                let _ = device.Close();
-                return Ok(Err("it has no Quick Share service".into()));
-            };
-            let found = service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get()?;
-            let all = found.Characteristics()?.into_iter().collect();
-            Ok(Ok(Self { device, service, all }))
-        };
-        open().unwrap_or_else(|e| Err(format!("{}: {e}", say("connecting"))))
+            thread::sleep(Duration::from_millis(500));
+        }
+        Ok(Err("it has no Quick Share service".into()))
     }
 
     fn find(&self, id: &str) -> Option<&GattCharacteristic> {
         self.all.iter().find(|c| c.Uuid().is_ok_and(|u| u == guid(id)))
     }
 
-    fn describe(&self) -> Vec<String> {
-        let one = |c: &GattCharacteristic| Some(format!("{:?} {:?}", c.Uuid().ok()?, c.CharacteristicProperties().ok()?));
-        self.all.iter().filter_map(one).collect()
+    /// The Bluetooth name of the device.
+    fn name(&self) -> Result<String> {
+        for s in &self.others {
+            if s.Uuid()? == guid(GENERIC_ACCESS) {
+                for c in s.GetCharacteristicsForUuidAsync(guid(DEVICE_NAME))?.get()?.Characteristics()? {
+                    let v = c.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get()?;
+                    if v.Status()? == GattCommunicationStatus::Success {
+                        return Ok(String::from_utf8_lossy(&bytes(&v.Value()?)?).into_owned());
+                    }
+                }
+            }
+        }
+        Ok(self.device.Name()?.to_string())
     }
 
     fn close(&self) {
+        for s in &self.others {
+            let _ = s.Close();
+        }
         let _ = self.service.Close();
         let _ = self.device.Close();
     }
 }
 
-/// The full announcement of a device that only sends a short one. The error is for a log.
-pub fn read_advert(a: Address) -> std::result::Result<Vec<u8>, String> {
-    let r = Remote::open(a)?;
+/// Who a device is that only sends a short announcement.
+pub struct Asked {
+    /// Its full announcement, if it lets others read that.
+    pub advert: Option<Vec<u8>>,
+    pub bluetooth_name: Option<String>,
+}
+
+/// The error is for a log.
+pub fn ask(a: Address, log: fn(String)) -> std::result::Result<Asked, String> {
+    let r = Remote::open(a, log)?;
     let read = || -> Result<Option<Vec<u8>>> {
         let Some(c) = r.find(GATT_ADVERT) else { return Ok(None) };
         let v = c.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get()?;
         Ok(if v.Status()? == GattCommunicationStatus::Success { Some(bytes(&v.Value()?)?) } else { None })
     };
-    let result = read();
-    let there = r.describe().join(", ");
+    let advert = read().unwrap_or_else(|e| {
+        log(format!("reading the announcement failed: {e}"));
+        None
+    });
+    let name = r.name();
+    log(format!("Bluetooth name: {name:?}"));
     r.close();
-    result.map_err(|e| format!("reading failed: {e}"))?.ok_or(format!("no announcement to read; it has: {there}"))
+    Ok(Asked { advert, bluetooth_name: name.ok().filter(|n| !n.trim().is_empty()) })
 }
 
 /// Connects for a transfer. The error is for a log.
-pub fn connect(a: Address) -> std::result::Result<Link, String> {
-    let r = Remote::open(a)?;
-    let gatt = gatt_to(&r).unwrap_or_else(|e| Err(format!("subscribing failed: {e}")));
+pub fn connect(a: Address, log: fn(String)) -> std::result::Result<Link, String> {
+    let r = Remote::open(a, log)?;
+    let gatt = gatt_to(&r, log).unwrap_or_else(|e| Err(format!("subscribing failed: {e}")));
     let gatt = gatt.inspect_err(|_| r.close())?;
     Link::gatt(gatt, true).map_err(|e| format!("no answer to the connection request: {e:?}"))
 }
 
-fn gatt_to(r: &Remote) -> Result<std::result::Result<Gatt, String>> {
+fn gatt_to(r: &Remote, log: fn(String)) -> Result<std::result::Result<Gatt, String>> {
     let (Some(to), Some(from)) = (r.find(GATT_WRITE), r.find(GATT_INDICATE)) else {
-        return Ok(Err(format!("it takes no connections; it has: {}", r.describe().join(", "))));
+        return Ok(Err("it takes no connections".into()));
     };
     let session = r.service.Session()?;
     session.SetMaintainConnection(true)?;
@@ -181,6 +223,7 @@ fn gatt_to(r: &Remote) -> Result<std::result::Result<Gatt, String>> {
         return Ok(Err(format!("subscribing failed: {status:?}")));
     }
     let max_packet = usize::from(session.MaxPduSize()?).saturating_sub(ATT);
+    log(format!("subscribed; packets of {max_packet} bytes"));
 
     let (to, from) = (to.clone(), from.clone());
     let (device, service) = (r.device.clone(), r.service.clone());
@@ -228,12 +271,22 @@ impl Host {
         connected: impl Fn(Link) + Send + Sync + 'static,
         log: fn(String),
     ) -> std::result::Result<Self, String> {
-        Self::make(advert, Arc::new(connected), log).unwrap_or_else(|e| Err(format!("announcing failed: {e}")))
+        let connected: Arc<dyn Fn(Link) + Send + Sync> = Arc::new(connected);
+        // The list of services takes 4 bytes more, which may be too many.
+        for discoverable in [true, false] {
+            match Self::make(advert, connected.clone(), discoverable, log) {
+                Ok(Ok(host)) => return Ok(host),
+                Ok(Err(e)) => log(e),
+                Err(e) => log(format!("announcing failed: {e}")),
+            }
+        }
+        Err("Windows doesn't announce this PC".into())
     }
 
     fn make(
         advert: &BleAdvert,
         connected: Arc<dyn Fn(Link) + Send + Sync>,
+        discoverable: bool,
         log: fn(String),
     ) -> Result<std::result::Result<Self, String>> {
         let made = GattServiceProvider::CreateAsync(guid(BLE_SERVICE))?.get()?;
@@ -294,16 +347,32 @@ impl Host {
             result
         }))?;
 
+        provider.AdvertisementStatusChanged(
+            &TypedEventHandler::<_, GattServiceProviderAdvertisementStatusChangedEventArgs>::new(move |_, args| {
+                if let Some(a) = args.as_ref() {
+                    log(format!("announcement: {:?}, {:?}", a.Status()?, a.Error()?));
+                }
+                Ok(())
+            }),
+        )?;
         let params = GattServiceProviderAdvertisingParameters::new()?;
-        params.SetIsDiscoverable(true)?;
+        params.SetIsDiscoverable(discoverable)?;
         params.SetIsConnectable(true)?;
         params.SetServiceData(&buffer(&advert.header)?)?;
+        log(format!("announcing, discoverable {discoverable}"));
         provider.StartAdvertisingWithParameters(&params)?;
-        let until = Instant::now() + Duration::from_secs(2);
-        while provider.AdvertisementStatus()?.0 < 2 && Instant::now() < until {
-            thread::sleep(Duration::from_millis(50));
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match provider.AdvertisementStatus()? {
+                GattServiceProviderAdvertisementStatus::Started
+                | GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData => break,
+                s if s == GattServiceProviderAdvertisementStatus::Aborted || Instant::now() > until => {
+                    let _ = provider.StopAdvertising();
+                    return Ok(Err(format!("no announcement: {s:?}")));
+                }
+                _ => thread::sleep(Duration::from_millis(50)),
+            }
         }
-        log(format!("announcing: {:?}", provider.AdvertisementStatus()?));
         Ok(Ok(Self { provider, open, _characteristics: vec![full, from, to] }))
     }
 }

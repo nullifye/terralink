@@ -68,7 +68,7 @@ mod trial {
     }
 
     pub fn main() {
-        log("Quick Share trial 1".into());
+        log("Quick Share trial 2".into());
         std::panic::set_hook(Box::new(|p| log(format!("CRASH: {p}"))));
         loop {
             println!("\n 1  Look for phones\n 2  Send a small file (100 KB, Bluetooth only)\n 3  Send a large file (200 MB, moves to Wi-Fi)\n 4  Receive\n 5  Close");
@@ -113,15 +113,15 @@ mod trial {
             log(format!("heard at {rssi} dBm, random address {}: {text}", address.random));
             let name = match hub.nearby_gatt(&data) {
                 Some(NearbyBluetooth::Device { device, .. }) => device.name,
-                Some(NearbyBluetooth::Ask { .. }) => match ble::read_advert(address) {
-                    Ok(full) => match hub.nearby_gatt(&full) {
+                Some(NearbyBluetooth::Ask { .. }) => match ble::ask(address, log) {
+                    Ok(a) => match a.advert.as_deref().and_then(|d| hub.nearby_gatt(d)) {
                         Some(NearbyBluetooth::Device { device, .. }) => device.name,
-                        _ => format!("(unreadable: {full:02x?})"),
+                        _ => a.bluetooth_name.unwrap_or("(no name)".into()),
                     },
                     Err(e) => format!("(no name: {e})"),
                 },
                 None => {
-                    log("  not a device that receives".into());
+                    log("  hidden: not visible to everyone".into());
                     continue;
                 }
             };
@@ -180,7 +180,7 @@ mod trial {
         log(format!("sending {size} bytes to {}", to.name));
         let (tx, rx) = mpsc::channel();
         let hub = Hub::new(DeviceType::Laptop, Os::Windows, Arc::new(Chan(tx)));
-        let open = Box::new(move || match ble::connect(to.address) {
+        let open = Box::new(move || match ble::connect(to.address, log) {
             Ok(l) => {
                 log("connected over Bluetooth".into());
                 Some(l)
