@@ -71,7 +71,7 @@ mod trial {
     }
 
     pub fn main() {
-        log("Quick Share trial 3".into());
+        log("Quick Share trial 4".into());
         std::panic::set_hook(Box::new(|p| log(format!("CRASH: {p}"))));
         loop {
             println!("\n 1  Look for phones\n 2  Send a small file (100 KB, Bluetooth only)\n 3  Send a large file (200 MB, moves to Wi-Fi)\n 4  Receive\n 5  Close");

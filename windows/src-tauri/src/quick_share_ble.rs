@@ -4,6 +4,7 @@
 
 use quickshare::{BleAdvert, Gatt, Link, BLE_SERVICE, GATT_ADVERT, GATT_INDICATE, GATT_SMALL, GATT_WRITE};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -20,7 +21,9 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattSessionStatus, GattSessionStatusChangedEventArgs, GattSubscribedClient, GattValueChangedEventArgs,
     GattWriteOption, GattWriteRequestedEventArgs,
 };
-use windows::Devices::Bluetooth::{BluetoothAddressType, BluetoothCacheMode, BluetoothError, BluetoothLEDevice};
+use windows::Devices::Bluetooth::{
+    BluetoothAddressType, BluetoothCacheMode, BluetoothError, BluetoothLEDevice, BluetoothLEPreferredConnectionParameters,
+};
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
@@ -29,8 +32,7 @@ const SERVICE_DATA_16: u8 = 0x16;
 const SERVICE_16: [u8; 2] = [0xF3, 0xFE];
 /// What the packet header and GATT's own take from the MTU.
 const ATT: usize = 3;
-/// The first 15 bytes of the header, in base64.
-const SHORT_HEADER: usize = 20;
+const SHORTEST_HEADER: usize = 15;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -205,6 +207,10 @@ fn gatt_to(r: &Remote, small: bool, log: fn(String)) -> Result<std::result::Resu
     let (Some(to), Some(from)) = (r.find(GATT_WRITE), r.find(GATT_INDICATE)) else {
         return Ok(Err("it takes no connections".into()));
     };
+    // Several times faster, if Windows can: from version 11 on. It lasts as long as `fast`.
+    let fast = BluetoothLEPreferredConnectionParameters::ThroughputOptimized()
+        .and_then(|p| r.device.RequestPreferredConnectionParameters(&p));
+    log(format!("faster connection: {:?}", fast.as_ref().map(|f| f.Status())));
     let session = r.service.Session()?;
     session.SetMaintainConnection(true)?;
 
@@ -229,7 +235,7 @@ fn gatt_to(r: &Remote, small: bool, log: fn(String)) -> Result<std::result::Resu
     let max_packet = if small { GATT_SMALL } else { max_packet };
     log(format!("subscribed; packets of {max_packet} bytes, replies of {GATT_SMALL}"));
 
-    let (to, from) = (to.clone(), from.clone());
+    let (to, from, closed) = (to.clone(), from.clone(), AtomicBool::new(false));
     let (device, service) = (r.device.clone(), r.service.clone());
     Ok(Ok(Gatt {
         send: Box::new(move |p| {
@@ -241,6 +247,14 @@ fn gatt_to(r: &Remote, small: bool, log: fn(String)) -> Result<std::result::Resu
         max_reply: GATT_SMALL,
         close: Arc::new(move || {
             *lock(&tx) = None;
+            if closed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let time = device.GetConnectionParameters().and_then(|p| p.ConnectionInterval());
+            log(format!("the time between packets was {time:?} x 1.25 ms"));
+            if let Ok(f) = &fast {
+                let _ = f.Close();
+            }
             let _ = from.RemoveValueChanged(on_value);
             let _ = session.SetMaintainConnection(false);
             let _ = service.Close();
@@ -277,10 +291,11 @@ impl Host {
         log: fn(String),
     ) -> std::result::Result<Self, String> {
         let connected: Arc<dyn Fn(Link) + Send + Sync> = Arc::new(connected);
-        // An announcement holds 31 bytes. This one fits with the list of services if the header
-        // ends before the number of the channel, which may be left out.
-        let short = advert.header.get(..SHORT_HEADER).unwrap_or(&advert.header);
-        for (discoverable, data) in [(true, short), (false, &advert.header[..]), (true, &advert.header[..])] {
+        // An announcement holds 31 bytes, and Windows needs some itself. The last two bytes are the
+        // number of the channel, which may be left out.
+        let short = &advert.short_header[..];
+        let shortest = short.get(..SHORTEST_HEADER).unwrap_or(short);
+        for (discoverable, data) in [(true, short), (false, short), (true, shortest), (false, shortest)] {
             match Self::make(advert, data, connected.clone(), discoverable, log) {
                 Ok(Ok(host)) => return Ok(host),
                 Ok(Err(e)) => log(e),

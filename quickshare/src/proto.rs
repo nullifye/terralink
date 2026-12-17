@@ -363,6 +363,9 @@ pub struct UpgradePath {
     pub hotspot: Option<WifiHotspot>,
     #[prost(message, optional, tag = "6")]
     pub direct: Option<WifiDirect>,
+    /// The new connection isn't encrypted again: the network has a password of its own.
+    #[prost(bool, optional, tag = "7")]
+    pub unencrypted: Option<bool>,
     #[prost(bool, optional, tag = "9")]
     pub supports_ack: Option<bool>,
 }
@@ -409,6 +412,9 @@ pub struct WifiDirect {
 pub struct ClientIntroduction {
     #[prost(string, optional, tag = "1")]
     pub endpoint_id: Option<String>,
+    /// Agrees to what the offer said.
+    #[prost(bool, optional, tag = "2")]
+    pub unencrypted: Option<bool>,
 }
 
 // ---- control messages inside a Bluetooth channel (ble_frames.proto) ----

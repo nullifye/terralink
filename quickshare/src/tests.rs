@@ -808,6 +808,8 @@ fn reads_real_bluetooth_announcements() {
     let p = profile("A name that is rather long");
     let a = BleAdvert::new(&p.endpoint_id, &p.endpoint_info().unwrap(), 0x1234).unwrap();
     assert_eq!(a.header.len(), 23);
+    assert_eq!(a.short_header.len(), 17);
+    assert_eq!(ble::parse(&a.short_header), ble::parse(&a.header));
     assert!(matches!(ble::parse(&a.header), Some(ble::Seen::Ask { psm: 0x1234, .. })));
     let Some(ble::Seen::Device { endpoint_id, info, psm }) = ble::parse(&a.full) else { panic!() };
     assert_eq!((endpoint_id, info.name.unwrap(), psm), (p.endpoint_id_str(), p.name.clone(), Some(0x1234)));
@@ -836,6 +838,8 @@ mod bluetooth {
         fails: Mutex<usize>,
         /// The network breaks as soon as it is in use.
         breaks: bool,
+        /// As Android's own Quick Share.
+        plain: bool,
         joined: Mutex<Vec<WifiNetwork>>,
         closed: AtomicUsize,
     }
@@ -871,6 +875,10 @@ mod bluetooth {
 
         fn close(&self) {
             self.closed.fetch_add(1, SeqCst);
+        }
+
+        fn leaves_crypto_to_network(&self) -> bool {
+            self.plain
         }
     }
 
@@ -1073,6 +1081,16 @@ mod bluetooth {
         assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
         assert!(s.air.joined.lock().unwrap().is_empty());
         assert!(s.closed());
+    }
+
+    #[test]
+    fn the_network_can_take_over_the_encryption() {
+        for tell in [false, true] {
+            let data: Vec<u8> = (0..20_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
+            let s = send_one(Air { plain: tell, ..Air::default() }, out("a.bin", data.clone()));
+            assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+            assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+        }
     }
 
     #[test]

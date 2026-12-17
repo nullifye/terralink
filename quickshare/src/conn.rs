@@ -5,7 +5,7 @@
 use crate::{
     endpoint::{random, random_id, Os},
     error::{Error, Result},
-    network::{upgrade_frame, Step, Switch, BEARABLE, PATIENCE},
+    network::{upgrade_frame, Crypto, Step, Switch, BEARABLE, PATIENCE},
     proto::*,
     secure::{Keys, Sealer},
     wire::{read_frame, write_frame, Closer, Link, LinkRead, MAX_FRAME, MAX_PLAIN_FRAME},
@@ -17,6 +17,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
     sync::{
+        atomic::{AtomicUsize, Ordering},
         mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError},
         Arc, Mutex, PoisonError,
     },
@@ -30,6 +31,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 /// Waiting frames in each direction. At 64 KB each this is 2 MB: enough to keep Wi-Fi busy.
 const QUEUE: usize = 32;
+/// Frames ahead of a slow connection, so that progress shows what has really gone out.
+const QUEUE_SLOW: usize = 2;
 /// For both sides to finish with the old connection when changing to a new one.
 const MOVE: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_millis(100);
@@ -61,7 +64,10 @@ enum Out {
 
 pub(crate) struct Conn {
     seal: Sealer,
+    crypto: Crypto,
     out: Option<SyncSender<Out>>,
+    /// Frames queued and not written yet.
+    waiting: Arc<AtomicUsize>,
     writer: Option<JoinHandle<Option<WriteHalf>>>,
     inbox: Receiver<Result<OfflineFrame>>,
     close: Closer,
@@ -73,7 +79,7 @@ pub(crate) struct Conn {
     /// Set if the connection started over Bluetooth.
     switch: Option<Switch>,
     /// Hands the reading thread the new connection.
-    next_read: Sender<ReadHalf>,
+    next_read: Sender<(ReadHalf, Crypto)>,
     /// The other side is done with the old connection: writing, then reading.
     peer_last_write: bool,
     peer_safe: bool,
@@ -130,14 +136,18 @@ impl Conn {
         let close: Closer = Arc::new(move || {
             all.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|c| c());
         });
-        let (next_read, next) = channel::<ReadHalf>();
+        let (next_read, next) = channel::<(ReadHalf, Crypto)>();
         let mut next = switch.is_some().then_some(next);
 
         let (in_tx, inbox) = sync_channel(QUEUE);
         let spawn = |name: &str| thread::Builder::new().name(format!("quickshare-{name}"));
+        let mut crypto = Crypto::Kept;
         spawn("read")
             .spawn(move || loop {
-                let frame = read_frame(&mut *read, MAX_FRAME, Instant::now() + IDLE).and_then(|d| open.open(d));
+                let frame = read_frame(&mut *read, MAX_FRAME, Instant::now() + IDLE).and_then(|d| match crypto {
+                    Crypto::Kept => open.open(d),
+                    Crypto::LeftToNetwork => OfflineFrame::decode(d).map_err(|_| Error::Protocol("unreadable frame")),
+                });
                 let stop = frame.is_err();
                 let moves = frame.as_ref().is_ok_and(|f| f.upgrade_event() == Some(upgrade::SAFE_TO_CLOSE));
                 if in_tx.send(frame).is_err() || stop {
@@ -146,7 +156,7 @@ impl Conn {
                 // That was the last message here. The next one comes over the new connection.
                 if let Some(next) = moves.then(|| next.take()).flatten() {
                     match next.recv() {
-                        Ok(r) => read = r,
+                        Ok(r) => (read, crypto) = r,
                         Err(_) => return,
                     }
                 }
@@ -155,6 +165,8 @@ impl Conn {
 
         let (out, out_rx) = sync_channel::<Out>(QUEUE);
         let on_error = close.clone();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let written = waiting.clone();
         let writer = spawn("write")
             .spawn(move || {
                 for o in out_rx {
@@ -164,6 +176,7 @@ impl Conn {
                                 on_error();
                                 return None;
                             }
+                            written.fetch_sub(1, Ordering::Relaxed);
                         }
                         Out::Move(new) => {
                             // This one isn't encrypted: it isn't part of the numbered messages.
@@ -179,7 +192,9 @@ impl Conn {
 
         Ok(Self {
             seal,
+            crypto: Crypto::Kept,
             out: Some(out),
+            waiting,
             writer: Some(writer),
             inbox,
             close,
@@ -203,16 +218,33 @@ impl Conn {
 
     /// Queues one frame, waiting while the network catches up.
     pub fn send(&mut self, f: &OfflineFrame) -> Result<()> {
-        let data = self.seal.seal(f)?;
+        let data = self.encode(f)?;
         self.queue(Out::Frame(data))
     }
 
+    fn encode(&mut self, f: &OfflineFrame) -> Result<Vec<u8>> {
+        match self.crypto {
+            Crypto::Kept => self.seal.seal(f),
+            Crypto::LeftToNetwork => Ok(f.encode_to_vec()),
+        }
+    }
+
     fn queue(&mut self, mut data: Out) -> Result<()> {
+        let counts = matches!(data, Out::Frame(_));
+        let most = if self.is_slow() { QUEUE_SLOW } else { QUEUE };
         loop {
-            match self.out.as_ref().ok_or(Error::Lost)?.try_send(data) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Full(back)) => data = back,
-                Err(TrySendError::Disconnected(_)) => return Err(self.why_lost()),
+            if self.writer.as_ref().is_none_or(JoinHandle::is_finished) {
+                return Err(self.why_lost());
+            }
+            if self.waiting.load(Ordering::Relaxed) < most {
+                // Before sending, or the writer could subtract first.
+                self.waiting.fetch_add(usize::from(counts), Ordering::Relaxed);
+                match self.out.as_ref().ok_or(Error::Lost)?.try_send(data) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError::Full(back)) => data = back,
+                    Err(TrySendError::Disconnected(_)) => return Err(self.why_lost()),
+                }
+                self.waiting.fetch_sub(usize::from(counts), Ordering::Relaxed);
             }
             if self.ctl.cancelled() {
                 return Err(Error::Cancelled);
@@ -389,7 +421,7 @@ impl Conn {
                 s.offers = offers;
                 self.send(&upgrade_frame(upgrade::PATH_AVAILABLE, |u| u.path = first))
             }
-            Step::Ready(link) => self.move_to(link),
+            Step::Ready(link, crypto) => self.move_to(link, crypto),
             Step::Failed => {
                 s.working = false;
                 match s.trying.take() {
@@ -404,10 +436,10 @@ impl Conn {
         }
     }
 
-    /// Carries on over `link` with the same keys and numbering, so nothing may be lost, repeated
+    /// Carries on over `link`, with the same keys and numbering if still encrypted, so nothing may be lost, repeated
     /// or overtaken: each side finishes writing, confirms that it has read everything, and only
     /// then uses the new connection.
-    fn move_to(&mut self, link: Link) -> Result<()> {
+    fn move_to(&mut self, link: Link, crypto: Crypto) -> Result<()> {
         let Link { read, write, close, .. } = link;
         self.closers.lock().unwrap_or_else(PoisonError::into_inner).push(close);
         self.send(&upgrade_frame(upgrade::LAST_WRITE, |_| {}))?;
@@ -425,8 +457,9 @@ impl Conn {
                 return Err(Error::Lost);
             }
         }
-        self.next_read.send(read).map_err(|_| Error::Lost)?;
+        self.next_read.send((read, crypto)).map_err(|_| Error::Lost)?;
         self.queue(Out::Move(write))?;
+        self.crypto = crypto;
         self.moving = false;
         if let Some(s) = &mut self.switch {
             (s.working, s.done) = (false, true);
@@ -507,7 +540,7 @@ impl Conn {
                 Err(e) => return Err(e),
             }
         }
-        let bye = self.seal.seal(&goodbye())?;
+        let bye = self.encode(&goodbye())?;
         let _ = write_frame(&mut write, &bye);
         Err(Error::Unconfirmed)
     }

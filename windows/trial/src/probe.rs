@@ -38,10 +38,11 @@ pub fn run(log: fn(String)) {
 
     for (what, id, data, connectable) in [
         ("Quick Share, no data", QUICK_SHARE, 0, true),
-        ("Quick Share, no data, not connectable", QUICK_SHARE, 0, false),
-        ("Quick Share, 20 bytes, not connectable", QUICK_SHARE, 20, false),
+        ("Quick Share, 13 bytes", QUICK_SHARE, 13, true),
+        ("Quick Share, 14 bytes", QUICK_SHARE, 14, true),
+        ("Quick Share, 15 bytes", QUICK_SHARE, 15, true),
+        ("Quick Share, 16 bytes", QUICK_SHARE, 16, true),
         ("TerraLink, 13 bytes", TERRALINK, 13, true),
-        ("unknown service, no data", UNKNOWN, 0, true),
     ] {
         let result = service(id, data, connectable).unwrap_or_else(|e| format!("error {e}"));
         log(format!("test, {what}: {result}"));

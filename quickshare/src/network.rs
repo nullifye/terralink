@@ -53,6 +53,11 @@ pub trait Network: Send + Sync {
     /// Removes or leaves the network, and ends a `create` or `join` in progress. Called once
     /// after each connection that started over Bluetooth, whether it got that far or not.
     fn close(&self);
+    /// What a phone does, to test against.
+    #[cfg(test)]
+    fn leaves_crypto_to_network(&self) -> bool {
+        false
+    }
 }
 
 /// What the other threads report to the connection.
@@ -60,8 +65,17 @@ pub(crate) enum Step {
     /// Our network is ready: offer it, one way at a time until one suits the other device.
     Offer(Vec<UpgradePath>),
     /// Connected over Wi-Fi.
-    Ready(Link),
+    Ready(Link, Crypto),
     Failed,
+}
+
+/// Whether the connection over Wi-Fi goes on being encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Crypto {
+    Kept,
+    /// Android's own Quick Share insists on this for a network it makes, and leaves the encryption
+    /// to the network, whose password came over the encrypted connection. We never offer it.
+    LeftToNetwork,
 }
 
 /// The change of network of one connection.
@@ -174,10 +188,14 @@ struct Work {
 
 impl Work {
     fn join(self, path: &UpgradePath) {
+        let crypto = if path.unencrypted == Some(true) { Crypto::LeftToNetwork } else { Crypto::Kept };
         let link = self.reach(path).and_then(|s| {
             let mut link = Link::tcp(s).ok()?;
             let hello = upgrade_frame(upgrade::CLIENT_INTRODUCTION, |u| {
-                u.introduction = Some(ClientIntroduction { endpoint_id: Some(self.sender_id.clone()) });
+                u.introduction = Some(ClientIntroduction {
+                    endpoint_id: Some(self.sender_id.clone()),
+                    unencrypted: Some(crypto == Crypto::LeftToNetwork),
+                });
             });
             write_frame(&mut link.write, &hello.encode_to_vec()).ok()?;
             if path.supports_ack == Some(true) {
@@ -187,7 +205,7 @@ impl Work {
             }
             Some(link)
         });
-        let _ = self.tx.send(link.map_or(Step::Failed, Step::Ready));
+        let _ = self.tx.send(link.map_or(Step::Failed, |l| Step::Ready(l, crypto)));
     }
 
     fn reach(&self, path: &UpgradePath) -> Option<TcpStream> {
@@ -218,6 +236,11 @@ impl Work {
     }
 
     fn host(self, direct: bool, hotspot: bool) {
+        #[cfg(not(test))]
+        let crypto = Crypto::Kept;
+        #[cfg(test)]
+        let crypto = if self.network.leaves_crypto_to_network() { Crypto::LeftToNetwork } else { Crypto::Kept };
+        let unencrypted = Some(crypto == Crypto::LeftToNetwork);
         let link = (|| {
             let net = self.network.create()?;
             let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
@@ -231,6 +254,7 @@ impl Work {
             if hotspot {
                 offers.push(UpgradePath {
                     medium: Some(medium::WIFI_HOTSPOT),
+                    unencrypted,
                     supports_ack: Some(true),
                     hotspot: Some(WifiHotspot {
                         ssid: ssid.clone(),
@@ -246,6 +270,7 @@ impl Work {
             if direct {
                 offers.push(UpgradePath {
                     medium: Some(medium::WIFI_DIRECT),
+                    unencrypted,
                     supports_ack: Some(true),
                     direct: Some(WifiDirect { ssid, password, port, frequency, gateway }),
                     ..Default::default()
@@ -265,7 +290,7 @@ impl Work {
             }
             None
         })();
-        let _ = self.tx.send(link.map_or(Step::Failed, Step::Ready));
+        let _ = self.tx.send(link.map_or(Step::Failed, |l| Step::Ready(l, crypto)));
     }
 
     /// Makes sure it's the device we are connected to. Its messages prove that later; this only

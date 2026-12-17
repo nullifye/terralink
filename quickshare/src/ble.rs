@@ -52,7 +52,8 @@ pub(crate) fn parse(data: &[u8]) -> Option<Seen> {
 }
 
 fn header(data: &[u8]) -> Option<Seen> {
-    let b: [u8; 17] = URL_SAFE_NO_PAD.decode(data).ok()?.try_into().ok()?;
+    // As text, or as it is.
+    let b: [u8; 17] = data.try_into().ok().or_else(|| URL_SAFE_NO_PAD.decode(data).ok()?.try_into().ok())?;
     let [head, rest @ ..] = b;
     let (filter, rest) = rest.split_first_chunk::<10>()?;
     let (hash, psm) = rest.split_first_chunk::<4>()?;
@@ -97,6 +98,8 @@ fn advertisement(data: &[u8]) -> Option<Seen> {
 pub struct BleAdvert {
     /// Service data for an ordinary announcement: only just fits.
     pub header: Vec<u8>,
+    /// The same 6 bytes shorter, which older devices may not read.
+    pub short_header: Vec<u8>,
     /// Service data for an extended one, and what those who ask through the channel get.
     pub full: Vec<u8>,
 }
@@ -126,7 +129,7 @@ impl BleAdvert {
         header.extend_from_slice(&FILTER);
         header.extend(Sha256::digest(&full).iter().take(4));
         header.extend_from_slice(&psm.to_be_bytes());
-        Ok(Self { header: URL_SAFE_NO_PAD.encode(header).into_bytes(), full })
+        Ok(Self { header: URL_SAFE_NO_PAD.encode(&header).into_bytes(), short_header: header, full })
     }
 }
 
