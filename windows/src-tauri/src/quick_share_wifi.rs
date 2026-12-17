@@ -22,16 +22,21 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::NetworkManagement::WiFi::{
-    dot11_BSS_type_infrastructure, wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
+    dot11_BSS_type_infrastructure, dot11_phy_type_ofdm, dot11_phy_type_vht, wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
     wlan_interface_state_connected, wlan_interface_state_disconnected, wlan_intf_opcode_current_connection,
-    WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
-    WlanQueryInterface, WlanScan, DOT11_SSID, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE,
-    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE,
+    WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetInterfaceCapability,
+    WlanGetNetworkBssList, WlanOpenHandle,
+    WlanQueryInterface, WlanScan, DOT11_SSID, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE,
+    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_CAPABILITY, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
 /// `Network` allows 20 seconds.
 const PATIENCE: Duration = Duration::from_secs(18);
+/// Where PCs can join a network in any country, in MHz. Not everywhere: 12 and 13 of the 2.4 GHz
+/// channels, and those that radar has priority on.
+const CHANNELS: [i32; 11] = [2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462];
+const CHANNELS_5_GHZ: [i32; 8] = [5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805];
 /// What Windows gives itself on a network it makes.
 const USUAL_GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
 
@@ -147,8 +152,16 @@ impl Wifi {
         }
         let inside = || addresses().into_iter().any(|a| a.ip.octets()[..3] == n.gateway.octets()[..3]);
         let mut tried: Option<Instant> = None;
+        let (at, mut state, mut heard) = (Instant::now(), None, Vec::new());
         while !inside() {
+            let (now, hears) = (wlan.state(), wlan.heard(&n.ssid));
+            if now != state || hears != heard {
+                (self.log)(format!("  after {:?}: {now:?}, heard it on {hears:?} MHz", at.elapsed()));
+                (state, heard) = (now, hears);
+            }
             if self.over() || Instant::now() > until {
+                // Or Windows goes on trying, in the way of the next one.
+                wlan.disconnect();
                 return Err(format!("not connected in time; Wi-Fi is {:?}", wlan.state()));
             }
             // Until Windows has heard the network, connecting fails at once.
@@ -208,6 +221,14 @@ impl Network for Wifi {
         }
     }
 
+    fn channels(&self) -> Vec<i32> {
+        let mut all = CHANNELS.to_vec();
+        if Wlan::open().map_or(true, |w| w.has_5_ghz()) {
+            all.extend(CHANNELS_5_GHZ);
+        }
+        all
+    }
+
     /// Phones reached no network that a PC made next to its own Wi-Fi. The other way works.
     fn prefers_joining(&self) -> bool {
         true
@@ -247,6 +268,12 @@ fn profile(n: &WifiNetwork) -> String {
 </security></MSM>
 </WLANProfile>"#
     )
+}
+
+fn name(ssid: &str) -> Option<DOT11_SSID> {
+    let mut s = DOT11_SSID { uSSIDLength: ssid.len() as u32, ucSSID: [0; 32] };
+    s.ucSSID.get_mut(..ssid.len())?.copy_from_slice(ssid.as_bytes());
+    Some(s)
 }
 
 /// The PC's first Wi-Fi adapter.
@@ -307,12 +334,42 @@ impl Wlan {
     }
 
     fn scan(&self, ssid: &str) {
-        let mut s = DOT11_SSID { uSSIDLength: 0, ucSSID: [0; 32] };
-        if ssid.len() <= s.ucSSID.len() {
-            s.uSSIDLength = ssid.len() as u32;
-            s.ucSSID[..ssid.len()].copy_from_slice(ssid.as_bytes());
+        if let Some(s) = name(ssid) {
             // SAFETY: `s` lives through the call.
             unsafe { WlanScan(self.handle, &self.id, Some(&s), None, None) };
+        }
+    }
+
+    /// Where Windows has heard this network lately, in MHz.
+    fn heard(&self, ssid: &str) -> Vec<u32> {
+        let Some(s) = name(ssid) else { return Vec::new() };
+        let mut list: *mut WLAN_BSS_LIST = std::ptr::null_mut();
+        // SAFETY: on success the list is valid, holds dwNumberOfItems items, and is freed once.
+        unsafe {
+            let infrastructure = dot11_BSS_type_infrastructure;
+            let r = WlanGetNetworkBssList(self.handle, &self.id, Some(&s), infrastructure, true, None, &mut list);
+            if r != 0 || list.is_null() {
+                return Vec::new();
+            }
+            let first = std::ptr::addr_of!((*list).wlanBssEntries) as *const WLAN_BSS_ENTRY;
+            let all = std::slice::from_raw_parts(first, (*list).dwNumberOfItems as usize);
+            let found = all.iter().map(|b| b.ulChCenterFrequency / 1000).collect();
+            WlanFreeMemory(list as *const c_void);
+            found
+        }
+    }
+
+    fn has_5_ghz(&self) -> bool {
+        let mut data: *mut WLAN_INTERFACE_CAPABILITY = std::ptr::null_mut();
+        // SAFETY: on success `data` is valid, and freed once.
+        unsafe {
+            if WlanGetInterfaceCapability(self.handle, &self.id, None, &mut data) != 0 || data.is_null() {
+                return true;
+            }
+            let kinds = (*data).dot11PhyTypes;
+            let n = (*data).dwNumberOfSupportedPhys as usize;
+            WlanFreeMemory(data as *const c_void);
+            kinds.iter().take(n).any(|k| [dot11_phy_type_ofdm, dot11_phy_type_vht].contains(k))
         }
     }
 

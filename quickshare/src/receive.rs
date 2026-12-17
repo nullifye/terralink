@@ -268,6 +268,7 @@ impl Session<'_> {
             self.debug(&format!("connection request from {info:?}"));
             let id = from.endpoint_id.unwrap_or_default();
             let wifi = from.medium_metadata.unwrap_or_default();
+            self.debug(&format!("its Wi-Fi: {wifi:?}"));
             let keys = ukey::server(&mut *link.read, &mut link.write, deadline)?;
             self.debug("keys exchanged");
             let own = &self.shared.profile;

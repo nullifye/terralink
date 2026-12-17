@@ -216,10 +216,25 @@ pub const DIRECT_WITH_PASSWORD: i32 = 1;
 pub struct MediumMetadata {
     #[prost(bool, optional, tag = "1")]
     pub supports_5_ghz: Option<bool>,
+    #[prost(message, optional, tag = "7")]
+    pub channels: Option<Channels>,
+    /// Where the device can join a Wi-Fi Direct group.
+    #[prost(message, optional, tag = "8")]
+    pub direct_channels: Option<Channels>,
+    /// Where it can join a hotspot.
+    #[prost(message, optional, tag = "11")]
+    pub hotspot_channels: Option<Channels>,
     #[prost(message, optional, tag = "12")]
     pub role: Option<MediumRole>,
     #[prost(int32, repeated, tag = "13")]
     pub direct_types: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Channels {
+    /// Frequencies in MHz.
+    #[prost(int32, repeated, tag = "1")]
+    pub channels: Vec<i32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

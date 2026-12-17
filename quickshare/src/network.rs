@@ -59,6 +59,10 @@ pub trait Network: Send + Sync {
     fn prefers_joining(&self) -> bool {
         false
     }
+    /// Where this device can join a network, as frequencies in MHz. Empty if unknown.
+    fn channels(&self) -> Vec<i32> {
+        Vec::new()
+    }
     /// What a phone does, to test against.
     #[cfg(test)]
     fn leaves_crypto_to_network(&self) -> bool {
@@ -238,8 +242,14 @@ impl Switch {
 /// What this device can do on Wi-Fi.
 pub(crate) fn metadata(network: &dyn Network) -> MediumMetadata {
     let hosts = Some(!network.prefers_joining());
+    let list = network.channels();
+    let fast = list.is_empty() || list.iter().any(|c| *c > 5000);
+    let channels = (!list.is_empty()).then_some(Channels { channels: list });
     MediumMetadata {
-        supports_5_ghz: Some(true),
+        supports_5_ghz: Some(fast),
+        channels: channels.clone(),
+        direct_channels: channels.clone(),
+        hotspot_channels: channels,
         role: Some(MediumRole {
             direct_owner: hosts,
             direct_client: Some(true),
