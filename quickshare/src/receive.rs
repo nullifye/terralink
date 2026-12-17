@@ -6,7 +6,7 @@ use crate::{
     endpoint::{EndpointInfo, Profile},
     error::{Error, Result},
     files::{clean_name, Sink, Storage},
-    network::{Network, BEARABLE, PATIENCE, SMALL},
+    network::{Network, BEARABLE, PATIENCE, REPLY, SMALL},
     proto::*,
     ukey,
     wire::{read_frame, Link, MAX_PLAIN_FRAME},
@@ -227,6 +227,7 @@ struct Peer {
     /// The kinds of network it can join.
     mediums: Vec<i32>,
     direct_types: Vec<i32>,
+    role: MediumRole,
 }
 
 struct Incoming {
@@ -266,10 +267,13 @@ impl Session<'_> {
             let info = from.endpoint_info.as_deref().and_then(EndpointInfo::parse);
             self.debug(&format!("connection request from {info:?}"));
             let id = from.endpoint_id.unwrap_or_default();
+            let wifi = from.medium_metadata.unwrap_or_default();
             let keys = ukey::server(&mut *link.read, &mut link.write, deadline)?;
             self.debug("keys exchanged");
-            let conn = Conn::start(link, &keys, self.shared.profile.os, id, self.ctl.clone(), deadline)?;
-            Ok((Peer { info, mediums: from.mediums, direct_types: from.medium_metadata.unwrap_or_default().direct_types }, keys.pin(), conn))
+            let own = &self.shared.profile;
+            let conn = Conn::start(link, &keys, own.os, id, own.endpoint_id_str(), self.ctl.clone(), deadline)?;
+            let role = wifi.role.unwrap_or_default();
+            Ok((Peer { info, mediums: from.mediums, direct_types: wifi.direct_types, role }, keys.pin(), conn))
         })();
         let (peer, pin, mut conn) = setup.inspect_err(|_| close())?;
         let result = self.transfer(&mut conn, peer, pin, deadline);
@@ -338,7 +342,11 @@ impl Session<'_> {
         let mut meter = Meter::new(total);
         let mut patience = (total > BEARABLE && conn.is_slow()).then(|| Instant::now() + PATIENCE);
         if total > SMALL && conn.is_slow() {
-            conn.offer_network(total, &from.mediums, &from.direct_types);
+            self.debug(&format!("the other device can join {:?} and make {:?}", from.mediums, from.role));
+            if conn.find_network(total, &from.mediums, &from.direct_types, &from.role)? {
+                self.debug("asked it to make a network");
+                patience = patience.map(|p| p + REPLY);
+            }
         }
         while !files.is_empty() {
             if patience.is_some() && !conn.is_slow() {

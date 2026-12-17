@@ -224,8 +224,12 @@ pub struct MediumMetadata {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct MediumRole {
+    #[prost(bool, optional, tag = "1")]
+    pub direct_owner: Option<bool>,
     #[prost(bool, optional, tag = "2")]
     pub direct_client: Option<bool>,
+    #[prost(bool, optional, tag = "3")]
+    pub hotspot_host: Option<bool>,
     #[prost(bool, optional, tag = "4")]
     pub hotspot_client: Option<bool>,
 }
@@ -338,6 +342,8 @@ pub mod upgrade {
     pub const CLIENT_INTRODUCTION: i32 = 4;
     pub const FAILURE: i32 = 5;
     pub const CLIENT_INTRODUCTION_ACK: i32 = 6;
+    /// Asks the sending device to make the network, which the receiving one usually does.
+    pub const PATH_REQUEST: i32 = 7;
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -368,6 +374,18 @@ pub struct UpgradePath {
     pub unencrypted: Option<bool>,
     #[prost(bool, optional, tag = "9")]
     pub supports_ack: Option<bool>,
+    /// Accompanies `PATH_REQUEST`.
+    #[prost(message, optional, tag = "10")]
+    pub request: Option<PathRequest>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PathRequest {
+    /// What the receiving device can join.
+    #[prost(int32, repeated, tag = "1")]
+    pub mediums: Vec<i32>,
+    #[prost(message, optional, tag = "2")]
+    pub metadata: Option<MediumMetadata>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

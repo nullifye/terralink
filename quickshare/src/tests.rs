@@ -834,6 +834,8 @@ mod bluetooth {
     #[derive(Default)]
     struct Air {
         no_create: bool,
+        /// As a PC.
+        joins: bool,
         /// How many times joining fails.
         fails: Mutex<usize>,
         /// The network breaks as soon as it is in use.
@@ -877,6 +879,10 @@ mod bluetooth {
             self.closed.fetch_add(1, SeqCst);
         }
 
+        fn prefers_joining(&self) -> bool {
+            self.joins
+        }
+
         fn leaves_crypto_to_network(&self) -> bool {
             self.plain
         }
@@ -917,7 +923,10 @@ mod bluetooth {
         dir: TempDir,
         rx: mpsc::Receiver<Event>,
         tx: mpsc::Receiver<Event>,
+        /// Of the receiving device.
         air: Arc<Air>,
+        /// Of the sending one, which can be the same.
+        from: Arc<Air>,
         _r: Receiver,
     }
 
@@ -926,27 +935,34 @@ mod bluetooth {
         send_through(pair(), air, file)
     }
 
-    fn send_through((here, there): (Link, Link), air: Air, file: OutFile) -> Sent {
-        let (dir, air) = (TempDir::new(), Arc::new(air));
+    fn send_through(links: (Link, Link), air: Air, file: OutFile) -> Sent {
+        let air = Arc::new(air);
+        send_between(links, air.clone(), air, file)
+    }
+
+    fn send_between((here, there): (Link, Link), from: Arc<Air>, air: Arc<Air>, file: OutFile) -> Sent {
+        let dir = TempDir::new();
         let (r, _, rx) = receiver(&dir);
         r.bluetooth_advert(77).unwrap();
         r.accept_bluetooth(there, air.clone());
         let (ev, tx) = chan();
-        let net = air.clone();
+        let net = from.clone();
         let open = move || ble::connect(here, net);
         crate::send::send_over(1, open, profile("Sender"), vec![file], None, ev).unwrap();
         until(&rx, is_request);
         r.answer(1, true);
-        Sent { dir, rx, tx, air, _r: r }
+        Sent { dir, rx, tx, air, from, _r: r }
     }
 
     impl Sent {
         fn closed(&self) -> bool {
             let until = Instant::now() + Duration::from_secs(5);
-            while self.air.closed.load(SeqCst) < 2 && Instant::now() < until {
+            let each = if Arc::ptr_eq(&self.air, &self.from) { 2 } else { 1 };
+            let closed = || [&self.air, &self.from].iter().all(|a| a.closed.load(SeqCst) >= each);
+            while !closed() && Instant::now() < until {
                 thread::sleep(Duration::from_millis(10));
             }
-            self.air.closed.load(SeqCst) >= 2
+            closed()
         }
     }
 
@@ -1108,6 +1124,47 @@ mod bluetooth {
         }
     }
 
+    /// How often each side joined the other's network: the sending one, then the receiving one.
+    fn joins(s: &Sent) -> (usize, usize) {
+        (s.from.joined.lock().unwrap().len(), s.air.joined.lock().unwrap().len())
+    }
+
+    #[test]
+    fn the_sending_device_can_make_the_network() {
+        for plain in [false, true] {
+            let data: Vec<u8> = (0..20_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
+            let phone = Arc::new(Air { plain, ..Air::default() });
+            let pc = Arc::new(Air { joins: true, no_create: true, ..Air::default() });
+            let s = send_between(pair(), phone, pc, out("a.bin", data.clone()));
+            assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+            assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+            assert_eq!(joins(&s), (0, 1));
+            assert!(s.closed());
+        }
+    }
+
+    #[test]
+    fn the_receiving_device_makes_the_network_if_the_other_cannot() {
+        // The phone finds out that it can't, or the other device is a PC too and never could.
+        for from in [Air { no_create: true, ..Air::default() }, Air { joins: true, ..Air::default() }] {
+            let data: Vec<u8> = (0..5_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
+            let pc = Arc::new(Air { joins: true, ..Air::default() });
+            let s = send_between(pair(), Arc::new(from), pc, out("a.bin", data.clone()));
+            assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+            assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+            assert_eq!(joins(&s), (1, 0));
+            assert!(s.closed());
+        }
+    }
+
+    #[test]
+    fn a_receiving_device_tries_both_kinds_of_network() {
+        let pc = Arc::new(Air { joins: true, fails: 1.into(), ..Air::default() });
+        let s = send_between(pair(), Arc::default(), pc, out("a.bin", vec![7; 5_000_000]));
+        assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+        assert_eq!(joins(&s), (0, 2));
+    }
+
     #[test]
     fn without_a_network_big_files_fail_clearly() {
         for air in [Air { no_create: true, ..Air::default() }, Air { fails: 9.into(), ..Air::default() }] {
@@ -1164,9 +1221,9 @@ mod bluetooth {
         let done = Arc::new(std::sync::Barrier::new(2));
         let run = move |link: Link, server: bool, done: &std::sync::Barrier| {
             let k = keys([1; 32], [2; 32], server);
-            let mut c = Conn::start(link, &k, Os::Android, "ABCD".into(), Arc::default(), deadline).unwrap();
+            let mut c = Conn::start(link, &k, Os::Android, "ABCD".into(), "ABCD".into(), Arc::default(), deadline).unwrap();
             if server {
-                c.offer_network(u64::MAX, &[medium::WIFI_HOTSPOT], &[]);
+                c.find_network(u64::MAX, &[medium::WIFI_HOTSPOT], &[], &Default::default()).unwrap();
             }
             const N: i64 = 3000;
             let (mut sent, mut got, mut sent_slow, mut got_slow) = (0, 0, 0, 0);

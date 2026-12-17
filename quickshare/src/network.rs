@@ -28,6 +28,8 @@ const SHORT_PATIENCE: Duration = Duration::from_secs(12);
 /// How long the devices get to find a network once the files are accepted.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How long the sending device gets to offer a network after being asked for one.
+pub(crate) const REPLY: Duration = Duration::from_secs(10);
 const HELLO: Duration = Duration::from_secs(5);
 
 /// A temporary Wi-Fi network that one of the two devices makes.
@@ -53,6 +55,10 @@ pub trait Network: Send + Sync {
     /// Removes or leaves the network, and ends a `create` or `join` in progress. Called once
     /// after each connection that started over Bluetooth, whether it got that far or not.
     fn close(&self);
+    /// Whether the other device should make the network, if it can. Then this one joins.
+    fn prefers_joining(&self) -> bool {
+        false
+    }
     /// What a phone does, to test against.
     #[cfg(test)]
     fn leaves_crypto_to_network(&self) -> bool {
@@ -83,6 +89,12 @@ pub(crate) struct Switch {
     network: Arc<dyn Network>,
     /// The id the sending device gave itself.
     sender_id: String,
+    /// The id of this device.
+    own_id: String,
+    /// When this device, receiving, asked the sending one to make the network.
+    pub asked: Option<Instant>,
+    /// What to offer if nothing comes of that: kinds of network, and of Wi-Fi Direct.
+    instead: (Vec<i32>, Vec<i32>),
     /// Whether this device is the sending one.
     sending: bool,
     over: Arc<AtomicBool>,
@@ -94,7 +106,7 @@ pub(crate) struct Switch {
     pub done: bool,
     /// The files are small enough to go on without a network.
     pub optional: bool,
-    /// The offer being tried.
+    /// The offer or request being tried, to answer if it fails.
     pub trying: Option<UpgradePath>,
 }
 
@@ -116,11 +128,14 @@ pub(crate) fn mediums(total: u64, gatt: bool) -> Vec<i32> {
 }
 
 impl Switch {
-    pub fn new(network: Arc<dyn Network>, sender_id: String, sending: bool) -> Self {
+    pub fn new(network: Arc<dyn Network>, sender_id: String, own_id: String, sending: bool) -> Self {
         let (tx, steps) = channel();
         Self {
             network,
             sender_id,
+            own_id,
+            asked: None,
+            instead: Default::default(),
             sending,
             over: Arc::default(),
             tx,
@@ -136,7 +151,9 @@ impl Switch {
     fn spawn(&mut self, work: impl FnOnce(Work) + Send + 'static) {
         let w = Work {
             network: self.network.clone(),
-            sender_id: self.sender_id.clone(),
+            // Who may come is known only for a sending device. The password keeps others out.
+            expected: (!self.sending).then(|| self.sender_id.clone()),
+            own_id: self.own_id.clone(),
             over: self.over.clone(),
             tx: self.tx.clone(),
         };
@@ -160,10 +177,49 @@ impl Switch {
 
     /// The other device offered a network.
     pub fn offered(&mut self, path: UpgradePath) {
-        if self.sending && !self.working && !self.done {
+        if (self.sending || self.asked.is_some()) && !self.working && !self.done {
             self.trying = Some(path.clone());
             self.spawn(move |w| w.join(&path));
         }
+    }
+
+    /// Receiving: the request to the sending device, if that should make the network.
+    pub fn ask(&mut self, mediums: &[i32], direct_types: &[i32], role: &MediumRole) -> Option<UpgradePath> {
+        let can = |m: i32, role: Option<bool>| mediums.contains(&m) && role == Some(true);
+        let mut wanted = Vec::new();
+        if can(medium::WIFI_DIRECT, role.direct_owner) {
+            wanted.push(medium::WIFI_DIRECT);
+        }
+        if can(medium::WIFI_HOTSPOT, role.hotspot_host) {
+            wanted.push(medium::WIFI_HOTSPOT);
+        }
+        let first = wanted.first().copied().filter(|_| self.network.prefers_joining())?;
+        self.asked = Some(Instant::now());
+        self.instead = (mediums.to_vec(), direct_types.to_vec());
+        Some(UpgradePath {
+            medium: Some(first),
+            request: Some(PathRequest { mediums: wanted, metadata: Some(metadata(&*self.network)) }),
+            ..Default::default()
+        })
+    }
+
+    /// Receiving: the sending device makes no network, so this one does.
+    pub fn offer_instead(&mut self) {
+        if self.asked.take().is_some() {
+            let (mediums, direct_types) = std::mem::take(&mut self.instead);
+            self.offer(&mediums, &direct_types);
+        }
+    }
+
+    /// Sending: makes the network that the receiving device asked for. False if it can't.
+    pub fn asked_for(&mut self, medium: Option<i32>, request: PathRequest) -> bool {
+        let can = self.sending && !self.working && !self.done && !self.network.prefers_joining();
+        if can {
+            // If it comes to nothing, the other device is told, and makes one itself.
+            self.trying = Some(UpgradePath { medium, ..Default::default() });
+            self.offer(&request.mediums, &request.metadata.unwrap_or_default().direct_types);
+        }
+        can
     }
 
     /// Makes a network for the other device, which can join these.
@@ -179,9 +235,25 @@ impl Switch {
     }
 }
 
+/// What this device can do on Wi-Fi.
+pub(crate) fn metadata(network: &dyn Network) -> MediumMetadata {
+    let hosts = Some(!network.prefers_joining());
+    MediumMetadata {
+        supports_5_ghz: Some(true),
+        role: Some(MediumRole {
+            direct_owner: hosts,
+            direct_client: Some(true),
+            hotspot_host: hosts,
+            hotspot_client: Some(true),
+        }),
+        direct_types: vec![DIRECT_WITH_PASSWORD],
+    }
+}
+
 struct Work {
     network: Arc<dyn Network>,
-    sender_id: String,
+    own_id: String,
+    expected: Option<String>,
     over: Arc<AtomicBool>,
     tx: Sender<Step>,
 }
@@ -193,7 +265,7 @@ impl Work {
             let mut link = Link::tcp(s).ok()?;
             let hello = upgrade_frame(upgrade::CLIENT_INTRODUCTION, |u| {
                 u.introduction = Some(ClientIntroduction {
-                    endpoint_id: Some(self.sender_id.clone()),
+                    endpoint_id: Some(self.own_id.clone()),
                     unencrypted: Some(crypto == Crypto::LeftToNetwork),
                 });
             });
@@ -300,7 +372,7 @@ impl Work {
         let hello = read_frame(&mut *link.read, MAX_PLAIN_FRAME, Instant::now() + HELLO).ok()?;
         let hello = OfflineFrame::decode(hello).ok()?.upgrade()?;
         let from = hello.introduction.and_then(|i| i.endpoint_id)?;
-        if hello.event != Some(upgrade::CLIENT_INTRODUCTION) || from != self.sender_id {
+        if hello.event != Some(upgrade::CLIENT_INTRODUCTION) || self.expected.as_ref().is_some_and(|e| *e != from) {
             return None;
         }
         let ack = upgrade_frame(upgrade::CLIENT_INTRODUCTION_ACK, |u| u.ack = Some(Empty {}));

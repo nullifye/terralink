@@ -71,7 +71,7 @@ mod trial {
     }
 
     pub fn main() {
-        log("Quick Share trial 5".into());
+        log("Quick Share trial 6".into());
         std::panic::set_hook(Box::new(|p| log(format!("CRASH: {p}"))));
         loop {
             println!("\n 1  Look for phones\n 2  Send a small file (100 KB, Bluetooth only)\n 3  Send a large file (200 MB, moves to Wi-Fi)\n 4  Receive\n 5  Close");
@@ -155,6 +155,9 @@ mod trial {
                 Event::Request { device, code, files, total, .. } => {
                     coded = true;
                     log(format!("request from {device:?}, code {code}, {} file(s), {total} bytes", files.len()));
+                    if total > 128 << 10 {
+                        println!("The PC will leave its Wi-Fi for this, so its internet stops until the files are here.");
+                    }
                     let yes = ask("Does the phone show the same code, and do you accept? (y/n)") == "y";
                     hub.answer(id, yes);
                 }

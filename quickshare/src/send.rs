@@ -5,7 +5,7 @@ use crate::{
     endpoint::{random_id, Profile},
     error::{Error, Result},
     files::clean_name,
-    network::{mediums, SMALL},
+    network::{mediums, metadata, SMALL},
     proto::*,
     qr::QrKey,
     ukey,
@@ -129,11 +129,7 @@ fn run(
     let close = link.close.clone();
     let total = files.iter().map(|f| f.size).fold(0, u64::saturating_add);
     let mediums = if link.bluetooth.is_some() { mediums(total, link.gatt) } else { vec![medium::WIFI_LAN] };
-    let metadata = link.bluetooth.as_ref().map(|_| MediumMetadata {
-        supports_5_ghz: Some(true),
-        role: Some(MediumRole { direct_client: Some(true), hotspot_client: Some(true) }),
-        direct_types: vec![DIRECT_WITH_PASSWORD],
-    });
+    let metadata = link.bluetooth.as_ref().map(|n| metadata(&**n));
     let setup = (|| -> Result<_> {
         let request = OfflineFrame::with(frame::CONNECTION_REQUEST, |v| {
             v.connection_request = Some(ConnectionRequest {
@@ -148,7 +144,7 @@ fn run(
         });
         write_frame(&mut link.write, &request.encode_to_vec())?;
         let keys = ukey::client(&mut *link.read, &mut link.write, deadline)?;
-        let conn = Conn::start(link, &keys, profile.os, profile.endpoint_id_str(), ctl.clone(), deadline)?;
+        let conn = Conn::start(link, &keys, profile.os, profile.endpoint_id_str(), profile.endpoint_id_str(), ctl.clone(), deadline)?;
         Ok((keys, conn))
     })();
     let (keys, mut conn) = setup.inspect_err(|_| close())?;

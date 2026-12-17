@@ -5,7 +5,7 @@
 use crate::{
     endpoint::{random, random_id, Os},
     error::{Error, Result},
-    network::{upgrade_frame, Crypto, Step, Switch, BEARABLE, PATIENCE},
+    network::{upgrade_frame, Crypto, Step, Switch, BEARABLE, PATIENCE, REPLY},
     proto::*,
     secure::{Keys, Sealer},
     wire::{read_frame, write_frame, Closer, Link, LinkRead, MAX_FRAME, MAX_PLAIN_FRAME},
@@ -93,12 +93,13 @@ pub(crate) struct Conn {
 
 impl Conn {
     /// Both sides accept the connection, still unencrypted, and encryption starts.
-    /// `sender_id` is the sending device's endpoint id.
+    /// `sender_id` is the sending device's endpoint id, `own_id` this one's.
     pub fn start(
         mut link: Link,
         keys: &Keys,
         os: Os,
         sender_id: String,
+        own_id: String,
         ctl: Arc<Control>,
         deadline: Instant,
     ) -> Result<Self> {
@@ -124,13 +125,13 @@ impl Conn {
                 _ => return Err(Error::Protocol("expected a connection response")),
             }
         }
-        Self::encrypted(link, keys, sender_id, ctl)
+        Self::encrypted(link, keys, [sender_id, own_id], ctl)
     }
 
-    fn encrypted(link: Link, keys: &Keys, sender_id: String, ctl: Arc<Control>) -> Result<Self> {
+    fn encrypted(link: Link, keys: &Keys, [sender_id, own_id]: [String; 2], ctl: Arc<Control>) -> Result<Self> {
         let (seal, mut open) = keys.split()?;
         let Link { mut read, mut write, close: old, bluetooth, .. } = link;
-        let switch = bluetooth.map(|n| Switch::new(n, sender_id, !keys.server));
+        let switch = bluetooth.map(|n| Switch::new(n, sender_id, own_id, !keys.server));
         let closers = Arc::new(Mutex::new(vec![old.clone()]));
         let all = closers.clone();
         let close: Closer = Arc::new(move || {
@@ -163,7 +164,7 @@ impl Conn {
             })
             .map_err(|_| Error::Internal)?;
 
-        let (out, out_rx) = sync_channel::<Out>(QUEUE);
+        let (out, out_rx) = sync_channel::<Out>(QUEUE + 1);
         let on_error = close.clone();
         let waiting = Arc::new(AtomicUsize::new(0));
         let written = waiting.clone();
@@ -218,7 +219,11 @@ impl Conn {
 
     /// Queues one frame, waiting while the network catches up.
     pub fn send(&mut self, f: &OfflineFrame) -> Result<()> {
+        // First, because a frame that has its number must go out, even if this is cancelled.
+        self.wait_for_room()?;
         let data = self.encode(f)?;
+        // Before sending, or the writer could subtract first.
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         self.queue(Out::Frame(data))
     }
 
@@ -229,28 +234,29 @@ impl Conn {
         }
     }
 
-    fn queue(&mut self, mut data: Out) -> Result<()> {
-        let counts = matches!(data, Out::Frame(_));
+    fn wait_for_room(&mut self) -> Result<()> {
         let most = if self.is_slow() { QUEUE_SLOW } else { QUEUE };
         loop {
             if self.writer.as_ref().is_none_or(JoinHandle::is_finished) {
                 return Err(self.why_lost());
             }
             if self.waiting.load(Ordering::Relaxed) < most {
-                // Before sending, or the writer could subtract first.
-                self.waiting.fetch_add(usize::from(counts), Ordering::Relaxed);
-                match self.out.as_ref().ok_or(Error::Lost)?.try_send(data) {
-                    Ok(()) => return Ok(()),
-                    Err(TrySendError::Full(back)) => data = back,
-                    Err(TrySendError::Disconnected(_)) => return Err(self.why_lost()),
-                }
-                self.waiting.fetch_sub(usize::from(counts), Ordering::Relaxed);
+                return Ok(());
             }
             if self.ctl.cancelled() {
                 return Err(Error::Cancelled);
             }
             // The queue holds far more than 2 ms of data, so this never leaves the network idle.
             thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// There is room: for the frames, as counted, and for the one change of network.
+    fn queue(&mut self, data: Out) -> Result<()> {
+        match self.out.as_ref().ok_or(Error::Lost)?.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(Error::Internal),
+            Err(TrySendError::Disconnected(_)) => Err(self.why_lost()),
         }
     }
 
@@ -318,6 +324,11 @@ impl Conn {
             if let Some(step) = self.switch.as_mut().and_then(|s| s.steps.try_recv().ok()) {
                 self.step(step)?;
             }
+            if let Some(s) = &mut self.switch {
+                if !s.working && !s.done && s.asked.is_some_and(|t| t.elapsed() > REPLY) {
+                    s.offer_instead();
+                }
+            }
         }
         let m = self.receive(wait)?;
         self.pending.extend(m);
@@ -369,12 +380,26 @@ impl Conn {
         self.switch.as_ref().is_some_and(|s| !s.done)
     }
 
-    /// Receiving: makes a network and offers it. `mediums` and `direct_types` are what the other
-    /// device can join.
-    pub fn offer_network(&mut self, total: u64, mediums: &[i32], direct_types: &[i32]) {
-        if let Some(s) = &mut self.switch {
-            s.optional = total <= BEARABLE;
-            s.offer(mediums, direct_types);
+    /// Receiving: makes a network and offers it, or asks the other device for one. `mediums` and
+    /// `direct_types` are what that can join, and `role` what it can make. True if it was asked.
+    pub fn find_network(
+        &mut self,
+        total: u64,
+        mediums: &[i32],
+        direct_types: &[i32],
+        role: &MediumRole,
+    ) -> Result<bool> {
+        let Some(s) = &mut self.switch else { return Ok(false) };
+        s.optional = total <= BEARABLE;
+        match s.ask(mediums, direct_types, role) {
+            Some(path) => {
+                self.send(&upgrade_frame(upgrade::PATH_REQUEST, |u| u.path = Some(path)))?;
+                Ok(true)
+            }
+            None => {
+                s.offer(mediums, direct_types);
+                Ok(false)
+            }
         }
     }
 
@@ -399,6 +424,19 @@ impl Conn {
         match u.event {
             // Too late once everything is sent: the files are there already.
             Some(upgrade::PATH_AVAILABLE) if self.out.is_some() => s.offered(u.path.unwrap_or_default()),
+            Some(upgrade::PATH_REQUEST) if self.out.is_some() => {
+                let path = u.path.unwrap_or_default();
+                if !s.asked_for(path.medium, path.request.unwrap_or_default()) {
+                    self.send(&upgrade_frame(upgrade::FAILURE, |u| {
+                        u.path = Some(UpgradePath { medium: path.medium, ..Default::default() });
+                    }))?;
+                }
+            }
+            Some(upgrade::FAILURE) if s.asked.is_some() => {
+                if !s.working && !s.done {
+                    s.offer_instead();
+                }
+            }
             Some(upgrade::FAILURE) if s.working => match s.offers.pop() {
                 Some(next) => self.send(&upgrade_frame(upgrade::PATH_AVAILABLE, |u| u.path = Some(next)))?,
                 None if s.optional => s.working = false,
@@ -424,6 +462,8 @@ impl Conn {
             Step::Ready(link, crypto) => self.move_to(link, crypto),
             Step::Failed => {
                 s.working = false;
+                // The other device gets as long again for its next offer.
+                s.asked = s.asked.map(|_| Instant::now());
                 match s.trying.take() {
                     // The other device may have another way.
                     Some(path) => self.send(&upgrade_frame(upgrade::FAILURE, |u| {

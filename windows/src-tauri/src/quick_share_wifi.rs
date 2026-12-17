@@ -81,11 +81,15 @@ impl Wifi {
                 move |_, args| {
                     let Some(args) = args.as_ref() else { return Ok(()) };
                     let request = args.GetConnectionRequest()?;
+                    log("a device wants to join the network".into());
                     let keep = keep.clone();
                     thread::spawn(move || {
                         let accept = || WiFiDirectDevice::FromIdAsync(&request.DeviceInformation()?.Id()?)?.get();
                         match accept() {
-                            Ok(d) => lock(&keep).push(d),
+                            Ok(d) => {
+                                log("took the device into the network".into());
+                                lock(&keep).push(d)
+                            }
                             Err(e) => log(format!("taking a device into the network failed: {e}")),
                         }
                     });
@@ -202,6 +206,11 @@ impl Network for Wifi {
                 None
             }
         }
+    }
+
+    /// Phones reached no network that a PC made next to its own Wi-Fi. The other way works.
+    fn prefers_joining(&self) -> bool {
+        true
     }
 
     fn close(&self) {
