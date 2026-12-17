@@ -1,0 +1,29 @@
+# Builds the Windows Quick Share trial. Only on its own branch, and never released.
+name: Windows trial
+
+on:
+  push:
+    branches: [windows-no-wifi]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: windows/trial
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+        env:
+          # No Visual C++ files needed on the PC.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quickshare-trial
+          path: windows/trial/target/release/quickshare-trial.exe
+          if-no-files-found: error

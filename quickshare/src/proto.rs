@@ -204,6 +204,7 @@ impl OfflineFrame {
 
 pub mod medium {
     pub const WIFI_HOTSPOT: i32 = 3;
+    pub const BLE: i32 = 4;
     pub const WIFI_LAN: i32 = 5;
     pub const WIFI_DIRECT: i32 = 8;
     pub const BLE_L2CAP: i32 = 10;

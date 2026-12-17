@@ -41,6 +41,7 @@ const SETUP: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Seen {
     /// Too little room for the name: `fetch` it through this channel. `version` changes with it.
+    /// `psm` is 0 if the device has no L2CAP channel.
     Ask { psm: u16, version: u32 },
     Device { endpoint_id: String, info: EndpointInfo, psm: Option<u16> },
 }
@@ -57,7 +58,7 @@ fn header(data: &[u8]) -> Option<Seen> {
     let (hash, psm) = rest.split_first_chunk::<4>()?;
     let psm = u16::from_be_bytes(psm.try_into().ok()?);
     let ours = filter.iter().zip(FILTER).all(|(a, b)| a & b == b);
-    (head >> 5 == 2 && head & 0xF != 0 && ours && psm != 0)
+    (head >> 5 == 2 && head & 0xF != 0 && ours)
         .then(|| Seen::Ask { psm, version: u32::from_be_bytes(*hash) })
 }
 
@@ -101,6 +102,7 @@ pub struct BleAdvert {
 }
 
 impl BleAdvert {
+    /// `psm` is 0 without an L2CAP channel.
     pub(crate) fn new(endpoint_id: &[u8; 4], endpoint_info: &[u8], psm: u16) -> Result<Self> {
         let mut inner = vec![INNER];
         inner.extend_from_slice(&SERVICE_ID);
@@ -115,8 +117,10 @@ impl BleAdvert {
         full.extend_from_slice(&u32::try_from(inner.len()).map_err(|_| Error::Internal)?.to_be_bytes());
         full.extend_from_slice(&inner);
         full.extend_from_slice(&random::<2>()?);
-        full.push(HAS_PSM);
-        full.extend_from_slice(&psm.to_be_bytes());
+        if psm != 0 {
+            full.push(HAS_PSM);
+            full.extend_from_slice(&psm.to_be_bytes());
+        }
 
         let mut header = vec![HEADER];
         header.extend_from_slice(&FILTER);
@@ -185,12 +189,14 @@ pub(crate) fn fetch(link: Link) -> Result<Seen> {
 
 /// Starts a connection through a channel that this device opened.
 pub(crate) fn connect(link: Link, network: Arc<dyn Network>) -> Result<Link> {
-    let deadline = Instant::now() + SETUP;
+    let (deadline, gatt) = (Instant::now() + SETUP, link.gatt);
     wrap(link, network, |read, write| {
-        write_packet(write, &[&[command::REQUEST_CONNECTION]])?;
-        match read_packet(read, MAX_ADVERT, deadline)?.as_slice() {
-            [command::CONNECTION_READY, ..] => {}
-            _ => return Err(Error::Unreachable),
+        if !gatt {
+            write_packet(write, &[&[command::REQUEST_CONNECTION]])?;
+            match read_packet(read, MAX_ADVERT, deadline)?.as_slice() {
+                [command::CONNECTION_READY, ..] => {}
+                _ => return Err(Error::Unreachable),
+            }
         }
         write_control(
             write,
@@ -206,6 +212,9 @@ pub(crate) fn connect(link: Link, network: Arc<dyn Network>) -> Result<Link> {
 
 /// Serves a channel that another device opened, until it wants to connect.
 pub(crate) fn serve(link: Link, network: Arc<dyn Network>, full: &[u8]) -> Result<Link> {
+    if link.gatt {
+        return wrap(link, network, |_, _| Ok(()));
+    }
     let deadline = Instant::now() + SETUP;
     wrap(link, network, |read, write| loop {
         match read_packet(read, MAX_ADVERT, deadline)?.as_slice() {
@@ -229,12 +238,12 @@ fn wrap(
     network: Arc<dyn Network>,
     setup: impl FnOnce(&mut dyn LinkRead, &Writer) -> Result<()>,
 ) -> Result<Link> {
-    let Link { mut read, write, close, .. } = link;
+    let Link { mut read, write, close, gatt, .. } = link;
     let write: Writer = Arc::new(Mutex::new(write));
     setup(&mut *read, &write).inspect_err(|_| close())?;
     let reader = PacketReader { read, write: write.clone(), packet: Vec::new(), at: 0, timeout: SETUP };
     let writer = PacketWriter { write, frame: Vec::new() };
-    Ok(Link { read: Box::new(reader), write: Box::new(writer), close, bluetooth: Some(network) })
+    Ok(Link { read: Box::new(reader), write: Box::new(writer), close, bluetooth: Some(network), gatt })
 }
 
 struct PacketReader {

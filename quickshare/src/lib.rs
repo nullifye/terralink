@@ -10,6 +10,7 @@ mod conn;
 mod endpoint;
 mod error;
 mod files;
+mod gatt;
 mod hub;
 #[cfg(feature = "mdns")]
 mod mdns;
@@ -25,6 +26,7 @@ mod wire;
 pub use ble::{BleAdvert, BLE_SERVICE};
 pub use endpoint::{clean_label, endpoint_id_of, DeviceType, EndpointInfo, Os, Profile, SERVICE_TYPE, TXT_KEY};
 pub use error::{Error, Result};
+pub use gatt::{Gatt, SendPacket, GATT_ADVERT, GATT_INDICATE, GATT_WRITE};
 pub use files::{clean_name, Folder, Sink, Storage};
 pub use hub::{is_sending, Announcement, ByBluetooth, Hub, Nearby, NearbyBluetooth};
 #[cfg(feature = "mdns")]

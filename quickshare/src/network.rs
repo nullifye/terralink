@@ -93,8 +93,8 @@ impl Drop for Switch {
 
 /// What the sending device can join. Not the Wi-Fi it may be on already: if the devices could reach
 /// each other there, they would have met there.
-pub(crate) fn mediums(total: u64) -> Vec<i32> {
-    let mut m = vec![medium::BLE_L2CAP];
+pub(crate) fn mediums(total: u64, gatt: bool) -> Vec<i32> {
+    let mut m = vec![if gatt { medium::BLE } else { medium::BLE_L2CAP }];
     if total > SMALL {
         m.extend([medium::WIFI_DIRECT, medium::WIFI_HOTSPOT]);
     }

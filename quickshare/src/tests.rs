@@ -284,7 +284,7 @@ fn declining_writes_nothing() {
 
 /// Endless data, so a transfer is certain to be running when it is cancelled.
 fn endless() -> OutFile {
-    OutFile { name: "big".into(), mime: String::new(), size: MAX_FILE_BYTES, data: Box::new(io::repeat(5)) }
+    OutFile { name: "big".into(), mime: String::new(), size: 2 << 30, data: Box::new(io::repeat(5)) }
 }
 
 #[test]
@@ -810,7 +810,10 @@ fn reads_real_bluetooth_announcements() {
     assert_eq!(a.header.len(), 23);
     assert!(matches!(ble::parse(&a.header), Some(ble::Seen::Ask { psm: 0x1234, .. })));
     let Some(ble::Seen::Device { endpoint_id, info, psm }) = ble::parse(&a.full) else { panic!() };
-    assert_eq!((endpoint_id, info.name.unwrap(), psm), (p.endpoint_id_str(), p.name, Some(0x1234)));
+    assert_eq!((endpoint_id, info.name.unwrap(), psm), (p.endpoint_id_str(), p.name.clone(), Some(0x1234)));
+    let a = BleAdvert::new(&p.endpoint_id, &p.endpoint_info().unwrap(), 0).unwrap();
+    assert!(matches!(ble::parse(&a.header), Some(ble::Seen::Ask { psm: 0, .. })));
+    assert!(matches!(ble::parse(&a.full), Some(ble::Seen::Device { psm: None, .. })));
 }
 
 #[cfg(unix)]
@@ -891,13 +894,13 @@ mod bluetooth {
         let (a, b) = UnixStream::pair().unwrap();
         let over = Arc::new(AtomicBool::new(false));
         let end = |s| {
-            let Link { read, write, close, bluetooth } = Link::channel(s).unwrap();
+            let Link { read, write, close, bluetooth, gatt } = Link::channel(s).unwrap();
             let (write, over) = (Box::new(UntilHangUp(write, over.clone())), over.clone());
             let close = Arc::new(move || {
                 over.store(true, SeqCst);
                 close();
             });
-            Link { read, write, close, bluetooth }
+            Link { read, write, close, bluetooth, gatt }
         };
         (end(a), end(b))
     }
@@ -912,10 +915,13 @@ mod bluetooth {
 
     /// Sends one file from a device that is only connected by Bluetooth, up to the yes.
     fn send_one(air: Air, file: OutFile) -> Sent {
+        send_through(pair(), air, file)
+    }
+
+    fn send_through((here, there): (Link, Link), air: Air, file: OutFile) -> Sent {
         let (dir, air) = (TempDir::new(), Arc::new(air));
         let (r, _, rx) = receiver(&dir);
         r.bluetooth_advert(77).unwrap();
-        let (here, there) = pair();
         r.accept_bluetooth(there, air.clone());
         let (ev, tx) = chan();
         let net = air.clone();
@@ -933,6 +939,88 @@ mod bluetooth {
                 thread::sleep(Duration::from_millis(10));
             }
             self.air.closed.load(SeqCst) >= 2
+        }
+    }
+
+    /// Two ends of GATT characteristics with room for `a` and `b` bytes, and what passes between.
+    fn gatt_ends(a: usize, b: usize) -> (Gatt, Gatt) {
+        type Out = Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>;
+        let ((to_b, from_a), (to_a, from_b)) = (mpsc::channel(), mpsc::channel());
+        let outs: [Out; 2] = [Arc::new(Mutex::new(Some(to_b))), Arc::new(Mutex::new(Some(to_a)))];
+        let end = |out: Out, packets, max_packet| {
+            let outs = outs.clone();
+            Gatt {
+                send: Box::new(move |p| {
+                    assert!(p.len() <= a.min(b) || p[0] & 0x80 != 0);
+                    out.lock().unwrap().as_ref().is_some_and(|o| o.send(p.to_vec()).is_ok())
+                }),
+                packets,
+                max_packet,
+                close: Arc::new(move || outs.iter().for_each(|o| *o.lock().unwrap() = None)),
+            }
+        };
+        (end(outs[0].clone(), from_b, a), end(outs[1].clone(), from_a, b))
+    }
+
+    fn gatt_pair(a: usize, b: usize) -> (Link, Link) {
+        let (here, there) = gatt_ends(a, b);
+        let there = thread::spawn(move || Link::gatt(there, false).unwrap());
+        (Link::gatt(here, true).unwrap(), there.join().unwrap())
+    }
+
+    #[test]
+    fn gatt_packets_match_reference() {
+        let (mut here, there) = gatt_ends(185, 23);
+        (here.send)(&[0x80, 0, 1, 0, 1, 0, 185]);
+        let mut l = Link::gatt(there, false).unwrap();
+        assert_eq!(here.packets.recv().unwrap(), [0x81, 0, 1, 0, 23]);
+        let message: Vec<u8> = (0..50).collect();
+        l.write.write_all(&[&[0, 0, 0, 50], &message[..]].concat()).unwrap();
+        l.write.flush().unwrap();
+        // The second packet is number 1, and it begins the message.
+        for want in [[&[0x18], &message[..22]].concat(), [&[0x20], &message[22..44]].concat(), [&[0x34], &message[44..]].concat()] {
+            assert_eq!(here.packets.recv().unwrap(), want);
+        }
+        (here.send)(&[0x1C, 7, 8, 9]);
+        let mut got = [0; 7];
+        l.read.read_exact(&mut got).unwrap();
+        assert_eq!(got, [0, 0, 0, 3, 7, 8, 9]);
+        // One is missing.
+        (here.send)(&[0x3C, 1]);
+        assert!(l.read.read(&mut got).is_err());
+    }
+
+    #[test]
+    fn files_go_through_gatt_and_move_to_wifi() {
+        for (size, moves) in [(SMALL as u32, false), (3_000_000, true)] {
+            let data: Vec<u8> = (0..size).map(|i| (i * 7 / 3) as u8).collect();
+            let s = send_through(gatt_pair(512, 244), Air::default(), out("a.bin", data.clone()));
+            assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+            assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+            assert_eq!(!s.air.joined.lock().unwrap().is_empty(), moves);
+            assert!(s.closed());
+        }
+    }
+
+    #[test]
+    fn random_gatt_input_never_panics() {
+        let mut rng = Rng(0x0BAD_CAFE_1234_5678);
+        for i in 0..400 {
+            let (mut here, there) = gatt_ends(512, 512);
+            if i % 2 == 0 {
+                (here.send)(&[0x80, 0, 1, 0, 1, 0, 100]);
+            }
+            for n in 0..20u8 {
+                let mut p = rng.bytes(60);
+                if let Some(h) = p.first_mut().filter(|_| i % 4 == 0) {
+                    *h = *h & 0x0F | ((n + 1) & 7) << 4;
+                }
+                (here.send)(&p);
+            }
+            (here.close)();
+            if let Ok(mut l) = Link::gatt(there, false) {
+                while let Ok(1..) = l.read.read(&mut [0; 64]) {}
+            }
         }
     }
 

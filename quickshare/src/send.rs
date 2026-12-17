@@ -128,7 +128,7 @@ fn run(
     let deadline = Instant::now() + SETUP;
     let close = link.close.clone();
     let total = files.iter().map(|f| f.size).fold(0, u64::saturating_add);
-    let mediums = if link.bluetooth.is_some() { mediums(total) } else { vec![medium::WIFI_LAN] };
+    let mediums = if link.bluetooth.is_some() { mediums(total, link.gatt) } else { vec![medium::WIFI_LAN] };
     let metadata = link.bluetooth.as_ref().map(|_| MediumMetadata {
         supports_5_ghz: Some(true),
         role: Some(MediumRole { direct_client: Some(true), hotspot_client: Some(true) }),

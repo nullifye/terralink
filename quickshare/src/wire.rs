@@ -33,6 +33,8 @@ pub struct Link {
     pub close: Closer,
     /// Set on a slow connection: how to move to a fast one.
     pub(crate) bluetooth: Option<Arc<dyn Network>>,
+    /// Through GATT, which needs no words before the connection.
+    pub(crate) gatt: bool,
 }
 
 impl LinkRead for TcpStream {
@@ -61,6 +63,7 @@ impl Link {
                 let _ = closer.shutdown(Shutdown::Both);
             }),
             bluetooth: None,
+            gatt: false,
         })
     }
 
@@ -77,6 +80,7 @@ impl Link {
                 let _ = closer.shutdown(Shutdown::Both);
             }),
             bluetooth: None,
+            gatt: false,
         })
     }
 }

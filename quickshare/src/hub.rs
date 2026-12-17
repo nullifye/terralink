@@ -192,22 +192,30 @@ impl Hub {
         }
     }
 
-    /// Reads the service data of an announcement. None if it isn't a device to show.
+    /// Reads the service data of an announcement. None if it isn't a device to show, or has no
+    /// L2CAP channel.
     pub fn nearby_bluetooth(&self, data: &[u8]) -> Option<NearbyBluetooth> {
-        self.seen(ble::parse(data)?)
+        self.seen(ble::parse(data)?, false)
+    }
+
+    /// The same for apps that connect through GATT. For `Ask`, read the characteristic
+    /// `GATT_ADVERT` and give that to this too. `psm` means nothing here.
+    pub fn nearby_gatt(&self, data: &[u8]) -> Option<NearbyBluetooth> {
+        self.seen(ble::parse(data)?, true)
     }
 
     /// Asks a device who it is, through a channel that was opened for this. May take some seconds.
     pub fn ask_bluetooth(&self, channel: Link, psm: u16) -> Option<NearbyBluetooth> {
         let Seen::Device { endpoint_id, info, .. } = ble::fetch(channel).ok()? else { return None };
-        self.seen(Seen::Device { endpoint_id, info, psm: Some(psm) })
+        self.seen(Seen::Device { endpoint_id, info, psm: Some(psm) }, false)
     }
 
-    fn seen(&self, seen: Seen) -> Option<NearbyBluetooth> {
+    fn seen(&self, seen: Seen, gatt: bool) -> Option<NearbyBluetooth> {
         Some(match seen {
+            Seen::Ask { psm: 0, .. } if !gatt => return None,
             Seen::Ask { psm, version } => NearbyBluetooth::Ask { psm, version },
             Seen::Device { endpoint_id, info, psm } => {
-                NearbyBluetooth::Device { device: self.describe(endpoint_id, info)?, psm: psm? }
+                NearbyBluetooth::Device { device: self.describe(endpoint_id, info)?, psm: if gatt { 0 } else { psm? } }
             }
         })
     }

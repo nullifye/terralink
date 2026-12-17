@@ -1,0 +1,33 @@
+[package]
+name = "quickshare-trial"
+version = "0.1.0"
+edition = "2021"
+description = "Tries Quick Share between Windows and a phone without a shared Wi-Fi"
+publish = false
+
+[dependencies]
+quickshare = { path = "../../quickshare" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_Advertisement",
+  "Devices_Bluetooth_GenericAttributeProfile",
+  "Devices_Enumeration",
+  "Devices_WiFiDirect",
+  "Foundation",
+  "Foundation_Collections",
+  "Security_Credentials",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_WiFi",
+  "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+opt-level = 3
+strip = true
+
+[workspace]

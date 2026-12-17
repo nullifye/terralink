@@ -123,7 +123,7 @@ impl Conn {
 
     fn encrypted(link: Link, keys: &Keys, sender_id: String, ctl: Arc<Control>) -> Result<Self> {
         let (seal, mut open) = keys.split()?;
-        let Link { mut read, mut write, close: old, bluetooth } = link;
+        let Link { mut read, mut write, close: old, bluetooth, .. } = link;
         let switch = bluetooth.map(|n| Switch::new(n, sender_id, !keys.server));
         let closers = Arc::new(Mutex::new(vec![old.clone()]));
         let all = closers.clone();
