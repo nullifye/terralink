@@ -31,6 +31,9 @@ const VERSION: [u8; 2] = [0, 1];
 /// What fits in a characteristic.
 const MAX_PACKET: usize = 512;
 const MIN_PACKET: usize = 20;
+/// Asks the other side for the smallest packets. Android's Bluetooth can miss what MTU was agreed
+/// if that happens right after connecting, and then sends nothing larger.
+pub const GATT_SMALL: usize = MIN_PACKET;
 const SETUP: Duration = Duration::from_secs(10);
 
 /// Sends one packet and waits until the other side has it. False if the connection is gone.
@@ -43,6 +46,9 @@ pub struct Gatt {
     pub packets: Receiver<Vec<u8>>,
     /// The largest packet, which is the connection's MTU less 3.
     pub max_packet: usize,
+    /// The largest packet to ask the other side for when connecting. If it is less than
+    /// `max_packet`, only the other side's packets are limited.
+    pub max_reply: usize,
     /// Disconnects, from any thread, and ends `packets`.
     pub close: Closer,
 }
@@ -50,10 +56,10 @@ pub struct Gatt {
 impl Link {
     /// Agrees on the packet size. `connecting`: this device opened the connection.
     pub fn gatt(gatt: Gatt, connecting: bool) -> Result<Self> {
-        let Gatt { send, packets, max_packet, close } = gatt;
+        let Gatt { send, packets, max_packet, max_reply, close } = gatt;
         let mut writer = PacketWriter { send, next: 0, max: max_packet.clamp(MIN_PACKET, MAX_PACKET), buf: Vec::new() };
         let mut reader = PacketReader { packets, next: 0, ready: Vec::new(), at: 0, timeout: SETUP };
-        let result = if connecting { request(&mut writer, &mut reader) } else { confirm(&mut writer, &mut reader) };
+        let result = if connecting { request(&mut writer, &mut reader, max_reply) } else { confirm(&mut writer, &mut reader) };
         if let Err(e) = result {
             close();
             return Err(e);
@@ -67,14 +73,18 @@ fn size(b: &[u8]) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes(b)))
 }
 
-fn request(w: &mut PacketWriter, r: &mut PacketReader) -> Result<()> {
-    let max = u16::try_from(w.max).map_err(|_| Error::Internal)?.to_be_bytes();
+fn request(w: &mut PacketWriter, r: &mut PacketReader, max_reply: usize) -> Result<()> {
+    let ask = max_reply.clamp(MIN_PACKET, w.max);
+    let max = u16::try_from(ask).map_err(|_| Error::Internal)?.to_be_bytes();
     w.packet(REQUEST, &[VERSION, VERSION, max].concat())?;
     let p = r.packet(Instant::now() + SETUP)?;
     match p.split_first() {
         Some((k, rest)) if k & KIND == CONFIRM && rest.starts_with(&VERSION) => {
-            let chosen = rest.get(2..4).and_then(size).filter(|n| (MIN_PACKET..=w.max).contains(n));
-            w.max = chosen.ok_or(Error::Protocol("bad packet size"))?;
+            let chosen = rest.get(2..4).and_then(size).filter(|n| (MIN_PACKET..=ask).contains(n));
+            let chosen = chosen.ok_or(Error::Protocol("bad packet size"))?;
+            if ask == w.max {
+                w.max = chosen;
+            }
             Ok(())
         }
         _ => Err(Error::Unreachable),

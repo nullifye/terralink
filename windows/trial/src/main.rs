@@ -10,6 +10,9 @@ mod ble;
 mod wifi;
 
 #[cfg(windows)]
+mod probe;
+
+#[cfg(windows)]
 fn main() {
     trial::main()
 }
@@ -21,7 +24,7 @@ fn main() {
 
 #[cfg(windows)]
 mod trial {
-    use super::{ble, wifi};
+    use super::{ble, probe, wifi};
     use quickshare::{DeviceType, Event, Events, Folder, Hub, NearbyBluetooth, Os, OutFile};
     use std::{
         collections::HashMap,
@@ -68,7 +71,7 @@ mod trial {
     }
 
     pub fn main() {
-        log("Quick Share trial 2".into());
+        log("Quick Share trial 3".into());
         std::panic::set_hook(Box::new(|p| log(format!("CRASH: {p}"))));
         loop {
             println!("\n 1  Look for phones\n 2  Send a small file (100 KB, Bluetooth only)\n 3  Send a large file (200 MB, moves to Wi-Fi)\n 4  Receive\n 5  Close");
@@ -134,18 +137,31 @@ mod trial {
         found
     }
 
+    #[derive(PartialEq)]
+    enum End {
+        Nothing,
+        /// Failed before there was a code.
+        Early,
+        Over,
+    }
+
     /// Follows one transfer to its end.
-    fn follow(hub: &Hub, rx: &mpsc::Receiver<(u64, Event)>, wait: Duration) -> bool {
+    fn follow(hub: &Hub, rx: &mpsc::Receiver<(u64, Event)>, wait: Duration) -> End {
         let started = Instant::now();
+        let mut coded = false;
         let mut shown = Instant::now();
         while let Ok((id, e)) = rx.recv_timeout(wait) {
             match e {
                 Event::Request { device, code, files, total, .. } => {
+                    coded = true;
                     log(format!("request from {device:?}, code {code}, {} file(s), {total} bytes", files.len()));
                     let yes = ask("Does the phone show the same code, and do you accept? (y/n)") == "y";
                     hub.answer(id, yes);
                 }
-                Event::Code(c) => log(format!("code {c}: accept on the phone if it shows the same")),
+                Event::Code(c) => {
+                    coded = true;
+                    log(format!("code {c}: accept on the phone if it shows the same"))
+                }
                 Event::Accepted => log("accepted".into()),
                 Event::Progress { done, total, bytes_per_sec } => {
                     if shown.elapsed() > Duration::from_secs(1) || done == total {
@@ -156,15 +172,15 @@ mod trial {
                 Event::FileSaved { name, place } => log(format!("saved {name} in {place}")),
                 Event::Finished => {
                     log(format!("FINISHED after {:?}", started.elapsed()));
-                    return true;
+                    return End::Over;
                 }
                 Event::Failed(e) => {
                     log(format!("FAILED: {e:?}"));
-                    return true;
+                    return if coded { End::Over } else { End::Early };
                 }
             }
         }
-        false
+        End::Nothing
     }
 
     fn send(size: u64) {
@@ -177,10 +193,20 @@ mod trial {
             return;
         }
         let to = found.swap_remove(i - 1);
-        log(format!("sending {size} bytes to {}", to.name));
+        for small in [false, true] {
+            log(format!("sending {size} bytes to {}, small packets {small}", to.name));
+            if attempt(size, to.address, small) != End::Early {
+                break;
+            }
+        }
+        // Lets the PC go back to its Wi-Fi.
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    fn attempt(size: u64, to: ble::Address, small: bool) -> End {
         let (tx, rx) = mpsc::channel();
         let hub = Hub::new(DeviceType::Laptop, Os::Windows, Arc::new(Chan(tx)));
-        let open = Box::new(move || match ble::connect(to.address, log) {
+        let open = Box::new(move || match ble::connect(to, small, log) {
             Ok(l) => {
                 log("connected over Bluetooth".into());
                 Some(l)
@@ -197,13 +223,12 @@ mod trial {
             data: Box::new(io::repeat(7).take(size)),
         };
         match hub.send("Windows trial", vec![], Some((open, wifi::Wifi::new(log))), vec![file], false) {
-            Ok(_) => {
-                follow(&hub, &rx, Duration::from_secs(120));
+            Ok(_) => follow(&hub, &rx, Duration::from_secs(120)),
+            Err(e) => {
+                log(format!("FAILED to start: {e:?}"));
+                End::Over
             }
-            Err(e) => log(format!("FAILED to start: {e:?}")),
         }
-        // Lets the PC go back to its Wi-Fi.
-        std::thread::sleep(Duration::from_secs(2));
     }
 
     fn receive() {
@@ -227,10 +252,13 @@ mod trial {
         );
         let _host = match host {
             Ok(h) => h,
-            Err(e) => return log(e),
+            Err(e) => {
+                log(e);
+                return probe::run(log);
+            }
         };
         log("visible as \"Windows trial\" for 3 minutes; choose it on the phone".into());
-        if !follow(&hub, &rx, Duration::from_secs(180)) {
+        if follow(&hub, &rx, Duration::from_secs(180)) == End::Nothing {
             log("nothing came".into());
         }
         hub.stop_receiving();

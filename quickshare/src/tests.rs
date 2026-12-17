@@ -956,6 +956,7 @@ mod bluetooth {
                 }),
                 packets,
                 max_packet,
+                max_reply: max_packet,
                 close: Arc::new(move || outs.iter().for_each(|o| *o.lock().unwrap() = None)),
             }
         };
@@ -999,6 +1000,36 @@ mod bluetooth {
             assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
             assert_eq!(!s.air.joined.lock().unwrap().is_empty(), moves);
             assert!(s.closed());
+        }
+    }
+
+    #[test]
+    fn gatt_replies_can_be_small() {
+        for (max_packet, longest) in [(512, 101), (20, 20)] {
+            let (mut here, mut there) = gatt_ends(max_packet, 512);
+            here.max_reply = GATT_SMALL;
+            let (out, seen) = mpsc::channel();
+            let mut send = there.send;
+            there.send = Box::new(move |p| {
+                assert!(p.len() <= GATT_SMALL);
+                send(p)
+            });
+            let mut send = here.send;
+            here.send = Box::new(move |p| {
+                let _ = out.send(p.len());
+                send(p)
+            });
+            let there = thread::spawn(move || Link::gatt(there, false).unwrap());
+            let mut ends = [Link::gatt(here, true).unwrap(), there.join().unwrap()];
+            let message = [&[0, 0, 0, 100], &[7; 100][..]].concat();
+            for (from, to) in [(0, 1), (1, 0)] {
+                ends[from].write.write_all(&message).unwrap();
+                ends[from].write.flush().unwrap();
+                let mut got = [0; 104];
+                ends[to].read.read_exact(&mut got).unwrap();
+                assert_eq!(got[..], message);
+            }
+            assert_eq!(seen.try_iter().max(), Some(longest));
         }
     }
 

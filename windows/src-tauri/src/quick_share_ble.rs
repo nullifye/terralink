@@ -2,7 +2,7 @@
 //! channels, so this uses GATT. Separate from `ble.rs`, which is TerraLink's beacon. What the
 //! bytes mean is in the `quickshare` crate; the method is that of google/nearby's Windows code.
 
-use quickshare::{BleAdvert, Gatt, Link, BLE_SERVICE, GATT_ADVERT, GATT_INDICATE, GATT_WRITE};
+use quickshare::{BleAdvert, Gatt, Link, BLE_SERVICE, GATT_ADVERT, GATT_INDICATE, GATT_SMALL, GATT_WRITE};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,6 +29,8 @@ const SERVICE_DATA_16: u8 = 0x16;
 const SERVICE_16: [u8; 2] = [0xF3, 0xFE];
 /// What the packet header and GATT's own take from the MTU.
 const ATT: usize = 3;
+/// The first 15 bytes of the header, in base64.
+const SHORT_HEADER: usize = 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -190,15 +192,16 @@ pub fn ask(a: Address, log: fn(String)) -> std::result::Result<Asked, String> {
     Ok(Asked { advert, bluetooth_name: name.ok().filter(|n| !n.trim().is_empty()) })
 }
 
-/// Connects for a transfer. The error is for a log.
-pub fn connect(a: Address, log: fn(String)) -> std::result::Result<Link, String> {
+/// Connects for a transfer. `small`: in the smallest packets, for devices that take no others.
+/// The error is for a log.
+pub fn connect(a: Address, small: bool, log: fn(String)) -> std::result::Result<Link, String> {
     let r = Remote::open(a, log)?;
-    let gatt = gatt_to(&r, log).unwrap_or_else(|e| Err(format!("subscribing failed: {e}")));
+    let gatt = gatt_to(&r, small, log).unwrap_or_else(|e| Err(format!("subscribing failed: {e}")));
     let gatt = gatt.inspect_err(|_| r.close())?;
     Link::gatt(gatt, true).map_err(|e| format!("no answer to the connection request: {e:?}"))
 }
 
-fn gatt_to(r: &Remote, log: fn(String)) -> Result<std::result::Result<Gatt, String>> {
+fn gatt_to(r: &Remote, small: bool, log: fn(String)) -> Result<std::result::Result<Gatt, String>> {
     let (Some(to), Some(from)) = (r.find(GATT_WRITE), r.find(GATT_INDICATE)) else {
         return Ok(Err("it takes no connections".into()));
     };
@@ -223,7 +226,8 @@ fn gatt_to(r: &Remote, log: fn(String)) -> Result<std::result::Result<Gatt, Stri
         return Ok(Err(format!("subscribing failed: {status:?}")));
     }
     let max_packet = usize::from(session.MaxPduSize()?).saturating_sub(ATT);
-    log(format!("subscribed; packets of {max_packet} bytes"));
+    let max_packet = if small { GATT_SMALL } else { max_packet };
+    log(format!("subscribed; packets of {max_packet} bytes, replies of {GATT_SMALL}"));
 
     let (to, from) = (to.clone(), from.clone());
     let (device, service) = (r.device.clone(), r.service.clone());
@@ -234,6 +238,7 @@ fn gatt_to(r: &Remote, log: fn(String)) -> Result<std::result::Result<Gatt, Stri
         }),
         packets,
         max_packet,
+        max_reply: GATT_SMALL,
         close: Arc::new(move || {
             *lock(&tx) = None;
             let _ = from.RemoveValueChanged(on_value);
@@ -272,9 +277,11 @@ impl Host {
         log: fn(String),
     ) -> std::result::Result<Self, String> {
         let connected: Arc<dyn Fn(Link) + Send + Sync> = Arc::new(connected);
-        // The list of services takes 4 bytes more, which may be too many.
-        for discoverable in [true, false] {
-            match Self::make(advert, connected.clone(), discoverable, log) {
+        // An announcement holds 31 bytes. This one fits with the list of services if the header
+        // ends before the number of the channel, which may be left out.
+        let short = advert.header.get(..SHORT_HEADER).unwrap_or(&advert.header);
+        for (discoverable, data) in [(true, short), (false, &advert.header[..]), (true, &advert.header[..])] {
+            match Self::make(advert, data, connected.clone(), discoverable, log) {
                 Ok(Ok(host)) => return Ok(host),
                 Ok(Err(e)) => log(e),
                 Err(e) => log(format!("announcing failed: {e}")),
@@ -285,6 +292,7 @@ impl Host {
 
     fn make(
         advert: &BleAdvert,
+        data: &[u8],
         connected: Arc<dyn Fn(Link) + Send + Sync>,
         discoverable: bool,
         log: fn(String),
@@ -358,8 +366,8 @@ impl Host {
         let params = GattServiceProviderAdvertisingParameters::new()?;
         params.SetIsDiscoverable(discoverable)?;
         params.SetIsConnectable(true)?;
-        params.SetServiceData(&buffer(&advert.header)?)?;
-        log(format!("announcing, discoverable {discoverable}"));
+        params.SetServiceData(&buffer(data)?)?;
+        log(format!("announcing {} bytes, discoverable {discoverable}", data.len()));
         provider.StartAdvertisingWithParameters(&params)?;
         let until = Instant::now() + Duration::from_secs(3);
         loop {
@@ -411,8 +419,10 @@ fn gatt_from(
         lock(&gone).remove(&key);
     }))?;
     let session = session.clone();
+    let max_packet = usize::from(session.MaxPduSize()?).saturating_sub(ATT);
     Ok(Some(Gatt {
-        max_packet: usize::from(session.MaxPduSize()?).saturating_sub(ATT),
+        max_packet,
+        max_reply: max_packet,
         send: Box::new(move |p| {
             // Keeps the session, and with it the word of its end.
             let _ = &session;
