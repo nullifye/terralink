@@ -3784,12 +3784,20 @@ impl Inner {
                 }
                 // This device left (and may have deleted) the group, and the admin hadn't heard
                 // of it yet: tell them again. A later epoch is a new invitation.
-                let notice = self.group_notices.lock().ok().and_then(|ns| ns.get(&(group_id.clone(), src.clone())).map(|n| n.0.clone()));
-                if let Some(n) = notice {
-                    if n.outdates(epoch) {
-                        self.spawn_secure(src, SecurePayload::Group(n.control()));
-                        return;
-                    }
+                let refused = {
+                    let Ok(mut ns) = self.group_notices.lock() else { return };
+                    ns.get_mut(&(group_id.clone(), src.clone())).and_then(|(n, _)| n.refuses(epoch).then(|| n.clone()))
+                };
+                if let Some(n) = refused {
+                    self.store.save_notice(&n);
+                    let me = self.clone();
+                    self.rt.spawn(async move {
+                        // Counts as telling them, so that their next invitation is welcome.
+                        if me.send_secure(&src, &SecurePayload::Group(n.control())).await.is_ok() {
+                            me.notice_sent(&n);
+                        }
+                    });
+                    return;
                 }
                 let changed = {
                     let Ok(mut gs) = self.groups.lock() else { return };

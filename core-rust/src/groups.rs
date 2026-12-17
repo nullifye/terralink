@@ -69,9 +69,14 @@ pub struct Notice {
 
 impl Notice {
     /// For a `Leave`: whether an `Update` at `epoch` predates the admin hearing of it. A later
-    /// one is a new invitation.
-    pub fn outdates(&self, epoch: u32) -> bool {
-        self.kind == NoticeKind::Leave && (self.pending || epoch <= self.epoch)
+    /// one is a new invitation. Remembers `epoch` if so: the admin may have changed the group
+    /// since it was written, and answers the notice by moving past that.
+    pub fn refuses(&mut self, epoch: u32) -> bool {
+        let old = self.kind == NoticeKind::Leave && (self.pending || epoch <= self.epoch);
+        if old {
+            self.epoch = self.epoch.max(epoch);
+        }
+        old
     }
 
     pub fn control(&self) -> GroupControl {
@@ -307,6 +312,17 @@ mod tests {
         assert!(!g.apply_update(&id('a'), "Old", 1, 3, g0.key, &members, 13));
         assert!(!g.apply_update(&id('a'), "Same", 2, 2, [7; 32], &members, 14));
         assert_eq!((g.name.as_str(), g.epoch, g.key_for(1, 13)), ("Team 2", 2, Some(g0.key)));
+    }
+
+    #[test]
+    fn leaving_refuses_what_the_admin_sent_before_hearing_of_it() {
+        let mut n = Notice { group_id: "g".into(), peer: id('a'), kind: NoticeKind::Leave, epoch: 1, pending: true };
+        // Someone else was removed meanwhile, so the admin is at 3.
+        assert!(n.refuses(3));
+        n.pending = false;
+        assert!(n.refuses(3) && !n.refuses(4), "4 is a new invitation");
+        n.kind = NoticeKind::Removed;
+        assert!(!n.refuses(1));
     }
 
     #[test]

@@ -1673,11 +1673,9 @@ mod tests {
         assert!(!s.unread_counts().iter().any(|c| c.group_id.as_deref() == Some(gone.id.as_str())));
 
         assert_eq!(s.load_notices(), vec![notice.clone()]);
-        assert!(notice.outdates(9), "not sent yet: nothing from the admin counts");
         notice.pending = false;
         assert!(s.save_notice(&notice));
         assert_eq!(s.load_notices(), vec![notice.clone()]);
-        assert!(notice.outdates(1) && !notice.outdates(2));
         s.delete_notice(&gone.id, &bob);
         assert!(s.load_notices().is_empty());
     }
