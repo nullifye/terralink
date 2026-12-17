@@ -560,20 +560,24 @@ function quickShare(cmd: string, a: any): unknown {
       return null
     }
     case 'quick_share_answer':
-      if (!a.accept) share(a.id, 'failed', { why: 'You declined.' })
+      if (!a.accept) share(a.id, 'failed', { why: 'You declined.', network: false })
       else moveFiles(a.id, 184_400_000, () => {
-        for (const f of ['Flooded road.mp4', 'Map.pdf']) share(a.id, 'saved', { place: `C:\\Users\\Raf\\Downloads\\${f}` })
+        for (const f of ['Flooded road.mp4', 'Map.pdf']) share(a.id, 'saved', { name: f, place: `C:\\Users\\Raf\\Downloads\\${f}` })
       })
       return null
     case 'quick_share_cancel':
       clearInterval(shareTimer)
-      share(a.id, 'failed', { why: 'Cancelled.' })
+      share(a.id, 'failed', { why: 'Cancelled.', network: false })
       return null
     case 'quick_share_pick':
       return [
         { path: 'C:\\Users\\Raf\\Videos\\Rescue drill at the community hall, full recording.mp4', name: 'Rescue drill at the community hall, full recording.mp4', size: 1_310_000_000 },
         { path: 'C:\\Users\\Raf\\Documents\\Contacts.xlsx', name: 'Contacts.xlsx', size: 48_200 },
       ]
+    case 'quick_share_describe':
+      return a.paths.map((path: string) => ({ path, name: path.split('\\').pop(), size: 2_400_000 }))
+    case 'quick_share_shared':
+      return []
     case 'quick_share_code':
       return fakeCode()
     case 'quick_share_look':
@@ -585,6 +589,13 @@ function quickShare(cmd: string, a: any): unknown {
       const id = ++shareId
       setTimeout(() => share(id, 'code', { code: '0917' }), 800)
       setTimeout(() => moveFiles(id, 1_310_048_200, () => {}), 3500)
+      // `?lost`: the connection breaks on the way.
+      if (new URLSearchParams(location.search).has('lost')) {
+        setTimeout(() => {
+          clearInterval(shareTimer)
+          share(id, 'failed', { why: 'The connection was lost. Send the files again.', network: true })
+        }, 6000)
+      }
       return id
     }
     case 'quick_share_open':

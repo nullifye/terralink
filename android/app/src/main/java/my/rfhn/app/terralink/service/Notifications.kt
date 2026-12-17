@@ -86,7 +86,7 @@ object Notifications {
                     setShowBadge(false)
                 },
                 NotificationChannel(CH_SHARE_REQUEST, "Quick Share requests", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "When someone nearby wants to send you files"
+                    description = "When someone nearby wants to send you files, and when a transfer has ended"
                 },
             ),
         )
@@ -230,11 +230,36 @@ object Notifications {
             .build()
     }
 
-    /** Accepting happens in the app, where the code can be compared. */
-    fun showShareRequest(ctx: Context, text: String) {
+    /** With the code, so that it can be compared and answered right here. */
+    fun showShareRequest(ctx: Context, id: ULong, title: String, code: String) {
+        fun answer(request: Int, action: String) = PendingIntent.getService(
+            ctx, request, Intent(ctx, QuickShareService::class.java).setAction(action).putExtra(QuickShareService.EXTRA_ID, id.toLong()),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = "Code $code. Accept only if the other device shows the same code."
+        val accept = NotificationCompat.Action.Builder(0, "Accept", answer(23, QuickShareService.ACTION_ACCEPT))
+            .setAuthenticationRequired(true) // not by someone else, on a locked phone
+            .build()
         val n = NotificationCompat.Builder(ctx, CH_SHARE_REQUEST)
             .setSmallIcon(R.drawable.ic_stat_radio)
-            .setContentTitle("Quick Share")
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(openApp(ctx, 20) { putExtra(EXTRA_SHARE, true) })
+            .addAction(0, "Decline", answer(22, QuickShareService.ACTION_DECLINE))
+            .addAction(accept)
+            .build()
+        post(ctx, ID_SHARE_REQUEST, n)
+    }
+
+    /** How a transfer ended, while the app wasn't on screen. Takes the request's place. */
+    fun showShareResult(ctx: Context, title: String, text: String) {
+        val n = NotificationCompat.Builder(ctx, CH_SHARE_REQUEST)
+            .setSmallIcon(R.drawable.ic_stat_radio)
+            .setContentTitle(title)
             .setContentText(text)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_ALL)

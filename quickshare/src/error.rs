@@ -37,6 +37,11 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// The way between the two devices is the problem, so being on the same, better Wi-Fi helps.
+    pub fn is_network(&self) -> bool {
+        matches!(self, Error::Unreachable | Error::Lost)
+    }
+
     /// For the screen, the same in every app. `sending` is this device's part.
     pub fn explain(self, sending: bool) -> &'static str {
         match self {

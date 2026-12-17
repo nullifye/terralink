@@ -73,14 +73,21 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--version") {
+    // Not `args()`, which stops the app at a file name that isn't valid Unicode.
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.iter().any(|a| a == "--version") {
         println!("TerraLink {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     updater::after_update();
     toast::set_app_id();
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(share) = app.try_state::<quick_share::QuickShare>() {
+                share.take_args(app, &args);
+            }
+            show_main(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
@@ -175,6 +182,8 @@ fn main() {
             quick_share::quick_share_answer,
             quick_share::quick_share_cancel,
             quick_share::quick_share_pick,
+            quick_share::quick_share_describe,
+            quick_share::quick_share_shared,
             quick_share::quick_share_look,
             quick_share::quick_share_look_away,
             quick_share::quick_share_code,
@@ -185,9 +194,12 @@ fn main() {
             quick_share::quick_share_notify,
             quick_share::quick_share_clear_notification,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             toast::register(app.handle());
-            app.manage(quick_share::QuickShare::new(app.handle().clone()));
+            let share = quick_share::QuickShare::new(app.handle().clone());
+            share.take_args(app.handle(), &args);
+            app.manage(share);
+            quick_share::add_to_send_menu();
             tray(app)?;
             system::start(app.handle().clone());
             Ok(())

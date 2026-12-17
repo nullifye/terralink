@@ -58,6 +58,7 @@ struct TerraLinkApp: App {
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var updater: Updater
+    @EnvironmentObject private var quickShare: QuickShareModel
 
     var body: some View {
         Group {
@@ -85,6 +86,7 @@ struct RootView: View {
                 .environmentObject(model)
         }
         .onAppear {
+            quickShare.setUp()
             model.autoStartIfConfigured()
             updater.checkIfDue()
         }

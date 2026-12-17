@@ -17,7 +17,12 @@ pub struct QuickShare {
     hub: Hub,
     announcer: Mutex<Option<Announcer>>,
     looking: Mutex<Looking>,
+    /// Paths from Explorer's "Send to" menu, until the screen takes them.
+    shared: Mutex<Vec<String>>,
 }
+
+/// What comes before the paths when Explorer's "Send to" menu starts TerraLink.
+const SHARE_ARG: &str = "--share";
 
 #[derive(Default)]
 struct Looking {
@@ -64,9 +69,10 @@ enum UiEvent {
     Code { code: String },
     Accepted,
     Progress { done: u64, bytes_per_sec: u64 },
-    Saved { place: String },
+    Saved { name: String, place: String },
     Finished,
-    Failed { why: &'static str },
+    /// `network`: better Wi-Fi may help.
+    Failed { why: &'static str, network: bool },
 }
 
 fn kind(d: DeviceType) -> &'static str {
@@ -101,9 +107,9 @@ impl Events for ToUi {
             Event::Code(code) => UiEvent::Code { code },
             Event::Accepted => UiEvent::Accepted,
             Event::Progress { done, bytes_per_sec, .. } => UiEvent::Progress { done, bytes_per_sec },
-            Event::FileSaved { place, .. } => UiEvent::Saved { place },
+            Event::FileSaved { name, place } => UiEvent::Saved { name, place },
             Event::Finished => UiEvent::Finished,
-            Event::Failed(e) => UiEvent::Failed { why: e.explain(quickshare::is_sending(id)) },
+            Event::Failed(e) => UiEvent::Failed { network: e.is_network(), why: e.explain(quickshare::is_sending(id)) },
         };
         let _ = self.0.emit("quick-share", Update { id, event });
     }
@@ -115,6 +121,15 @@ impl QuickShare {
             hub: Hub::new(DeviceType::Laptop, Os::Windows, Arc::new(ToUi(app))),
             announcer: Mutex::default(),
             looking: Mutex::default(),
+            shared: Mutex::default(),
+        }
+    }
+
+    /// `args` as TerraLink was started with, now or by a second start: files may come with them.
+    pub fn take_args(&self, app: &AppHandle, args: &[String]) {
+        if let Some(at) = args.iter().position(|a| a == SHARE_ARG) {
+            lock(&self.shared).extend_from_slice(&args[at + 1..]);
+            let _ = app.emit("quick-share-files", ());
         }
     }
 
@@ -201,13 +216,27 @@ pub fn quick_share_pick(app: AppHandle, window: WebviewWindow) -> Vec<Picked> {
     chosen
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|f| f.into_path().ok())
-        .filter_map(|p| {
-            let m = p.metadata().ok().filter(|m| m.is_file())?;
-            let name = p.file_name()?.to_string_lossy().into_owned();
-            Some(Picked { path: p.to_str()?.into(), name, size: m.len() })
-        })
+        .filter_map(|f| describe(&f.into_path().ok()?))
         .collect()
+}
+
+/// None for a folder, or a file that isn't there.
+fn describe(p: &Path) -> Option<Picked> {
+    let m = p.metadata().ok().filter(|m| m.is_file())?;
+    let name = p.file_name()?.to_string_lossy().into_owned();
+    Some(Picked { path: p.to_str()?.into(), name, size: m.len() })
+}
+
+/// Names and sizes of files that were dropped, shared or sent before. Leaves out what isn't a file.
+#[tauri::command(async)]
+pub fn quick_share_describe(paths: Vec<String>) -> Vec<Picked> {
+    paths.iter().filter_map(|p| describe(Path::new(p))).collect()
+}
+
+/// Files from Explorer's "Send to" menu, once.
+#[tauri::command(async)]
+pub fn quick_share_shared(qs: State<QuickShare>) -> Vec<String> {
+    std::mem::take(&mut *lock(&qs.shared))
 }
 
 /// Starts looking for devices. They come as "quick-share-devices" events.
@@ -281,9 +310,29 @@ pub fn quick_share_awake(on: bool) {
     imp::stay_awake(on);
 }
 
+/// `request`: the id of a question, which adds Accept and Decline.
 #[tauri::command]
-pub fn quick_share_notify(app: AppHandle, body: String) {
-    crate::toast::quick_share(&app, &body);
+pub fn quick_share_notify(app: AppHandle, title: String, body: String, request: Option<u64>) {
+    crate::toast::quick_share(&app, &title, &body, request);
+}
+
+/// Adds TerraLink to Explorer's "Send to" menu, once for each place the app is run from, so that
+/// an entry the person deletes stays away.
+pub fn add_to_send_menu() {
+    // Not on the main thread: it uses the disk.
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let note = crate::system::data_dir().join("send-menu.txt");
+        let exe_text = exe.to_string_lossy();
+        if cfg!(debug_assertions) || std::fs::read_to_string(&note).is_ok_and(|t| t == exe_text) {
+            return;
+        }
+        if imp::add_to_send_menu(&exe).is_ok() {
+            let _ = std::fs::create_dir_all(crate::system::data_dir());
+            let _ = std::fs::write(&note, exe_text.as_bytes());
+        }
+    });
 }
 
 #[tauri::command]
@@ -307,13 +356,45 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::sync::OnceLock;
-    use windows::core::PWSTR;
+    use windows::core::{w, Interface, HSTRING, PWSTR};
     use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::System::Power::{
         PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest,
     };
     use windows::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+    use windows::Win32::UI::Shell::{FOLDERID_SendTo, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
     use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+
+    /// Call it on a thread of its own: it sets up COM there.
+    pub fn add_to_send_menu(exe: &Path) -> windows::core::Result<()> {
+        // SAFETY: COM is started and stopped on this thread, around everything that uses it.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let done = save_shortcut(exe);
+            CoUninitialize();
+            done
+        }
+    }
+
+    /// # Safety
+    /// COM must be running on this thread.
+    unsafe fn save_shortcut(exe: &Path) -> windows::core::Result<()> {
+        let folder = SHGetKnownFolderPath(&FOLDERID_SendTo, KF_FLAG_DEFAULT, None)?;
+        let place = folder.to_string();
+        CoTaskMemFree(Some(folder.0 as *const _));
+        let place = Path::new(&place?).join("TerraLink Quick Share.lnk");
+        let exe = HSTRING::from(exe);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&exe)?;
+        link.SetArguments(&HSTRING::from(super::SHARE_ARG))?;
+        link.SetDescription(w!("Send files to a nearby phone or computer"))?;
+        link.SetIconLocation(&exe, 0)?;
+        link.cast::<IPersistFile>()?.Save(&HSTRING::from(place.as_path()), true)
+    }
 
     /// As in Windows Settings: %COMPUTERNAME% is in capitals and cut to 15 letters.
     pub fn pc_name() -> Option<String> {

@@ -3,6 +3,7 @@
 
 import { attention, call, on, windowFocused } from './api'
 import { app } from './app.svelte'
+import { fileNames } from './format'
 
 export type DeviceKind = 'unknown' | 'phone' | 'tablet' | 'laptop'
 
@@ -30,6 +31,10 @@ export interface Transfer {
   id: number
   sending: boolean
   device: string
+  /** Sending: to find it again for another try. */
+  deviceId: string
+  /** Sending: what was picked. */
+  sources: PickedFile[]
   kind: DeviceKind
   files: ShareFile[]
   total: number
@@ -37,10 +42,17 @@ export interface Transfer {
   step: Step
   /** Why it failed. */
   why: string
+  /** It failed, and better Wi-Fi may help. */
+  network: boolean
   doneBytes: number
   bytesPerSec: number
-  /** Received files, where they were saved. */
-  saved: string[]
+  saved: SavedFile[]
+}
+
+/** A received file and where it was saved. */
+export interface SavedFile {
+  name: string
+  place: string
 }
 
 /** Kept apart from chats, on this PC only. */
@@ -54,6 +66,8 @@ export interface ShareRecord {
   /** null when it went well. */
   problem: string | null
   saved: string[]
+  /** Sent files, where they are on this PC. Missing in records from before 0.10. */
+  sources?: string[]
 }
 
 type ShareEvent = { id: number } & (
@@ -61,16 +75,41 @@ type ShareEvent = { id: number } & (
   | { type: 'code'; code: string }
   | { type: 'accepted' }
   | { type: 'progress'; done: number; bytesPerSec: number }
-  | { type: 'saved'; place: string }
+  | { type: 'saved'; name: string; place: string }
   | { type: 'finished' }
-  | { type: 'failed'; why: string }
+  | { type: 'failed'; why: string; network: boolean }
 )
 
 const VISIBLE_MS = 10 * 60_000
+const LONGEST_VISIBLE_MS = 60 * 60_000
+/** More would make the saved list large. */
+const MOST_REMEMBERED = 100
 const MAX_BYTES = 4 * 1024 ** 3
 
 /** "a file" or "3 files". */
 export const fileCount = (n: number) => (n === 1 ? 'a file' : `${n} files`)
+
+/** Rounded down: 100 only when all of it is there. */
+export const percent = (t: Transfer) => Math.min(100, Math.floor((t.doneBytes / Math.max(t.total, 1)) * 100))
+
+/** How many of the files are complete: they come one after another. */
+export function filesDone(t: Transfer): number {
+  if (!t.sending) return t.saved.length
+  let end = 0
+  return t.files.filter((f) => t.doneBytes > 0 && t.doneBytes >= (end += f.size)).length
+}
+
+/** null while the speed isn't known yet. The same words in every app. */
+export function timeLeft(t: Transfer): string | null {
+  if (t.bytesPerSec <= 0) return null
+  const seconds = Math.floor(Math.max(0, t.total - t.doneBytes) / t.bytesPerSec)
+  if (seconds < 5) return 'A few seconds left'
+  if (seconds < 55) return `About ${Math.ceil(seconds / 5) * 5} seconds left`
+  if (seconds < 90) return 'About a minute left'
+  if (seconds < 3600) return `About ${Math.round(seconds / 60)} minutes left`
+  return 'More than an hour left'
+}
+
 const isActive = (t: Transfer | null) => t?.step === 'connecting' || t?.step === 'asking' || t?.step === 'moving'
 
 function savedHistory(): ShareRecord[] {
@@ -95,6 +134,8 @@ class QuickShare {
   problem = $state<string | null>(null)
   /** The window to choose files is open. */
   choosing = $state(false)
+  /** Files are held over the window. */
+  dropping = $state(false)
 
   private defaultName = ''
   private clock: ReturnType<typeof setInterval> | null = null
@@ -102,7 +143,9 @@ class QuickShare {
   private stopAfterTransfer = false
   private awake = false
   /** A sending is being set up: its events can arrive before its id does. */
-  private starting = $state(false)
+  starting = $state(false)
+  /** Cancelled or declined here: nothing to tell the person who did it. */
+  private endedHere = false
   private early: ShareEvent[] = []
 
   get open(): boolean {
@@ -119,16 +162,34 @@ class QuickShare {
     return t && !t.sending && t.step === 'asking' ? t : null
   }
 
-  get minutesLeft(): number {
-    return this.receivingUntil === null ? 0 : Math.max(1, Math.ceil((this.receivingUntil - this.now) / 60_000))
+  get secondsLeft(): number {
+    return this.receivingUntil === null ? 0 : Math.max(0, Math.ceil((this.receivingUntil - this.now) / 1000))
   }
 
   async init() {
     await on('quick-share', (e: ShareEvent) => this.handle(e))
     await on('quick-share-devices', (list: ShareDevice[]) => this.devicesChanged(list))
     await on('open-quick-share', () => this.show())
+    await on('quick-share-answer', (a: { id: number; accept: boolean }) => this.answer(a.accept, a.id))
+    await on('quick-share-files', () => this.takeShared())
+    // Files can be dropped while this page is showing.
+    await on('tauri://drag-enter', (e: { paths: string[] }) => (this.dropping = this.open && e.paths.length > 0))
+    await on('tauri://drag-leave', () => (this.dropping = false))
+    await on('tauri://drag-drop', (e: { paths: string[] }) => {
+      this.dropping = false
+      if (this.open) this.addPaths(e.paths)
+    })
     this.defaultName = await call<string>('quick_share_default_name')
     this.name ||= this.defaultName
+    await this.takeShared()
+  }
+
+  /** From Explorer's "Send to" menu, also when that started the app. */
+  private async takeShared() {
+    const paths = await call<string[]>('quick_share_shared')
+    if (!paths.length) return
+    this.show()
+    await this.addPaths(paths, true)
   }
 
   show() {
@@ -151,11 +212,11 @@ class QuickShare {
   }
 
   private async startReceiving() {
-    // Shown at once; taken back if it fails.
+    // Shown at once; taken back if it fails. Under a new name, the time goes on.
     this.now = Date.now()
-    this.receivingUntil = this.now + VISIBLE_MS
+    this.receivingUntil ??= this.now + VISIBLE_MS
     this.stopAfterTransfer = false
-    this.clock ??= setInterval(() => this.tick(), 5_000)
+    this.clock ??= setInterval(() => this.tick(), 1_000)
     try {
       await call('quick_share_receive', { name: this.name })
     } catch (e) {
@@ -163,6 +224,13 @@ class QuickShare {
       this.stopClock()
     }
     this.stayAwake()
+  }
+
+  /** "Add 10 minutes", up to an hour in all. */
+  addTime() {
+    if (this.receivingUntil === null) return
+    this.now = Date.now()
+    this.receivingUntil = Math.min(this.now + LONGEST_VISIBLE_MS, this.receivingUntil + VISIBLE_MS)
   }
 
   private tick() {
@@ -191,11 +259,13 @@ class QuickShare {
     this.stayAwake()
   }
 
-  answer(accept: boolean) {
-    const t = this.request
-    if (!t) return
-    call('quick_share_answer', { id: t.id, accept })
+  /** `id` comes from a notification, which may be about an earlier request. */
+  answer(accept: boolean, id?: number) {
     call('quick_share_clear_notification')
+    const t = this.request
+    if (!t || (id !== undefined && id !== t.id)) return
+    if (!accept) this.endedHere = true
+    call('quick_share_answer', { id: t.id, accept })
   }
 
   // ---- Sending ----
@@ -204,16 +274,48 @@ class QuickShare {
     if (this.choosing) return
     this.choosing = true
     try {
-      const files = [...this.picked]
-      for (const f of await call<PickedFile[]>('quick_share_pick')) {
-        if (files.some((x) => x.path === f.path)) continue
-        if (f.size > MAX_BYTES) this.problem = `${f.name} is too large. Files can be up to 4 GB each.`
-        else files.push(f)
-      }
-      await this.setPicked(files)
+      await this.add(await call<PickedFile[]>('quick_share_pick'))
     } finally {
       this.choosing = false
     }
+  }
+
+  /** Dropped, or from Explorer's "Send to" menu. */
+  private async addPaths(paths: string[], replace = false) {
+    const files = await call<PickedFile[]>('quick_share_describe', { paths })
+    if (files.length < paths.length) this.problem = 'Only files can be sent, not folders.'
+    await this.add(files, replace)
+  }
+
+  private async add(more: PickedFile[], replace = false) {
+    if (this.busy) {
+      this.problem = 'Another transfer is running.'
+      return
+    }
+    if (!more.length) return
+    this.transfer = null
+    const files = replace ? [] : [...this.picked]
+    for (const f of more) {
+      if (files.some((x) => x.path === f.path)) continue
+      if (f.size > MAX_BYTES) this.problem = `${f.name} is too large. Files can be up to 4 GB each.`
+      else files.push(f)
+    }
+    await this.setPicked(files)
+  }
+
+  /** "Resend" or "Retry" in Recent: back to choosing a device, with the same files. */
+  async resend(r: ShareRecord) {
+    const paths = $state.snapshot(r.sources) ?? []
+    const files = await call<PickedFile[]>('quick_share_describe', { paths })
+    if (files.length < paths.length) {
+      this.problem = paths.length === 1 ? "The file isn't there any more." : "Some of the files aren't there any more."
+    }
+    await this.add(files, true)
+  }
+
+  /** Back to the start, without the files. */
+  clearPicked() {
+    if (!this.busy) this.setPicked([])
   }
 
   unpick(file: PickedFile) {
@@ -262,8 +364,9 @@ class QuickShare {
     try {
       const id = await call<number>('quick_share_send', { name: this.name, device: device.id, paths: this.picked.map((f) => f.path) })
       this.transfer = {
-        id, sending: true, device: device.name, kind: device.kind, files, total: files.reduce((n, f) => n + f.size, 0),
-        code: null, step: 'connecting', why: '', doneBytes: 0, bytesPerSec: 0, saved: [],
+        id, sending: true, device: device.name, deviceId: device.id, sources: [...this.picked], kind: device.kind,
+        files, total: files.reduce((n, f) => n + f.size, 0),
+        code: null, step: 'connecting', why: '', network: false, doneBytes: 0, bytesPerSec: 0, saved: [],
       }
     } catch (e) {
       this.problem = String(e)
@@ -276,7 +379,26 @@ class QuickShare {
   }
 
   cancel() {
-    if (this.transfer && isActive(this.transfer)) call('quick_share_cancel', { id: this.transfer.id })
+    if (!this.transfer || !isActive(this.transfer)) return
+    this.endedHere = true
+    call('quick_share_cancel', { id: this.transfer.id })
+  }
+
+  /** After a failure: to the same device if it's still there, otherwise back to choosing one. */
+  retry() {
+    const t = this.transfer
+    if (!t?.sending || this.busy) return
+    this.transfer = null
+    const device = this.devices.find((d) => d.id === t.deviceId)
+    if (device) this.send(device)
+  }
+
+  /** After a success: the same files, for another device. */
+  sendToAnother() {
+    const t = this.transfer
+    if (!t?.sending || this.busy) return
+    this.transfer = null
+    this.setPicked(t.sources)
   }
 
   dismissTransfer() {
@@ -292,10 +414,15 @@ class QuickShare {
     }
     if (e.type === 'request') {
       this.transfer = {
-        id: e.id, sending: false, device: e.device, kind: e.kind, files: e.files, total: e.total,
-        code: e.code, step: 'asking', why: '', doneBytes: 0, bytesPerSec: 0, saved: [],
+        id: e.id, sending: false, device: e.device, deviceId: '', sources: [], kind: e.kind, files: e.files, total: e.total,
+        code: e.code, step: 'asking', why: '', network: false, doneBytes: 0, bytesPerSec: 0, saved: [],
       }
-      this.notify(`${e.device} wants to send you ${fileCount(e.files.length)}.`)
+      this.endedHere = false
+      this.notify(
+        `${e.device} wants to send you ${fileCount(e.files.length)}`,
+        `Code ${e.code}. Accept only if the other device shows the same code.`,
+        e.id,
+      )
       this.stayAwake()
       return
     }
@@ -314,7 +441,7 @@ class QuickShare {
         t.bytesPerSec = e.bytesPerSec
         break
       case 'saved':
-        t.saved.push(e.place)
+        t.saved.push({ name: e.name, place: e.place })
         break
       case 'finished':
         t.step = 'done'
@@ -323,19 +450,26 @@ class QuickShare {
       case 'failed':
         t.step = 'failed'
         t.why = e.why
+        t.network = e.network
         this.ended(t)
         break
     }
   }
 
   private ended(t: Transfer) {
+    const problem = t.step === 'failed' ? t.why : null
     const record: ShareRecord = {
       id: crypto.randomUUID(), date: Date.now(), sent: t.sending, device: t.device, files: t.files.map((f) => f.name),
-      bytes: t.total, problem: t.step === 'failed' ? t.why : null, saved: [...t.saved],
+      bytes: t.total, problem, saved: t.saved.map((f) => f.place),
+      sources: t.sources.length > MOST_REMEMBERED ? [] : t.sources.map((f) => f.path),
     }
     this.history = [record, ...this.history].slice(0, 50)
     this.saveHistory()
     call('quick_share_clear_notification')
+    if (this.endedHere && problem) this.transfer = null
+    else if (problem) this.notify('Quick Share stopped', problem)
+    else this.notify(t.sending ? `Sent to ${t.device}` : 'Saved to Downloads', fileNames(record.files))
+    this.endedHere = false
     if (t.sending && t.step === 'done') this.setPicked([])
     if (this.stopAfterTransfer) this.stopReceiving()
     this.stayAwake()
@@ -352,12 +486,13 @@ class QuickShare {
 
   // ---- System ----
 
-  private async notify(body: string) {
+  /** While the app isn't in front. `request` adds Accept and Decline. */
+  private async notify(title: string, body: string, request: number | null = null) {
     if (await windowFocused()) return
     // Answered, or gone, in the meantime.
-    if (!this.request) return
-    call('quick_share_notify', { body })
-    attention(false)
+    if (request !== null && this.request?.id !== request) return
+    call('quick_share_notify', { title, body, request })
+    if (request !== null) attention(false)
   }
 
   /** Keeps the PC from sleeping while it's visible or busy. */

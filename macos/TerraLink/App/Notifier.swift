@@ -13,6 +13,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     weak var model: AppModel?
+    /// Quick Share's notifications are its own business: the chosen action and their user info go there.
+    static var onQuickShare: ((String, [AnyHashable: Any]) -> Void)?
+    nonisolated static let quickShareKey = "quickShare"
     private let center = UNUserNotificationCenter.current()
     private var ringTimer: Timer?
     private let ringSound = NSSound(named: "Submarine") ?? NSSound(named: "Glass")
@@ -26,6 +29,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         )
         center.setNotificationCategories([
             UNNotificationCategory(identifier: ID.messageCategory, actions: [reply], intentIdentifiers: []),
+            UNNotificationCategory(identifier: QuickShareModel.notificationCategory, actions: [
+                // Not by someone else, on a locked Mac.
+                UNNotificationAction(identifier: QuickShareModel.acceptAction, title: "Accept", options: [.authenticationRequired]),
+                UNNotificationAction(identifier: QuickShareModel.declineAction, title: "Decline", options: []),
+            ], intentIdentifiers: []),
         ])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
@@ -125,7 +133,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let action = response.actionIdentifier
-        let channel = response.notification.request.content.userInfo[ID.channelKey] as? String
+        let info = response.notification.request.content.userInfo
+        if info[Self.quickShareKey] != nil {
+            Task { @MainActor in
+                if action != UNNotificationDismissActionIdentifier { Self.onQuickShare?(action, info) }
+                completionHandler()
+            }
+            return
+        }
+        let channel = info[ID.channelKey] as? String
         let replyText = (response as? UNTextInputNotificationResponse)?.userText
         Task { @MainActor in
             self.handle(action: action, channel: channel, replyText: replyText)

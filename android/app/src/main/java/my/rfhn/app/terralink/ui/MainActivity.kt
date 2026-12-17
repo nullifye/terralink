@@ -2,6 +2,7 @@ package my.rfhn.app.terralink.ui
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -21,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BackgroundHealth
 import my.rfhn.app.terralink.core.Channel
@@ -125,6 +127,10 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(Notifications.EXTRA_SHARE, false)) {
             intent.removeExtra(Notifications.EXTRA_SHARE)
             screen = Screen.QuickShare
+            IntentCompat.getParcelableArrayListExtra(intent, ShareActivity.EXTRA_FILES, Uri::class.java)?.let {
+                intent.removeExtra(ShareActivity.EXTRA_FILES)
+                QuickShareModel.receiveShared(it)
+            }
         }
     }
 
@@ -170,10 +176,8 @@ class MainActivity : ComponentActivity() {
                 onSettings = { screen = Screen.Settings },
                 onQuickShare = { screen = Screen.QuickShare },
             )
-            Screen.QuickShare -> {
-                BackHandler { screen = Screen.Radar }
-                QuickShareScreen(onBack = { screen = Screen.Radar })
-            }
+            // Has steps of its own to go back through.
+            Screen.QuickShare -> QuickShareScreen(onBack = { screen = Screen.Radar })
             is Screen.Chat -> {
                 BackHandler { screen = Screen.Radar }
                 ChatScreen(s.channel, onBack = { screen = Screen.Radar })

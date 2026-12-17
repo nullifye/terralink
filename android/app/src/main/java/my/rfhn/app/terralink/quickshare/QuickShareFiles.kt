@@ -6,8 +6,10 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
@@ -15,6 +17,7 @@ import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import android.util.Size
 import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
 import uniffi.terralink_core.QuickShareOpenFile
@@ -68,6 +71,30 @@ object QuickShareFiles {
 
     fun mimeOf(name: String): String =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+
+    /** Keeps access to a picked file, so that it can be sent again later. Not every app allows it. */
+    fun remember(ctx: Context, uri: Uri) {
+        runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
+    /** Gives back access that Recent doesn't need any more: Android only keeps so many. */
+    fun forgetExcept(ctx: Context, needed: Set<String>) {
+        runCatching {
+            ctx.contentResolver.persistedUriPermissions.filter { it.uri.toString() !in needed }.forEach {
+                ctx.contentResolver.releasePersistableUriPermission(it.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+    }
+
+    /** A small picture of it, or null when there is none. */
+    fun thumbnail(ctx: Context, uri: Uri): Bitmap? =
+        if (Build.VERSION.SDK_INT < 29) null else runCatching { ctx.contentResolver.loadThumbnail(uri, Size(160, 160), null) }.getOrNull()
+
+    /** On 2.4 GHz Wi-Fi, which makes big files slow. */
+    @Suppress("DEPRECATION") // Its replacement answers later and needs more permissions.
+    fun slowWifi(ctx: Context): Boolean = runCatching {
+        (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).connectionInfo.frequency in 2400..2500
+    }.getOrDefault(false)
 
     /** Null for something that can't be read as a file. */
     fun describe(ctx: Context, uri: Uri): PickedFile? = runCatching {

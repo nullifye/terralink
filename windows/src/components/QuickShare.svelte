@@ -1,20 +1,35 @@
-<!-- Quick Share: the same parts, in the same order and words, as in the Mac and Android apps. -->
+<!-- Quick Share, one step at a time: the same steps and words as in the Mac and Android apps. -->
 <script lang="ts">
-  import { bytes, fileNames, formatDateTime } from '../lib/format'
-  import { fileCount, quickShare as share, type DeviceKind } from '../lib/quickshare.svelte'
+  import { bytes, fileNames, formatDateTime, minSec } from '../lib/format'
+  import { fileCount, filesDone, percent, quickShare as share, timeLeft, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
   import Dialog from './Dialog.svelte'
   import Icon, { type IconName } from './Icon.svelte'
-  import ToggleSwitch from './ToggleSwitch.svelte'
+
+  /** Hundreds of rows would only slow the page down. */
+  const MAX_ROWS = 50
+  const kindIcon: Record<DeviceKind, IconName> = { phone: 'phone', tablet: 'tablet', laptop: 'laptop', unknown: 'question' }
 
   let renaming = $state(false)
   let newName = $state('')
 
-  const kindIcon: Record<DeviceKind, IconName> = { phone: 'phone', tablet: 'tablet', laptop: 'laptop', unknown: 'question' }
   const t = $derived(share.transfer)
   const title = $derived.by(() => {
-    if (!t) return ''
-    if (!t.sending && t.step === 'asking') return `${t.device} wants to send you ${fileCount(t.files.length)}`
-    return `${t.sending ? 'To' : 'From'} ${t.device}`
+    if (!t) return share.picked.length ? 'Send' : 'Quick Share'
+    if (t.step === 'moving') return t.sending ? 'Sending' : 'Receiving'
+    return t.sending ? 'Send' : 'Receive'
+  })
+  /** null where there is nothing to go back to: a running transfer goes on when another page is opened. */
+  const back = $derived.by(() => {
+    if (t) return share.busy ? null : () => share.dismissTransfer()
+    return share.picked.length && !share.busy ? () => share.clearPicked() : null
+  })
+
+  // A failure: the first sentence says what happened, the rest what to do.
+  const why = $derived.by(() => {
+    const [first, ...rest] = (t?.why ?? '').split('. ')
+    const p = t ? percent(t) : 0
+    const more = p > 0 && p < 100 ? `It stopped at ${p}%, so the files have to be sent again from the beginning.` : rest.join('. ')
+    return { first: first.replace(/\.$/, ''), more }
   })
 
   // The code as one path, so no hairlines show between squares, with the empty border scanners need.
@@ -23,6 +38,8 @@
     (share.code ?? []).flatMap((row, y) => row.map((on, x) => (on ? `M${x + BORDER} ${y + BORDER}h1v1h-1z` : ''))).join(''),
   )
   const side = $derived((share.code?.length ?? 0) + 2 * BORDER)
+
+  const count = (n: number) => (n === 1 ? '1 file' : `${n} files`)
 
   function startRename() {
     newName = share.name
@@ -35,155 +52,228 @@
   }
 </script>
 
-<div class="page scroll">
-  <header>
-    <h1 class="title">Quick Share</h1>
-    <p class="secondary">Send files to nearby phones and computers, or get files from them. They don't need TerraLink, and the files don't go over the internet.</p>
-  </header>
+{#snippet rowButton(r: ShareRecord)}
+  {#if r.sent && r.sources?.length}
+    <button class="btn" onclick={() => share.resend(r)}>{r.problem ? 'Retry' : 'Resend'}</button>
+  {:else if r.saved.length === 1}
+    <button class="btn" onclick={() => share.openFile(r.saved[0])}>Open</button>
+  {:else if r.saved.length}
+    <button class="btn" onclick={() => share.showFiles(r.saved)}>Show in folder</button>
+  {/if}
+{/snippet}
 
-  {#if t}
-    <section class="card" aria-label={title}>
-      <div class="top">
-        <Icon name={kindIcon[t.kind]} size={24} />
-        <div class="grow">
-          <div class="body-strong">{title}</div>
-          <div class="secondary names">{fileNames(t.files.map((f) => f.name))} · {bytes(t.total)}</div>
-        </div>
-        {#if !share.busy}
-          <button class="subtle square" title="Close" aria-label="Close" onclick={() => share.dismissTransfer()}><Icon name="dismiss" size={14} /></button>
+<div class="frame">
+  <div class="page scroll">
+    <header>
+      {#if back}
+        <button class="subtle square" title="Back" aria-label="Back" onclick={back}><Icon name="back" size={20} /></button>
+      {/if}
+      <div>
+        <h1 class="title">{title}</h1>
+        {#if !t && !share.picked.length}
+          <p class="secondary">Works with any phone or computer that has Quick Share. Files never go over the internet.</p>
         {/if}
       </div>
-      {#if t.step === 'connecting'}
-        <div class="row">
-          <span class="spinner" aria-hidden="true"></span><span class="grow">Connecting…</span>
-          <button class="btn" onclick={() => share.cancel()}>Cancel</button>
-        </div>
-      {:else if t.step === 'asking'}
-        <div class="row">
-          <div class="grow">
-            {#if t.code}
-              <div class="code mono selectable">{t.code}</div>
-              <div class="secondary">Check that the other device shows the same code.</div>
+    </header>
+
+    {#if t}
+      <div class="step">
+        {#if t.step === 'connecting' || t.step === 'asking'}
+          <span class="circle big-circle"><Icon name={kindIcon[t.kind]} size={38} /></span>
+          <h2 class="subtitle">{t.sending ? `Sending to ${t.device}` : `${t.device} wants to send you ${fileCount(t.files.length)}`}</h2>
+          <p class="secondary names">{fileNames(t.files.map((f) => f.name))} · {bytes(t.total)}</p>
+          {#if t.code}
+            <div class="digits-row" role="img" aria-label="Code {t.code}">
+              {#each t.code as digit}<span class="card digit">{digit}</span>{/each}
+            </div>
+            <p>Continue only if the other device shows the same code.</p>
+          {/if}
+          {#if t.sending}
+            <div class="wait secondary" role="status">
+              <span class="spinner" aria-hidden="true"></span>{t.step === 'connecting' ? 'Connecting…' : 'Waiting for an answer…'}
+            </div>
+            <div class="buttons"><button class="btn" onclick={() => share.cancel()}>Cancel</button></div>
+          {:else}
+            <div class="buttons">
+              <button class="btn accent" onclick={() => share.answer(true)}>Accept</button>
+              <button class="btn" onclick={() => share.answer(false)}>Decline</button>
+            </div>
+          {/if}
+        {:else if t.step === 'moving'}
+          {@const p = percent(t)}
+          {@const done = filesDone(t)}
+          <div class="body-strong names">{t.sending ? 'To' : 'From'} {t.device}</div>
+          <div class="ring" role="progressbar" aria-label={title} aria-valuemin="0" aria-valuemax="100" aria-valuenow={p}>
+            <svg viewBox="0 0 100 100" aria-hidden="true">
+              <circle class="track" cx="50" cy="50" r="46" />
+              {#if p > 0}<circle class="part" cx="50" cy="50" r="46" pathLength="100" stroke-dasharray="{p} 100" />{/if}
+            </svg>
+            <div class="in-ring">
+              <span class="percent">{p}%</span>
+              <span class="secondary digits">{bytes(t.doneBytes)} of {bytes(t.total)}</span>
+            </div>
+          </div>
+          <div class="left">{timeLeft(t) ?? 'Starting…'}</div>
+          {#if t.bytesPerSec > 0}<div class="secondary digits">{bytes(t.bytesPerSec)}/s</div>{/if}
+          <ul class="card">
+            {#each t.files.slice(0, MAX_ROWS) as f, i}
+              <li>
+                <span class="grow ellipsis" title={f.name}>{f.name}</span>
+                <span class={i < done ? 'good' : i === done ? 'now' : 'secondary'}>{i < done ? 'Done' : i === done ? 'Now' : 'Next'}</span>
+              </li>
+            {/each}
+            {#if t.files.length > MAX_ROWS}<li class="secondary">and {t.files.length - MAX_ROWS} more</li>{/if}
+          </ul>
+          <p class="secondary">You can leave this page.</p>
+          <div class="buttons"><button class="btn" onclick={() => share.cancel()}>Cancel</button></div>
+        {:else if t.step === 'done'}
+          <span class="circle mark ok"><Icon name="tick" size={48} /></span>
+          <h2 class="subtitle">{t.sending ? 'Sent' : 'Saved to Downloads'}</h2>
+          <p class="secondary names">{count(t.files.length)} · {bytes(t.total)} · {t.sending ? 'To' : 'From'} {t.device}</p>
+          {@const rows = t.sending ? t.files.map((f) => ({ name: f.name, place: '' })) : t.saved}
+          {#if rows.length}
+            <ul class="card">
+              {#each rows.slice(0, MAX_ROWS) as f}
+                <li>
+                  <span class="grow ellipsis" title={f.name}>{f.name}</span>
+                  {#if f.place}<button class="subtle now" aria-label="Open {f.name}" onclick={() => share.openFile(f.place)}>Open</button>{/if}
+                </li>
+              {/each}
+              {#if rows.length > MAX_ROWS}<li class="secondary">and {rows.length - MAX_ROWS} more</li>{/if}
+            </ul>
+          {/if}
+          <div class="buttons">
+            <button class="btn accent" onclick={() => share.dismissTransfer()}>Done</button>
+            {#if t.sending}
+              <button class="btn" onclick={() => share.sendToAnother()}>Send to another device</button>
+            {:else}
+              <button class="btn" onclick={() => share.showFiles(t.saved.map((f) => f.place))}>Show in folder</button>
             {/if}
           </div>
-          {#if t.sending}
-            <span class="secondary">Waiting for an answer…</span>
-            <button class="btn" onclick={() => share.cancel()}>Cancel</button>
-          {:else}
-            <button class="btn accent" onclick={() => share.answer(true)}>Accept</button>
-            <button class="btn" onclick={() => share.answer(false)}>Decline</button>
+        {:else}
+          <span class="circle mark no"><Icon name={t.network ? 'wifiOff' : 'important'} size={44} /></span>
+          <div role="alert">
+            <h2 class="subtitle">{why.first}</h2>
+            {#if why.more}<p>{why.more}</p>{/if}
+          </div>
+          {#if t.network}
+            <div class="card helps">
+              <div class="body-strong">What helps</div>
+              <div>Keep both devices on the same Wi-Fi, closer to the router.</div>
+            </div>
           {/if}
-        </div>
-      {:else if t.step === 'moving'}
-        {@const percent = Math.min(100, (t.doneBytes / Math.max(t.total, 1)) * 100)}
-        <div class="progress" role="progressbar" aria-label={title} aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(percent)}>
-          <div class="bar" style="width:{percent}%"></div>
-        </div>
-        <div class="row">
-          <span class="grow secondary digits">{bytes(t.doneBytes)} of {bytes(t.total)}{t.bytesPerSec > 0 ? ` · ${bytes(t.bytesPerSec)}/s` : ''}</span>
-          <button class="btn" onclick={() => share.cancel()}>Cancel</button>
-        </div>
-      {:else if t.step === 'done'}
-        <div class="row">
-          <span class="good"><Icon name="check" size={16} /></span>
-          <span class="grow good">{t.sending ? 'Sent' : 'Saved to Downloads'}</span>
-          {#if t.saved.length === 1}<button class="btn" onclick={() => share.openFile(t.saved[0])}>Open</button>{/if}
-          {#if t.saved.length}<button class="btn" onclick={() => share.showFiles(t.saved)}>Show in folder</button>{/if}
-        </div>
-      {:else}
-        <div class="row bad" role="alert"><Icon name="warning" size={16} /><span class="grow">{t.why}</span></div>
-      {/if}
-    </section>
-  {/if}
-
-  <section class="card">
-    <div class="row">
-      <Icon name="receive" size={20} />
-      <h2 class="body-strong grow">Receive</h2>
-      <ToggleSwitch checked={share.receivingUntil !== null} label="Receive" onchange={(on) => share.setReceiving(on)} />
-    </div>
-    <div class="name">
-      <span class="secondary">This device's name:</span>
-      <button class="subtle" title="Change the name other devices see" disabled={share.busy} onclick={startRename}>
-        <span class="body-strong ellipsis">{share.name}</span><Icon name="edit" size={14} />
-      </button>
-    </div>
-    {#if share.receivingUntil !== null}
-      <p class="secondary">Visible for {share.minutesLeft} more {share.minutesLeft === 1 ? 'minute' : 'minutes'}. Anyone on the same Wi-Fi can see this name.</p>
-      <p class="secondary">On the other device, share a file, choose Quick Share and pick this name. You'll be asked before anything is saved to Downloads.</p>
-    {:else}
-      <p class="secondary">Turn on to let nearby devices find this one for 10 minutes.</p>
-    {/if}
-  </section>
-
-  <section class="card">
-    <div class="row">
-      <Icon name="sendOutline" size={20} />
-      <h2 class="body-strong grow">Send</h2>
-      <button class="btn" disabled={share.busy || share.choosing} onclick={() => share.chooseFiles()}>{share.picked.length ? 'Add Files…' : 'Choose Files…'}</button>
-    </div>
-    {#if !share.picked.length}
-      <p class="secondary">Choose files first, up to 4 GB each. Then pick a device, or scan a code with it.</p>
-    {:else}
-      <ul>
+          <div class="buttons">
+            {#if t.sending}
+              <button class="btn accent" onclick={() => share.retry()}>Try again</button>
+            {:else}
+              <button class="btn accent" onclick={() => share.dismissTransfer()}>Done</button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {:else if share.picked.length}
+      <ul class="card">
         {#each share.picked as f (f.path)}
-          <li class="row file">
-            <span class="secondary"><Icon name="document" size={16} /></span>
+          <li>
             <span class="grow ellipsis" title={f.path}>{f.name}</span>
             <span class="secondary digits">{bytes(f.size)}</span>
-            <button class="subtle square" title="Remove" aria-label="Remove {f.name}" disabled={share.busy} onclick={() => share.unpick(f)}><Icon name="dismiss" size={12} /></button>
+            <button class="subtle square" title="Remove" aria-label="Remove {f.name}" disabled={share.busy} onclick={() => share.unpick(f)}><Icon name="dismiss" size={14} /></button>
           </li>
         {/each}
+        <li>
+          <span class="grow body-strong">{count(share.picked.length)} · {bytes(share.picked.reduce((n, f) => n + f.size, 0))}</span>
+          <button class="subtle now" disabled={share.busy || share.choosing} onclick={() => share.chooseFiles()}>Add Files…</button>
+        </li>
       </ul>
       <div class="targets">
-        <div class="grow near">
-          <h3 class="body-strong">Nearby devices</h3>
-          {#if !share.devices.length}
-            <div class="row"><span class="spinner" aria-hidden="true"></span><span class="secondary">Looking…</span></div>
-          {/if}
-          {#each share.devices as d (d.id)}
-            <button class="device" disabled={share.busy} onclick={() => share.send(d)}>
-              <Icon name={kindIcon[d.kind]} size={20} />
-              <span class="grow ellipsis">{d.name}</span>
-              <span class="go">Send</span>
-            </button>
-          {/each}
-          <p class="secondary">Put both devices on the same Wi-Fi. Phones usually appear only after they scan the code.</p>
-        </div>
-        {#if share.code}
-          <div class="scan">
-            <svg viewBox="0 0 {side} {side}" role="img" aria-label="Quick Share QR code" class:dim={share.busy} shape-rendering="crispEdges"><path d={path} /></svg>
-            <div class="caption secondary">Scan with the phone's camera</div>
+        <section class="card near">
+          <div class="head">
+            <h2 class="body-strong grow">Click a device</h2>
+            <span class="spinner" aria-hidden="true"></span><span class="secondary">{share.starting ? 'Connecting…' : 'Looking…'}</span>
           </div>
+          {#if !share.devices.length}
+            <p class="secondary">Devices on the same Wi-Fi appear here. On a computer, turn on receiving first.</p>
+          {/if}
+          <div class="devices">
+            {#each share.devices as d (d.id)}
+              <button class="device" disabled={share.busy} aria-label="Send to {d.name}" onclick={() => share.send(d)}>
+                <span class="circle"><Icon name={kindIcon[d.kind]} size={30} /></span>
+                <span class="device-name">{d.name}</span>
+              </button>
+            {/each}
+          </div>
+          <p class="secondary last">Both devices need the same Wi-Fi.</p>
+        </section>
+        {#if share.code}
+          <section class="card scan">
+            <svg viewBox="0 0 {side} {side}" role="img" aria-label="Quick Share QR code" class:dim={share.busy} shape-rendering="crispEdges"><path d={path} /></svg>
+            <h2 class="body-strong">Sending to a phone?</h2>
+            <p class="secondary">Scan this with its camera. Phones usually appear only after that.</p>
+          </section>
         {/if}
       </div>
-    {/if}
-  </section>
-
-  {#if share.history.length}
-    <section class="card">
-      <div class="row">
-        <Icon name="clock" size={20} />
-        <h2 class="body-strong grow">History</h2>
-        <button class="btn" onclick={() => share.clearHistory()}>Clear</button>
-      </div>
-      <ul>
-        {#each share.history as r (r.id)}
-          <li class="row past">
-            <span class="secondary"><Icon name={r.sent ? 'up' : 'down'} size={16} label={r.sent ? 'Sent' : 'Received'} /></span>
-            <div class="grow">
-              <div class="ellipsis">{fileNames(r.files)}</div>
-              <div class="caption secondary">{r.sent ? 'To' : 'From'} {r.device} · {bytes(r.bytes)} · {formatDateTime(r.date / 1000)}</div>
-              {#if r.problem}<div class="caption bad">{r.problem}</div>{/if}
-            </div>
-            {#if r.saved.length}
-              <button class="subtle square" title="Show in folder" aria-label="Show in folder" onclick={() => share.showFiles(r.saved)}><Icon name="folder" size={16} /></button>
+    {:else}
+      <div class="tiles">
+        <section class="tile send">
+          <Icon name="bigUp" size={44} />
+          <div class="space"></div>
+          <h2 class="subtitle">Send</h2>
+          <p>Drop files here</p>
+          <div class="actions">
+            <button class="btn choose" disabled={share.choosing} onclick={() => share.chooseFiles()}>Choose Files…</button>
+          </div>
+        </section>
+        <section class="tile card">
+          <div class="head">
+            <span class="now"><Icon name="bigDown" size={44} /></span>
+            <span class="grow"></span>
+            {#if share.receivingUntil !== null}
+              <div class="clock"><span>{minSec(share.secondsLeft)}</span><span class="secondary">minutes left</span></div>
             {/if}
-          </li>
-        {/each}
-      </ul>
-    </section>
-  {/if}
+          </div>
+          <div class="space"></div>
+          {#if share.receivingUntil === null}
+            <h2 class="subtitle">Receive</h2>
+            <p class="secondary">Be visible to nearby devices for 10 minutes</p>
+            <div class="actions"><button class="btn" onclick={() => share.setReceiving(true)}>Turn On</button></div>
+          {:else}
+            <h2 class="subtitle">Receiving is on</h2>
+            <p class="secondary">Others on this Wi-Fi see this computer as</p>
+            <button class="subtle name" title="Change the name other devices see" onclick={startRename}>
+              <span class="body-strong ellipsis">{share.name}</span><span class="now"><Icon name="edit" size={16} /></span>
+            </button>
+            <div class="actions">
+              <button class="btn" onclick={() => share.setReceiving(false)}>Stop</button>
+              <button class="btn" onclick={() => share.addTime()}>Add 10 minutes</button>
+            </div>
+          {/if}
+        </section>
+      </div>
+
+      {#if share.history.length}
+        <div class="head recent">
+          <h2 class="body-strong grow">Recent</h2>
+          <button class="subtle now" onclick={() => share.clearHistory()}>Clear</button>
+        </div>
+        <ul class="card">
+          {#each share.history as r (r.id)}
+            <li class="past">
+              <span class="badge" class:no={r.problem} class:ok={!r.problem && !r.sent}>
+                <Icon name={r.problem ? 'warning' : r.sent ? 'up' : 'down'} size={18} label={r.sent ? 'Sent' : 'Received'} />
+              </span>
+              <div class="grow">
+                <div class="ellipsis">{fileNames(r.files)}</div>
+                <div class="caption secondary ellipsis">{r.sent ? 'To' : 'From'} {r.device} · {formatDateTime(r.date / 1000)}</div>
+                {#if r.problem}<div class="caption bad">{r.problem}</div>{/if}
+              </div>
+              {@render rowButton(r)}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+  </div>
+  {#if share.dropping}<div class="drop"><span class="subtitle">Drop to send</span></div>{/if}
 </div>
 
 {#if renaming}
@@ -199,52 +289,135 @@
 {/if}
 
 <style>
-  .page { height: 100%; padding: 28px 40px 40px; }
-  .page > * { max-width: 680px; margin-left: auto; margin-right: auto; }
-  header { margin-bottom: 20px; }
+  .frame { position: relative; height: 100%; }
+  .page { height: 100%; padding: 28px 32px 40px; }
+  .page > * { max-width: 780px; margin-left: auto; margin-right: auto; }
+  h1, h2, p, ul { margin: 0; }
+  h2.body-strong { font-size: 14px; line-height: 20px; }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
   header p { margin-top: 4px; }
-  h1, h2, h3, p, ul { margin: 0; }
-  h2, h3 { font-size: 14px; line-height: 20px; }
-  ul { padding: 0; list-style: none; }
-  section { display: flex; flex-direction: column; gap: 10px; padding: 16px; margin-bottom: 12px; }
-  .top { display: flex; align-items: flex-start; gap: 12px; }
-  .row { display: flex; align-items: center; gap: 10px; }
   .grow { flex: 1; min-width: 0; }
-  .names { overflow-wrap: anywhere; }
+  .head { display: flex; align-items: flex-start; gap: 8px; }
   .digits { font-variant-numeric: tabular-nums; }
-  .name { display: flex; align-items: center; gap: 2px; }
-  .name .subtle { min-width: 0; }
-  .code { font-size: 26px; line-height: 34px; font-weight: 600; }
-  .good { color: var(--success); display: inline-flex; }
+  .now { color: var(--accent-text); }
+  .good { color: var(--success); }
   .bad { color: var(--caution); }
-  .file { min-height: 32px; }
-  /* The icon in line with the name. */
-  .file > .secondary, .past > .secondary { display: inline-flex; }
-  .past > .secondary { margin-top: 2px; }
-  .past { align-items: flex-start; padding: 6px 0; }
-  .progress { height: 4px; border-radius: 2px; background: var(--divider); overflow: hidden; }
-  .bar { height: 100%; border-radius: 2px; background: var(--accent); transition: width 0.25s linear; }
-  .targets { display: flex; align-items: flex-start; gap: 24px; padding-top: 12px; border-top: 1px solid var(--divider); }
-  .near { display: flex; flex-direction: column; gap: 8px; }
+  .names { overflow-wrap: anywhere; }
+
+  ul { padding: 0; list-style: none; }
+  li { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 8px 4px 16px; }
+  li + li { border-top: 1px solid var(--divider); }
+  li > :last-child:not(button) { margin-right: 8px; }
+
+  /* Start */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .tile { display: flex; flex-direction: column; align-items: flex-start; min-height: 220px; padding: 20px; border-radius: var(--radius-lg); }
+  .tile > .head { align-self: stretch; }
+  .tile.send { background: var(--accent); color: var(--on-accent); }
+  .space { flex: 1; min-height: 12px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  /* The tile's colours the other way round. */
+  .btn.choose, .btn.choose:hover:not(:disabled), .btn.choose:active:not(:disabled) {
+    border-color: transparent;
+    background: var(--on-accent);
+    color: var(--accent);
+  }
+  .btn.choose:hover:not(:disabled) { opacity: 0.9; }
+  .btn.choose:focus-visible { outline-color: var(--on-accent); outline-offset: 2px; }
+  .clock { display: flex; flex-direction: column; align-items: flex-end; }
+  .clock > :first-child { font: 600 28px/34px var(--font-display); font-variant-numeric: tabular-nums; }
+  .name { display: flex; align-items: center; gap: 6px; max-width: 100%; margin-left: -8px; }
+  .recent { align-items: center; margin-top: 24px; margin-bottom: 6px; }
+  .past { min-height: 60px; padding: 8px 16px; }
+  .past > .btn { margin-right: 0; }
+  .badge { display: inline-flex; padding: 9px; border-radius: 8px; background: #0062cc; color: #fff; }
+
+  /* White on these reads well in both themes. */
+  .ok { background: #1f7a38; color: #fff; }
+  .no { background: #b34700; color: #fff; }
+
+  /* Send */
+  .targets { display: flex; align-items: stretch; gap: 16px; margin-top: 16px; }
+  .near { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 16px; padding: 18px; }
+  .near .head { align-items: center; }
+  .last { margin-top: auto; }
+  .devices { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; }
   .device {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 10px;
-    min-height: 40px;
-    padding: 0 12px;
-    border: 1px solid var(--card-stroke);
-    border-radius: var(--radius);
-    background: var(--control);
-    text-align: left;
+    gap: 8px;
+    padding: 8px 4px;
+    border: 0;
+    border-radius: var(--radius-lg);
+    background: transparent;
   }
-  .device:hover:not(:disabled) { background: var(--control-hover); }
+  .device:hover:not(:disabled) { background: var(--subtle-hover); }
+  .device:active:not(:disabled) { background: var(--subtle-pressed); }
   .device:disabled { color: var(--text-disabled); }
   .device:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
-  .device:not(:disabled) .go { color: var(--accent-text); }
-  .scan { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .device-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-weight: 600;
+  }
+  .circle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 72px;
+    height: 72px;
+    flex: none;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent-text);
+  }
+  .scan { display: flex; flex-direction: column; align-items: center; width: 236px; flex: none; padding: 18px; text-align: center; }
   /* Dark on white in both themes, or scanners can't read it. */
-  .scan svg { width: 172px; height: 172px; border-radius: var(--radius); background: #fff; fill: #000; }
+  .scan svg { width: 184px; height: 184px; margin-bottom: 10px; border-radius: var(--radius); background: #fff; fill: #000; }
   .scan .dim { opacity: 0.2; }
+
+  /* A transfer */
+  .step { display: flex; flex-direction: column; align-items: center; max-width: 440px; text-align: center; }
+  .step > .card { align-self: stretch; margin-top: 20px; text-align: left; }
+  .step h2 { margin-top: 16px; overflow-wrap: anywhere; }
+  .step p { margin-top: 6px; }
+  .step .digits-row + p { margin-top: 14px; }
+  .step > .card + p { margin-top: 18px; }
+  .big-circle { width: 88px; height: 88px; }
+  .circle.mark { width: 100px; height: 100px; color: #fff; }
+  .circle.ok { background: #1f7a38; }
+  .circle.no { background: #b34700; }
+  .digits-row { display: flex; gap: 10px; margin-top: 24px; }
+  .digit { display: flex; align-items: center; justify-content: center; width: 56px; height: 70px; font: 600 38px/1 var(--font-display); }
+  .wait { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+  .buttons { display: flex; align-self: stretch; gap: 10px; margin-top: 20px; }
+  .buttons .btn { flex: 1; min-height: 40px; }
+  .ring { position: relative; width: 200px; height: 200px; margin: 16px 0; }
+  .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); fill: none; stroke: var(--accent); stroke-width: 7; }
+  .track { opacity: 0.18; }
+  .part { stroke-linecap: round; transition: stroke-dasharray 0.25s linear; }
+  .in-ring { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .percent { font: 600 44px/52px var(--font-display); font-variant-numeric: tabular-nums; }
+  .left { font: 600 18px/26px var(--font-display); }
+  .helps { display: flex; flex-direction: column; gap: 6px; padding: 16px; }
+
+  .drop {
+    position: absolute;
+    inset: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 3px dashed var(--accent);
+    border-radius: var(--radius-lg);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    pointer-events: none;
+  }
+  .drop span { padding: 12px 24px; border-radius: 999px; background: var(--flyout); box-shadow: var(--shadow-flyout); }
   .spinner {
     width: 16px;
     height: 16px;

@@ -627,7 +627,7 @@ interface QuickShareEvent {
     Progress(u64 done, u64 total, u64 bytes_per_sec); // at most 4 a second
     FileSaved(string name, string place);
     Finished();
-    Failed(string why);
+    Failed(string why, boolean network); // network: better Wi-Fi may help
 };
 
 // Invoked on Quick Share's own threads: hand off to the UI thread quickly.

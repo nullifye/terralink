@@ -17,7 +17,7 @@ mod imp {
     pub fn incoming_call(_app: &AppHandle, _name: &str, _ptt: bool) {}
     pub fn clear_call(_app: &AppHandle) {}
     pub fn clear(_app: &AppHandle, _key: &str) {}
-    pub fn quick_share(_app: &AppHandle, _body: &str) {}
+    pub fn quick_share(_app: &AppHandle, _title: &str, _body: &str, _request: Option<u64>) {}
     pub fn clear_quick_share(_app: &AppHandle) {}
 }
 
@@ -105,10 +105,16 @@ mod imp {
                 }
                 let _ = app.emit("call-action", action.to_string());
             }
-            Some(("quickshare", _)) => {
-                crate::show_main(app);
-                let _ = app.emit("open-quick-share", ());
-            }
+            Some(("quickshare", what)) => match what.split_once(':').and_then(|(a, id)| Some((a, id.parse::<u64>().ok()?))) {
+                // Through the screen, which keeps track of the transfer. It needn't be showing.
+                Some((action, id)) => {
+                    let _ = app.emit("quick-share-answer", serde_json::json!({ "id": id, "accept": action == "accept" }));
+                }
+                None => {
+                    crate::show_main(app);
+                    let _ = app.emit("open-quick-share", ());
+                }
+            },
             _ => crate::show_main(app),
         }
     }
@@ -152,10 +158,16 @@ mod imp {
         remove(&tag(key), "messages");
     }
 
-    /// Someone wants to send files. The answer is given in the app, where the code is.
-    pub fn quick_share(_app: &AppHandle, body: &str) {
+    /// Someone wants to send files (`request` is its id), or how a transfer ended.
+    pub fn quick_share(_app: &AppHandle, title: &str, body: &str, request: Option<u64>) {
+        let actions = request.map_or_else(String::new, |id| {
+            format!(
+                r#"<actions><action content="Accept" arguments="quickshare:accept:{id}" activationType="foreground"/><action content="Decline" arguments="quickshare:decline:{id}" activationType="foreground"/></actions>"#
+            )
+        });
         let xml = format!(
-            r#"<toast launch="quickshare:open"><visual><binding template="ToastGeneric"><text>Quick Share</text><text>{b}</text></binding></visual></toast>"#,
+            r#"<toast launch="quickshare:open"><visual><binding template="ToastGeneric"><text>{t}</text><text>{b}</text></binding></visual>{actions}</toast>"#,
+            t = escape(title),
             b = escape(body),
         );
         let _ = show(&xml, "quickshare", "quickshare");

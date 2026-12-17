@@ -30,6 +30,9 @@ import my.rfhn.app.terralink.quickshare.ShareStep
 class QuickShareService : Service() {
     companion object {
         const val ACTION_STOP = "my.rfhn.app.terralink.SHARE_STOP"
+        const val ACTION_ACCEPT = "my.rfhn.app.terralink.SHARE_ACCEPT"
+        const val ACTION_DECLINE = "my.rfhn.app.terralink.SHARE_DECLINE"
+        const val EXTRA_ID = "id"
 
         /** False when Android refuses a start from the background; the transfer goes on while it can. */
         fun start(ctx: Context): Boolean = runCatching {
@@ -69,8 +72,10 @@ class QuickShareService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            if (QuickShareModel.state.value.busy) QuickShareModel.cancel() else QuickShareModel.setReceiving(false)
+        when (intent?.action) {
+            ACTION_STOP -> if (QuickShareModel.state.value.busy) QuickShareModel.cancel() else QuickShareModel.setReceiving(false)
+            ACTION_ACCEPT -> QuickShareModel.answer(true, intent.getLongExtra(EXTRA_ID, -1).toULong())
+            ACTION_DECLINE -> QuickShareModel.answer(false, intent.getLongExtra(EXTRA_ID, -1).toULong())
         }
         // After the app's process ended there is nothing to carry on with.
         return START_NOT_STICKY
@@ -84,7 +89,7 @@ class QuickShareService : Service() {
             ShareStep.MOVING -> Notice(
                 title,
                 "${Formatter.formatShortFileSize(this, t.doneBytes)} of ${Formatter.formatShortFileSize(this, t.total)}",
-                (t.doneBytes * 100 / t.total.coerceAtLeast(1)).toInt().coerceIn(0, 100), "Cancel",
+                t.percent, "Cancel",
             )
             else -> Notice(title, "Waiting for an answer…", null, "Cancel")
         }

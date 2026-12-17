@@ -68,7 +68,7 @@ pub enum QuickShareEvent {
     Progress { done: u64, total: u64, bytes_per_sec: u64 },
     FileSaved { name: String, place: String },
     Finished,
-    Failed { why: String },
+    Failed { why: String, network: bool },
 }
 
 /// A file the app opened, for Android, where picked files have no path. Closed here.
@@ -194,7 +194,7 @@ impl Events for Forward {
                 }
                 Event::FileSaved { name, place } => QuickShareEvent::FileSaved { name, place },
                 Event::Finished => QuickShareEvent::Finished,
-                Event::Failed(e) => QuickShareEvent::Failed { why: e.explain(quickshare::is_sending(id)).into() },
+                Event::Failed(e) => QuickShareEvent::Failed { network: e.is_network(), why: e.explain(quickshare::is_sending(id)).into() },
             },
         );
     }
