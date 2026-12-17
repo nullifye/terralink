@@ -366,8 +366,8 @@ mod imp {
     /// is still on Bluetooth.
     pub struct Host {
         host: ble::Host,
-        /// Set if the adapter can't send both announcements.
-        _beacon: Option<crate::ble::Quiet>,
+        /// Not every adapter can send TerraLink's own signal too. It's back when receiving ends.
+        _beacon: crate::ble::Quiet,
     }
 
     impl Host {
@@ -381,14 +381,15 @@ mod imp {
                 log("a device connected over Bluetooth".into());
                 app.state::<QuickShare>().accept_bluetooth(link, || Wifi::new(log, Box::new(Quiet::new(&app))));
             });
-            for alone in [false, true] {
-                let beacon = alone.then(|| crate::ble::quiet(false));
-                match ble::Host::start(advert, connected.clone(), log) {
-                    Ok(host) => return Some(Self { host, _beacon: beacon }),
-                    Err(e) => log(format!("{e}; without TerraLink's own signal: {alone}")),
+            // First, or Windows refuses for as long as both want to announce: 11 s were lost that way.
+            let beacon = crate::ble::quiet(false);
+            match ble::Host::start(advert, connected, log) {
+                Ok(host) => Some(Self { host, _beacon: beacon }),
+                Err(e) => {
+                    log(e);
+                    None
                 }
             }
-            None
         }
 
         /// Nobody new finds this PC, but a transfer goes on.
