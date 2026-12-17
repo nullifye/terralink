@@ -822,7 +822,7 @@ mod bluetooth {
     };
     use std::{
         os::unix::net::UnixStream,
-        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
 
     /// A pretend Wi-Fi network on this computer.
@@ -871,9 +871,35 @@ mod bluetooth {
         }
     }
 
+    /// Refuses to write once either side has hung up. Linux and Android do that, a Mac doesn't.
+    struct UntilHangUp(Box<dyn Write + Send>, Arc<AtomicBool>);
+
+    impl Write for UntilHangUp {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.1.load(SeqCst) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
     fn pair() -> (Link, Link) {
         let (a, b) = UnixStream::pair().unwrap();
-        (Link::channel(a).unwrap(), Link::channel(b).unwrap())
+        let over = Arc::new(AtomicBool::new(false));
+        let end = |s| {
+            let Link { read, write, close, bluetooth } = Link::channel(s).unwrap();
+            let (write, over) = (Box::new(UntilHangUp(write, over.clone())), over.clone());
+            let close = Arc::new(move || {
+                over.store(true, SeqCst);
+                close();
+            });
+            Link { read, write, close, bluetooth }
+        };
+        (end(a), end(b))
     }
 
     struct Sent {
@@ -1032,6 +1058,21 @@ mod bluetooth {
         // Both before and after the move, in both directions.
         assert_eq!(run(ble::connect(a, air).unwrap(), false, &done), (true, true));
         assert_eq!(server.join().unwrap(), (true, true));
+    }
+
+    /// The device that is done with Bluetooth first closes it, before the other one has confirmed
+    /// the last packet.
+    #[test]
+    fn the_last_packet_counts_after_a_hang_up() {
+        let (a, b) = pair();
+        let server = thread::spawn(move || ble::serve(b, Arc::new(Air::default()), &[]).unwrap());
+        let mut a = ble::connect(a, Arc::new(Air::default())).unwrap();
+        let mut b = server.join().unwrap();
+        write_frame(&mut a.write, b"last").unwrap();
+        (a.close)();
+        let until = Instant::now() + Duration::from_secs(5);
+        assert_eq!(read_frame(&mut *b.read, 100, until).unwrap(), &b"last"[..]);
+        assert!(read_frame(&mut *b.read, 100, until).is_err());
     }
 
     #[test]

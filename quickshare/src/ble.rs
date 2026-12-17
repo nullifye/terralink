@@ -253,10 +253,12 @@ impl PacketReader {
             let p = read_packet(&mut *self.read, MAX_FRAME + 7, deadline)?;
             if p.len() > SERVICE_ID.len() && p.starts_with(&SERVICE_ID) {
                 let ack = SocketAck { service: Some(SERVICE_ID.to_vec()), size: i32::try_from(p.len()).ok() };
-                write_control(
+                // The other side may have hung up already, once it has sent everything. What it
+                // sent still counts.
+                let _ = write_control(
                     &self.write,
                     &SocketControl { kind: Some(control::ACK), introduction: None, ack: Some(ack) },
-                )?;
+                );
                 (self.packet, self.at) = (p, SERVICE_ID.len());
                 return Ok(());
             }
