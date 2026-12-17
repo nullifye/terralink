@@ -10,7 +10,7 @@ use windows::Devices::Bluetooth::Advertisement::{
 };
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicProperties, GattLocalCharacteristicParameters, GattServiceProvider,
-    GattServiceProviderAdvertisingParameters,
+    GattServiceProviderAdvertisementStatusChangedEventArgs, GattServiceProviderAdvertisingParameters,
 };
 use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothConnectionStatus, BluetoothLEDevice};
 use windows::Devices::Enumeration::DeviceInformation;
@@ -38,13 +38,13 @@ pub fn run(log: fn(String)) {
 
     for (what, id, data, connectable) in [
         ("Quick Share, no data", QUICK_SHARE, 0, true),
-        ("Quick Share, 13 bytes", QUICK_SHARE, 13, true),
-        ("Quick Share, 14 bytes", QUICK_SHARE, 14, true),
         ("Quick Share, 15 bytes", QUICK_SHARE, 15, true),
-        ("Quick Share, 16 bytes", QUICK_SHARE, 16, true),
+        ("Quick Share, 17 bytes", QUICK_SHARE, 17, true),
+        ("Quick Share, 20 bytes", QUICK_SHARE, 20, true),
+        ("Quick Share, 23 bytes", QUICK_SHARE, 23, true),
         ("TerraLink, 13 bytes", TERRALINK, 13, true),
     ] {
-        let result = service(id, data, connectable).unwrap_or_else(|e| format!("error {e}"));
+        let result = service(id, data, connectable, log).unwrap_or_else(|e| format!("error {e}"));
         log(format!("test, {what}: {result}"));
         sleep(Duration::from_secs(1));
     }
@@ -78,7 +78,7 @@ fn connected() -> Result<String> {
     Ok(DeviceInformation::FindAllAsyncAqsFilter(&which)?.get()?.Size()?.to_string())
 }
 
-fn service(id: u128, data: usize, connectable: bool) -> Result<String> {
+fn service(id: u128, data: usize, connectable: bool, log: fn(String)) -> Result<String> {
     let made = GattServiceProvider::CreateAsync(GUID::from_u128(id))?.get()?;
     let provider = match made.ServiceProvider() {
         Ok(p) => p,
@@ -94,6 +94,14 @@ fn service(id: u128, data: usize, connectable: bool) -> Result<String> {
     if data > 0 {
         p.SetServiceData(&buffer(data)?)?;
     }
+    provider.AdvertisementStatusChanged(
+        &TypedEventHandler::<_, GattServiceProviderAdvertisementStatusChangedEventArgs>::new(move |_, a| {
+            if let Some(a) = a.as_ref() {
+                log(format!("  status {:?}, {:?}", a.Status()?, a.Error()?));
+            }
+            Ok(())
+        }),
+    )?;
     provider.StartAdvertisingWithParameters(&p)?;
     sleep(Duration::from_secs(2));
     let status = provider.AdvertisementStatus()?;

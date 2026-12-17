@@ -291,16 +291,20 @@ impl Host {
         log: fn(String),
     ) -> std::result::Result<Self, String> {
         let connected: Arc<dyn Fn(Link) + Send + Sync> = Arc::new(connected);
-        // An announcement holds 31 bytes, and Windows needs some itself. The last two bytes are the
+        // An announcement holds 31 bytes, and Windows needs some itself. All devices read the long
+        // form, so it goes first. The last two bytes are the
         // number of the channel, which may be left out.
         let short = &advert.short_header[..];
         let shortest = short.get(..SHORTEST_HEADER).unwrap_or(short);
-        for (discoverable, data) in [(true, short), (false, short), (true, shortest), (false, shortest)] {
+        let long = &advert.header[..];
+        for (discoverable, data) in [(true, long), (false, long), (true, short), (true, shortest)] {
             match Self::make(advert, data, connected.clone(), discoverable, log) {
                 Ok(Ok(host)) => return Ok(host),
                 Ok(Err(e)) => log(e),
                 Err(e) => log(format!("announcing failed: {e}")),
             }
+            // For Windows to let go of the last one.
+            thread::sleep(Duration::from_millis(500));
         }
         Err("Windows doesn't announce this PC".into())
     }
@@ -384,12 +388,13 @@ impl Host {
         params.SetServiceData(&buffer(data)?)?;
         log(format!("announcing {} bytes, discoverable {discoverable}", data.len()));
         provider.StartAdvertisingWithParameters(&params)?;
+        // Windows may say "aborted" at once and still start a moment later, so only time tells.
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             match provider.AdvertisementStatus()? {
-                GattServiceProviderAdvertisementStatus::Started
-                | GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData => break,
-                s if s == GattServiceProviderAdvertisementStatus::Aborted || Instant::now() > until => {
+                // Without all the data there is nothing for phones to recognise.
+                GattServiceProviderAdvertisementStatus::Started => break,
+                s if Instant::now() > until => {
                     let _ = provider.StopAdvertising();
                     return Ok(Err(format!("no announcement: {s:?}")));
                 }
