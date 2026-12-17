@@ -108,6 +108,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import my.rfhn.app.terralink.quickshare.PickedFile
+import my.rfhn.app.terralink.quickshare.QuickShareBle
 import my.rfhn.app.terralink.quickshare.QuickShareFiles
 import my.rfhn.app.terralink.quickshare.QuickShareModel
 import my.rfhn.app.terralink.quickshare.ShareRecord
@@ -134,7 +135,7 @@ fun QuickShareScreen(onBack: () -> Unit) {
         IosAlert("Quick Share", text, onDismiss = QuickShareModel::problemSeen, actions = listOf(AlertAction("OK", bold = true, onClick = QuickShareModel::problemSeen)))
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { QuickShareModel.pick(it) }
-    val choose = { picker.launch(arrayOf("*/*")) }
+    val pickFiles = { picker.launch(arrayOf("*/*")) }
     // Only Android 9 and older need it, to save in Downloads.
     val mayWrite = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) {
@@ -142,15 +143,35 @@ fun QuickShareScreen(onBack: () -> Unit) {
             receiveOpen = true
         }
     }
+    // For devices without a shared Wi-Fi. Without it, the shared Wi-Fi still works.
+    var asked by rememberSaveable { mutableStateOf(false) }
+    var then by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val mayConnect = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        then?.invoke()
+        then = null
+    }
+    val nearby = { go: () -> Unit ->
+        val missing = QuickShareBle.missingPermissions(ctx)
+        if (missing.isEmpty() || asked) {
+            go()
+        } else {
+            asked = true
+            then = go
+            mayConnect.launch(missing.toTypedArray())
+        }
+    }
     val receive = {
         val write = Manifest.permission.WRITE_EXTERNAL_STORAGE
         if (QuickShareFiles.savesByPath && ContextCompat.checkSelfPermission(ctx, write) != PackageManager.PERMISSION_GRANTED) {
             mayWrite.launch(write)
         } else {
-            if (s.receivingUntil == null) QuickShareModel.setReceiving(true)
-            receiveOpen = true
+            nearby {
+                if (QuickShareModel.state.value.receivingUntil == null) QuickShareModel.setReceiving(true)
+                receiveOpen = true
+            }
         }
     }
+    val choose = { nearby(pickFiles) }
 
     val t = s.transfer
     val sending = t == null && s.picked.isNotEmpty()
@@ -334,7 +355,7 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
                     Text(if (s.starting) "Connecting…" else "Looking…", color = tl.secondary, fontSize = 14.sp)
                 }
                 if (s.devices.isEmpty()) {
-                    Note("Devices on the same Wi-Fi appear here. On a computer, turn on receiving first.", Modifier.padding(horizontal = 8.dp))
+                    Note("Nearby devices appear here. On a computer, turn on receiving first.", Modifier.padding(horizontal = 8.dp))
                 }
                 s.devices.chunked(3).forEach { row ->
                     Row(verticalAlignment = Alignment.Top) {
@@ -367,7 +388,11 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
                 }
             }
         }
-        Note("Both devices need the same Wi-Fi.", Modifier.fillMaxWidth(), center = true)
+        Note(
+            if (QuickShareBle.supported) "Phones don't need the same Wi-Fi, only Wi-Fi and Bluetooth switched on. Computers need the same Wi-Fi."
+            else "Both devices need the same Wi-Fi.",
+            Modifier.fillMaxWidth(), center = true,
+        )
         if (!s.busy) BuiltInLink("Trouble connecting? Use this phone's Quick Share", s.picked)
     }
 }
@@ -453,7 +478,7 @@ private fun ReceivePage(s: ShareState) {
                 Text("minutes left", color = tl.secondary, fontSize = 15.sp)
             }
         }
-        Text("Others on this Wi-Fi see this phone as", color = tl.secondary, fontSize = 15.sp, modifier = Modifier.padding(top = 20.dp))
+        Text("Others nearby see this phone as", color = tl.secondary, fontSize = 15.sp, modifier = Modifier.padding(top = 20.dp))
         Row(
             Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp)).clickable(onClickLabel = "Change the name") { renaming = true }.padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,

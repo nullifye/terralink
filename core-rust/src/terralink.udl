@@ -655,6 +655,37 @@ callback interface QuickShareStorage {
     void discard(string place);   // incomplete: delete it
 };
 
+// Without a shared Wi-Fi (Android): the devices meet over Bluetooth, and one makes a temporary Wi-Fi
+// network. Service data for "0000fef3-…": header in an ordinary announcement, full in an extended one.
+dictionary QuickShareBleAdvert {
+    bytes header;
+    bytes full;
+};
+
+// No device: only known to be there. Ask it through channel psm; the same version, the same answer.
+dictionary QuickShareBleDevice {
+    QuickShareDevice? device;
+    u16 psm;
+    u32 version;
+};
+
+dictionary QuickShareNetwork {
+    boolean direct; // a Wi-Fi Direct group; otherwise a hotspot
+    string ssid;
+    string password;
+    i32 frequency;  // MHz, 0 = unknown
+    string gateway; // the address of the device that made it
+};
+
+// One connection over Bluetooth. Called on Quick Share's own threads, where it may block for up to
+// 20 seconds. Must not throw. File descriptors are closed by the library; -1 = failed.
+callback interface QuickShareBluetooth {
+    i32 open_channel(); // one end of a socket pair that carries the Bluetooth channel
+    QuickShareNetwork? create_network();
+    i32 join_network(QuickShareNetwork network, u16 port); // connected to the gateway
+    void close(); // always the last call: removes or leaves the network
+};
+
 interface QuickShare {
     constructor(QuickShareEvents events);
     // Switches receiving on, or restarts it under a new name.
@@ -674,9 +705,16 @@ interface QuickShare {
     void forget_code();
     // Reads a discovered service; null when it isn't a device to show.
     QuickShareDevice? nearby(string service_name, string txt);
+    // Over Bluetooth. psm is the channel that takes connections; receiving has to be on.
+    [Throws=QuickShareError]
+    QuickShareBleAdvert bluetooth_advert(u16 psm);
+    void accept_bluetooth(i32 fd, QuickShareBluetooth bluetooth);
+    QuickShareBleDevice? nearby_bluetooth(bytes service_data);
+    QuickShareBleDevice? ask_bluetooth(i32 fd, u16 psm); // blocks for some seconds
     // to: "host:port" entries of the discovered service. Returns the id used in the events.
     [Throws=QuickShareError]
     u64 send_paths(string name, sequence<string> to, sequence<string> paths, boolean scanned);
+    // bluetooth: used when no address answers.
     [Throws=QuickShareError]
-    u64 send_open_files(string name, sequence<string> to, sequence<QuickShareOpenFile> files, boolean scanned);
+    u64 send_open_files(string name, sequence<string> to, QuickShareBluetooth? bluetooth, sequence<QuickShareOpenFile> files, boolean scanned);
 };

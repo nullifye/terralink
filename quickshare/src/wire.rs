@@ -1,7 +1,9 @@
-//! Length-prefixed frames over any two-way byte stream. Wi-Fi is the only one so far; Bluetooth
-//! plugs in here by implementing `Link`.
+//! Length-prefixed frames over any two-way byte stream: Wi-Fi, or a Bluetooth channel.
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    network::Network,
+};
 use bytes::Bytes;
 use std::{
     io::{self, Read, Write},
@@ -29,9 +31,18 @@ pub struct Link {
     pub write: Box<dyn Write + Send>,
     /// Ends both directions at once, from any thread.
     pub close: Closer,
+    /// Set on a slow connection: how to move to a fast one.
+    pub(crate) bluetooth: Option<Arc<dyn Network>>,
 }
 
 impl LinkRead for TcpStream {
+    fn set_timeout(&mut self, t: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(t.max(Duration::from_millis(1))))
+    }
+}
+
+#[cfg(unix)]
+impl LinkRead for std::os::unix::net::UnixStream {
     fn set_timeout(&mut self, t: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(t.max(Duration::from_millis(1))))
     }
@@ -49,6 +60,23 @@ impl Link {
             close: Arc::new(move || {
                 let _ = closer.shutdown(Shutdown::Both);
             }),
+            bluetooth: None,
+        })
+    }
+
+    /// The bytes of a Bluetooth channel, which the app passes through a pair of local sockets.
+    #[cfg(unix)]
+    pub fn channel(stream: std::os::unix::net::UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let closer = stream.try_clone()?;
+        Ok(Self {
+            read: Box::new(stream.try_clone()?),
+            write: Box::new(stream),
+            close: Arc::new(move || {
+                let _ = closer.shutdown(Shutdown::Both);
+            }),
+            bluetooth: None,
         })
     }
 }
@@ -66,7 +94,7 @@ pub(crate) fn read_frame(r: &mut dyn LinkRead, max: usize, deadline: Instant) ->
     Ok(buf.into())
 }
 
-fn read_full(r: &mut dyn LinkRead, mut buf: &mut [u8], deadline: Instant) -> Result<()> {
+pub(crate) fn read_full(r: &mut dyn LinkRead, mut buf: &mut [u8], deadline: Instant) -> Result<()> {
     while !buf.is_empty() {
         let left = deadline.checked_duration_since(Instant::now()).ok_or(Error::Lost)?;
         r.set_timeout(left)?;

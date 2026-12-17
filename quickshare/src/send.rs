@@ -5,6 +5,7 @@ use crate::{
     endpoint::{random_id, Profile},
     error::{Error, Result},
     files::clean_name,
+    network::{mediums, SMALL},
     proto::*,
     qr::QrKey,
     ukey,
@@ -25,6 +26,8 @@ use std::{
 
 /// The size Android and Windows use themselves.
 const CHUNK: usize = 64 * 1024;
+/// Over Bluetooth, where a big one would hold up everything else.
+const CHUNK_SLOW: usize = 8 * 1024;
 const CONNECT: Duration = Duration::from_secs(4);
 const SETUP: Duration = Duration::from_secs(20);
 /// The person at the other end has to answer; phones stop asking after about a minute.
@@ -72,6 +75,18 @@ pub fn send(
     qr: Option<Arc<QrKey>>,
     events: Arc<dyn Events>,
 ) -> Result<Sending> {
+    send_over(id, move || connect(&to()), profile, files, qr, events)
+}
+
+/// As `send`, over the connection that `open` makes, on the new thread.
+pub(crate) fn send_over(
+    id: u64,
+    open: impl FnOnce() -> Result<Link> + Send + 'static,
+    profile: Profile,
+    files: Vec<OutFile>,
+    qr: Option<Arc<QrKey>>,
+    events: Arc<dyn Events>,
+) -> Result<Sending> {
     if files.is_empty() {
         return Err(Error::File);
     }
@@ -83,14 +98,14 @@ pub fn send(
     thread::Builder::new()
         .name("quickshare-send".into())
         .spawn(move || {
-            let result = connect(&to()).and_then(|link| run(id, link, &profile, files, qr.as_deref(), &*events, &c));
+            let result = open().and_then(|link| run(id, link, &profile, files, qr.as_deref(), &*events, &c));
             events.event(id, result.map_or_else(Event::Failed, |()| Event::Finished));
         })
         .map_err(|_| Error::Internal)?;
     Ok(Sending { ctl })
 }
 
-fn connect(to: &[SocketAddr]) -> Result<Link> {
+pub(crate) fn connect(to: &[SocketAddr]) -> Result<Link> {
     // IPv4 first: some networks don't pass IPv6 between devices.
     let (v4, v6): (Vec<_>, Vec<_>) = to.iter().partition(|a| a.is_ipv4());
     for addr in v4.into_iter().chain(v6) {
@@ -112,20 +127,28 @@ fn run(
 ) -> Result<()> {
     let deadline = Instant::now() + SETUP;
     let close = link.close.clone();
+    let total = files.iter().map(|f| f.size).fold(0, u64::saturating_add);
+    let mediums = if link.bluetooth.is_some() { mediums(total) } else { vec![medium::WIFI_LAN] };
+    let metadata = link.bluetooth.as_ref().map(|_| MediumMetadata {
+        supports_5_ghz: Some(true),
+        role: Some(MediumRole { direct_client: Some(true), hotspot_client: Some(true) }),
+        direct_types: vec![DIRECT_WITH_PASSWORD],
+    });
     let setup = (|| -> Result<_> {
         let request = OfflineFrame::with(frame::CONNECTION_REQUEST, |v| {
             v.connection_request = Some(ConnectionRequest {
                 endpoint_id: Some(profile.endpoint_id_str()),
                 endpoint_name: Some(profile.name.clone()),
-                mediums: vec![MEDIUM_WIFI_LAN],
+                mediums,
                 endpoint_info: profile.endpoint_info().ok(),
+                medium_metadata: metadata,
                 keep_alive_interval_millis: Some(5_000),
                 keep_alive_timeout_millis: Some(30_000),
             });
         });
         write_frame(&mut link.write, &request.encode_to_vec())?;
         let keys = ukey::client(&mut *link.read, &mut link.write, deadline)?;
-        let conn = Conn::start(link, &keys, profile.os, ctl.clone(), deadline)?;
+        let conn = Conn::start(link, &keys, profile.os, profile.endpoint_id_str(), ctl.clone(), deadline)?;
         Ok((keys, conn))
     })();
     let (keys, mut conn) = setup.inspect_err(|_| close())?;
@@ -194,7 +217,12 @@ fn transfer(id: u64, conn: &mut Conn, files: Vec<OutFile>, events: &dyn Events, 
     }
     events.event(id, Event::Accepted);
 
-    let mut meter = Meter::new(files.iter().map(|(_, f)| f.size).fold(0, u64::saturating_add));
+    let total = files.iter().map(|(_, f)| f.size).fold(0, u64::saturating_add);
+    if total > SMALL {
+        conn.wait_for_network(total)?;
+    }
+    let mut meter = Meter::new(total);
+    let size = if conn.is_slow() { CHUNK_SLOW } else { CHUNK };
     for (payload, f) in files {
         let total = i64::try_from(f.size).map_err(|_| Error::TooLarge)?;
         // Read ahead on another thread, so a slow disk and the network don't wait for each other.
@@ -204,7 +232,7 @@ fn transfer(id: u64, conn: &mut Conn, files: Vec<OutFile>, events: &dyn Events, 
             .name("quickshare-file".into())
             .spawn(move || {
                 while left > 0 {
-                    let mut buf = vec![0u8; usize::try_from(left).unwrap_or(CHUNK).min(CHUNK)];
+                    let mut buf = vec![0u8; usize::try_from(left).unwrap_or(size).min(size)];
                     let block = match data.read_exact(&mut buf) {
                         Ok(()) => Ok(Bytes::from(buf)),
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::FileChanged),

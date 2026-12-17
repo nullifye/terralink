@@ -3,8 +3,11 @@
 //! Windows, the discovery.
 
 use crate::{
-    endpoint_id_of, qr_squares, send, DeviceType, EndpointInfo, Error, Event, Events, Os, OutFile, Profile, QrKey,
-    Receiver, Result, Sending, Storage,
+    ble::{self, BleAdvert, Seen},
+    endpoint_id_of, qr_squares,
+    send::{connect, send_over},
+    DeviceType, EndpointInfo, Error, Event, Events, Link, Network, Os, OutFile, Profile, QrKey, Receiver, Result,
+    Sending, Storage,
 };
 use std::{
     net::ToSocketAddrs,
@@ -34,6 +37,19 @@ pub struct Announcement {
     pub txt: String,
     pub port: u16,
 }
+
+/// What a Bluetooth announcement says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NearbyBluetooth {
+    /// Only that a device is there: open channel `psm` and give it to `Hub::ask_bluetooth`. The
+    /// same `version` means the same answer.
+    Ask { psm: u16, version: u32 },
+    /// Files go through channel `psm`.
+    Device { device: Nearby, psm: u16 },
+}
+
+/// The way to a device over Bluetooth: opens the channel (this may block), and makes the network.
+pub type ByBluetooth = (Box<dyn FnOnce() -> Option<Link> + Send>, Arc<dyn Network>);
 
 pub struct Hub {
     device: DeviceType,
@@ -147,8 +163,10 @@ impl Hub {
 
     /// Reads a discovered service. None if it isn't a device to show: this one, or a hidden one.
     pub fn nearby(&self, service_name: &str, txt: &str) -> Option<Nearby> {
-        let id = endpoint_id_of(service_name)?;
-        let info = EndpointInfo::parse_txt(txt)?;
+        self.describe(endpoint_id_of(service_name)?, EndpointInfo::parse_txt(txt)?)
+    }
+
+    fn describe(&self, id: String, info: EndpointInfo) -> Option<Nearby> {
         let state = self.state();
         if state.receiver.as_ref().is_some_and(|r| r.endpoint_id == id) {
             return None;
@@ -159,9 +177,52 @@ impl Hub {
         Some(Nearby { id, name, kind: info.device, scanned: scanned.is_some() })
     }
 
+    // ---- over Bluetooth ----
+
+    /// What to announce over Bluetooth while receiving is on. `psm` is the number of the channel
+    /// that takes connections.
+    pub fn bluetooth_advert(&self, psm: u16) -> Result<BleAdvert> {
+        self.state().receiver.as_ref().ok_or(Error::Internal)?.receiver.bluetooth_advert(psm)
+    }
+
+    /// Takes a channel that another device opened.
+    pub fn accept_bluetooth(&self, channel: Link, network: Arc<dyn Network>) {
+        if let Some(r) = self.state().receiver.as_ref() {
+            r.receiver.accept_bluetooth(channel, network);
+        }
+    }
+
+    /// Reads the service data of an announcement. None if it isn't a device to show.
+    pub fn nearby_bluetooth(&self, data: &[u8]) -> Option<NearbyBluetooth> {
+        self.seen(ble::parse(data)?)
+    }
+
+    /// Asks a device who it is, through a channel that was opened for this. May take some seconds.
+    pub fn ask_bluetooth(&self, channel: Link, psm: u16) -> Option<NearbyBluetooth> {
+        let Seen::Device { endpoint_id, info, .. } = ble::fetch(channel).ok()? else { return None };
+        self.seen(Seen::Device { endpoint_id, info, psm: Some(psm) })
+    }
+
+    fn seen(&self, seen: Seen) -> Option<NearbyBluetooth> {
+        Some(match seen {
+            Seen::Ask { psm, version } => NearbyBluetooth::Ask { psm, version },
+            Seen::Device { endpoint_id, info, psm } => {
+                NearbyBluetooth::Device { device: self.describe(endpoint_id, info)?, psm: psm? }
+            }
+        })
+    }
+
     /// Sends to the first address that answers. `to` holds "host:port", looked up in the
-    /// background. `scanned` is from `Nearby`. Returns the id that comes with the events.
-    pub fn send(&self, name: &str, to: Vec<String>, files: Vec<OutFile>, scanned: bool) -> Result<u64> {
+    /// background. If none does, goes by Bluetooth if that is given. `scanned` is from `Nearby`.
+    /// Returns the id that comes with the events.
+    pub fn send(
+        &self,
+        name: &str,
+        to: Vec<String>,
+        bluetooth: Option<ByBluetooth>,
+        files: Vec<OutFile>,
+        scanned: bool,
+    ) -> Result<u64> {
         let profile = Profile::new(name, self.device, self.os)?;
         let mut state = self.state();
         if self.busy.swap(true, Ordering::AcqRel) {
@@ -169,8 +230,14 @@ impl Hub {
         }
         let (block, events) = self.numbered(true);
         let qr = state.qr.clone().filter(|_| scanned);
-        let find = move || to.iter().filter_map(|a| a.to_socket_addrs().ok()).flatten().collect();
-        match send(block, find, profile, files, qr, events) {
+        let open = move || {
+            let to: Vec<_> = to.iter().filter_map(|a| a.to_socket_addrs().ok()).flatten().collect();
+            connect(&to).or_else(|e| {
+                let (channel, network) = bluetooth.ok_or(e)?;
+                ble::connect(channel().ok_or(e)?, network)
+            })
+        };
+        match send_over(block, open, profile, files, qr, events) {
             Ok(s) => {
                 state.sending = Some((block, s));
                 Ok(block)

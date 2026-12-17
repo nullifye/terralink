@@ -8,7 +8,7 @@ pub const SERVICE_TYPE: &str = "_FC9F5ED42C8A._tcp";
 pub const TXT_KEY: &str = "n";
 
 /// SHA-256("NearbySharing"), first 3 bytes.
-const SERVICE_ID: [u8; 3] = [0xFC, 0x9F, 0x5E];
+pub(crate) const SERVICE_ID: [u8; 3] = [0xFC, 0x9F, 0x5E];
 const PCP: u8 = 0x23;
 const MAX_NAME: usize = 120;
 const TLV_QR: u8 = 1;

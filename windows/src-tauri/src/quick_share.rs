@@ -287,7 +287,7 @@ pub fn quick_share_send(qs: State<QuickShare>, name: String, device: String, pat
             .map_err(words(true))?
     };
     let files = paths.iter().map(|p| OutFile::open(p.as_ref())).collect::<Result<_, _>>().map_err(words(true))?;
-    qs.hub.send(&name, to, files, scanned).map_err(words(true))
+    qs.hub.send(&name, to, None, files, scanned).map_err(words(true))
 }
 
 /// Shows received files in their folder. False if none of them is there any more.

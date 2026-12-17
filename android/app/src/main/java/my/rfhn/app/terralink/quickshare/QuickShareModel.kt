@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineScope
@@ -150,6 +151,8 @@ object QuickShareModel {
     private const val VISIBLE_MS = 10 * 60_000L
     private const val MAX_VISIBLE_MS = 60 * 60_000L
     private const val MAX_HISTORY = 50
+    /** A device found by Bluetooth may still turn up on the Wi-Fi, which is quicker to start. */
+    private const val WIFI_FIRST_MS = 3_000L
     private const val KEY_NAME = "name"
     private const val KEY_HISTORY = "history"
 
@@ -164,6 +167,7 @@ object QuickShareModel {
 
     private val share by lazy { QuickShare(Events) }
     private val net by lazy { QuickShareNet(ctx, quickShareServiceType(), ::servicesChanged) }
+    private val ble by lazy { QuickShareBle(ctx, { share }, { now.busy }, ::devicesChanged) }
     private var announced = emptyList<QuickShareNet.Service>()
     private var services = emptyMap<String, QuickShareNet.Service>()
     private var offTimer: Job? = null
@@ -187,6 +191,7 @@ object QuickShareModel {
         ctx = context.applicationContext
         prefs = ctx.getSharedPreferences("quick_share", Context.MODE_PRIVATE)
         _state.value = ShareState(name = prefs.getString(KEY_NAME, null) ?: defaultName(), history = loadHistory())
+        scope.launch(Dispatchers.IO) { QuickShareWifi.cleanUp(ctx) }
     }
 
     /** With the app's name, because the phone's own Quick Share may be listed as well. */
@@ -233,6 +238,7 @@ object QuickShareModel {
             stopReceiving()
             problem("Something went wrong. Try again.")
         }
+        ble.listen()
         stopAfterTransfer = false
         // Under a new name, the time goes on.
         if (now.receivingUntil == null) visibleFor(VISIBLE_MS)
@@ -259,6 +265,7 @@ object QuickShareModel {
         if (t == null || !t.active || t.sending) return stopReceiving()
         // Nobody new can find this phone, but the files on their way still arrive.
         net.withdraw()
+        ble.stopListening()
         _state.update { it.copy(receivingUntil = null) }
         stopAfterTransfer = true
     }
@@ -269,6 +276,7 @@ object QuickShareModel {
         stopAfterTransfer = false
         _state.update { it.copy(receivingUntil = null) }
         net.withdraw()
+        ble.stopListening()
         share.stopReceiving()
     }
 
@@ -343,8 +351,10 @@ object QuickShareModel {
     private fun look() {
         if (appVisible && now.picked.isNotEmpty()) {
             net.search()
+            ble.search()
         } else if (net.searching) {
             net.stopSearch()
+            ble.stopSearch()
             announced = emptyList()
             services = emptyMap()
             _state.update { it.copy(devices = emptyList()) }
@@ -356,6 +366,7 @@ object QuickShareModel {
             .onSuccess { c ->
                 _state.update { it.copy(code = c) }
                 // A device that scanned the last code hasn't scanned this one.
+                ble.forget()
                 servicesChanged(announced)
             }
             .onFailure { problem(words(it)) }
@@ -363,15 +374,29 @@ object QuickShareModel {
 
     private fun servicesChanged(all: List<QuickShareNet.Service>) {
         announced = all
-        val seen = all.mapNotNull { s -> share.nearby(s.name, s.txt)?.let { it to s } }
-        services = seen.associate { (d, s) -> d.id to s }
-        _state.update { it.copy(devices = seen.map { p -> p.first }.sortedBy { d -> d.name.lowercase() }) }
-        // Scanning the code is the choice of device.
-        now.devices.firstOrNull { it.scanned }?.let { if (!now.busy) send(it) }
+        devicesChanged()
     }
 
+    /** On the Wi-Fi, by Bluetooth, or both: the same device has the same id. */
+    private fun devicesChanged() {
+        if (now.picked.isEmpty()) return
+        val seen = announced.mapNotNull { s -> share.nearby(s.name, s.txt)?.let { it to s } }
+        services = seen.associate { (d, s) -> d.id to s }
+        val all = (ble.found.map { it.device } + seen.map { it.first }).associateBy { it.id }.values
+        _state.update { it.copy(devices = all.sortedBy { d -> d.name.lowercase() }) }
+        // Scanning the code is the choice of device.
+        val d = now.devices.firstOrNull { it.scanned } ?: return
+        if (now.busy) return
+        val wait = if (d.id in services) 0 else ble.found.firstOrNull { it.device.id == d.id }?.let { it.since + WIFI_FIRST_MS - SystemClock.elapsedRealtime() } ?: 0
+        if (wait <= 0) send(d) else main.postDelayed(again, wait)
+    }
+
+    private val again = Runnable { devicesChanged() }
+
     fun send(device: QuickShareDevice) {
-        val to = services[device.id]?.to ?: return
+        val to = services[device.id]?.to.orEmpty()
+        val near = ble.found.firstOrNull { it.device.id == device.id }
+        if (to.isEmpty() && near == null) return
         val files = now.picked
         if (files.isEmpty() || now.busy) return
         _state.update { it.copy(starting = true) }
@@ -381,7 +406,7 @@ object QuickShareModel {
             if (open == null) {
                 problem("A file couldn't be read.")
             } else {
-                runCatching { share.sendOpenFiles(now.name, to, open, device.scanned) }
+                runCatching { share.sendOpenFiles(now.name, to, near?.let { QuickShareLink(ctx, it.bluetooth, it.psm) }, open, device.scanned) }
                     .onSuccess { id ->
                         val list = open.map { QuickShareFile(it.name, it.size) }
                         val t = ShareTransfer(
@@ -452,7 +477,10 @@ object QuickShareModel {
             is QuickShareEvent.Progress -> t.copy(doneBytes = e.done.toLong(), bytesPerSec = e.bytesPerSec.toLong())
             is QuickShareEvent.FileSaved -> t.copy(saved = t.saved + SavedFile(e.name, e.place))
             is QuickShareEvent.Finished -> t.copy(step = ShareStep.DONE)
-            is QuickShareEvent.Failed -> t.copy(step = ShareStep.FAILED, why = e.why, network = e.network)
+            is QuickShareEvent.Failed -> t.copy(
+                step = ShareStep.FAILED, network = e.network,
+                why = if (e.network && QuickShareWifi.blocked) "Wi-Fi Direct is in use. Leave the Wi-Fi Direct group first, then try again." else e.why,
+            )
         }
         _state.update { it.copy(transfer = next) }
         if (e is QuickShareEvent.FileSaved && QuickShareFiles.savesByPath) {

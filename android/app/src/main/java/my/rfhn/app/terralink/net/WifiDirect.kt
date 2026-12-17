@@ -13,6 +13,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import my.rfhn.app.terralink.core.NodeRepository
+import my.rfhn.app.terralink.quickshare.QuickShareWifi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -173,6 +174,8 @@ class WifiDirect(private val context: Context, private val onChanged: () -> Unit
 
     @SuppressLint("MissingPermission")
     private fun refreshConnection() {
+        // Quick Share's temporary network has nothing to do with chats.
+        if (QuickShareWifi.active) return
         val m = manager ?: return
         val c = channel ?: return
         m.requestConnectionInfo(c) { info ->

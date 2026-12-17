@@ -5,6 +5,7 @@
 //! Sources: the message definitions of google/nearby and the key exchange of google/ukey2 (both
 //! Apache-2.0), and NearDrop's description of the protocol (public domain). See NOTICE.md.
 
+mod ble;
 mod conn;
 mod endpoint;
 mod error;
@@ -12,6 +13,7 @@ mod files;
 mod hub;
 #[cfg(feature = "mdns")]
 mod mdns;
+mod network;
 mod proto;
 mod qr;
 mod receive;
@@ -20,12 +22,14 @@ mod send;
 mod ukey;
 mod wire;
 
+pub use ble::{BleAdvert, BLE_SERVICE};
 pub use endpoint::{clean_label, endpoint_id_of, DeviceType, EndpointInfo, Os, Profile, SERVICE_TYPE, TXT_KEY};
 pub use error::{Error, Result};
 pub use files::{clean_name, Folder, Sink, Storage};
-pub use hub::{is_sending, Announcement, Hub, Nearby};
+pub use hub::{is_sending, Announcement, ByBluetooth, Hub, Nearby, NearbyBluetooth};
 #[cfg(feature = "mdns")]
 pub use mdns::{Announcer, Browser, Found};
+pub use network::{Network, WifiNetwork};
 pub use qr::{qr_squares, QrKey};
 pub use receive::Receiver;
 pub use send::{mime_of, send, OutFile, Sending};

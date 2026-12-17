@@ -1,10 +1,12 @@
 //! Receiving: waits for connections while switched on, and asks before saving anything.
 
 use crate::{
+    ble::{self, BleAdvert},
     conn::{Chunk, Conn, Msg},
     endpoint::{EndpointInfo, Profile},
     error::{Error, Result},
     files::{clean_name, Sink, Storage},
+    network::{Network, BEARABLE, PATIENCE, SMALL},
     proto::*,
     ukey,
     wire::{read_frame, Link, MAX_PLAIN_FRAME},
@@ -48,6 +50,7 @@ pub struct Receiver {
     shared: Arc<Shared>,
     port: u16,
     txt: String,
+    advert: Mutex<Option<BleAdvert>>,
 }
 
 impl Receiver {
@@ -84,7 +87,7 @@ impl Receiver {
                         quiet = false;
                         s.events.debug(0, &format!("connection from {from}"));
                         match Link::tcp(stream) {
-                            Ok(link) => Shared::accept(&s, link),
+                            Ok(link) => Shared::accept(&s, || Ok(link)),
                             Err(e) => s.events.debug(0, &format!("unusable connection: {e}")),
                         }
                     }
@@ -94,7 +97,7 @@ impl Receiver {
                 }
             })
             .map_err(|_| Error::Internal)?;
-        Ok(Self { shared, port, txt })
+        Ok(Self { shared, port, txt, advert: Mutex::default() })
     }
 
     pub fn port(&self) -> u16 {
@@ -106,9 +109,20 @@ impl Receiver {
         (self.shared.profile.service_name(), self.txt.clone())
     }
 
-    /// Takes a connection that came in some other way than the listening port.
-    pub fn accept(&self, link: Link) {
-        Shared::accept(&self.shared, link);
+    /// Takes a Bluetooth channel that another device opened. `network` is for moving to Wi-Fi.
+    pub fn accept_bluetooth(&self, channel: Link, network: Arc<dyn Network>) {
+        let Some(full) = self.advert.lock().ok().and_then(|a| a.as_ref().map(|a| a.full.clone())) else { return };
+        Shared::accept(&self.shared, move || ble::serve(channel, network, &full));
+    }
+
+    /// What to announce over Bluetooth. `psm` is the number of the channel that takes connections.
+    pub fn bluetooth_advert(&self, psm: u16) -> Result<BleAdvert> {
+        let p = &self.shared.profile;
+        let a = BleAdvert::new(&p.endpoint_id, &p.endpoint_info()?, psm)?;
+        if let Ok(mut advert) = self.advert.lock() {
+            *advert = Some(a.clone());
+        }
+        Ok(a)
     }
 
     pub fn answer(&self, id: u64, accept: bool) {
@@ -158,10 +172,10 @@ impl Shared {
         self.sessions.lock().ok()?.get(&id).cloned()
     }
 
-    fn accept(this: &Arc<Self>, link: Link) {
+    /// `open` finishes the connection, on the new thread. Dropping it closes the connection.
+    fn accept(this: &Arc<Self>, open: impl FnOnce() -> Result<Link> + Send + 'static) {
         if this.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
             this.waiting.fetch_sub(1, Ordering::Relaxed);
-            (link.close)();
             return;
         }
         let id = this.next_id.fetch_add(1, Ordering::Relaxed);
@@ -172,7 +186,7 @@ impl Shared {
         let s = this.clone();
         let spawned = thread::Builder::new().name("quickshare-receive".into()).spawn(move || {
             let mut session = Session { id, shared: &s, ctl, waiting: true, asked: false };
-            let result = session.run(link);
+            let result = open().and_then(|link| session.run(link));
             s.events.debug(id, &format!("ended: {result:?}"));
             let asked = session.asked;
             drop(session);
@@ -205,6 +219,14 @@ impl Drop for Session<'_> {
             self.shared.busy.store(false, Ordering::Release);
         }
     }
+}
+
+/// What the sending device said about itself.
+struct Peer {
+    info: Option<EndpointInfo>,
+    /// The kinds of network it can join.
+    mediums: Vec<i32>,
+    direct_types: Vec<i32>,
 }
 
 struct Incoming {
@@ -243,18 +265,19 @@ impl Session<'_> {
                 .ok_or(Error::Protocol("expected a connection request"))?;
             let info = from.endpoint_info.as_deref().and_then(EndpointInfo::parse);
             self.debug(&format!("connection request from {info:?}"));
+            let id = from.endpoint_id.unwrap_or_default();
             let keys = ukey::server(&mut *link.read, &mut link.write, deadline)?;
             self.debug("keys exchanged");
-            let conn = Conn::start(link, &keys, self.shared.profile.os, self.ctl.clone(), deadline)?;
-            Ok((info, keys.pin(), conn))
+            let conn = Conn::start(link, &keys, self.shared.profile.os, id, self.ctl.clone(), deadline)?;
+            Ok((Peer { info, mediums: from.mediums, direct_types: from.medium_metadata.unwrap_or_default().direct_types }, keys.pin(), conn))
         })();
-        let (info, pin, mut conn) = setup.inspect_err(|_| close())?;
-        let result = self.transfer(&mut conn, info, pin, deadline);
+        let (peer, pin, mut conn) = setup.inspect_err(|_| close())?;
+        let result = self.transfer(&mut conn, peer, pin, deadline);
         conn.end(result == Err(Error::Cancelled));
         result
     }
 
-    fn transfer(&mut self, conn: &mut Conn, from: Option<EndpointInfo>, pin: String, deadline: Instant) -> Result<()> {
+    fn transfer(&mut self, conn: &mut Conn, from: Peer, pin: String, deadline: Instant) -> Result<()> {
         self.debug("both sides accepted the connection");
         conn.paired_key(None)?;
         let offered = self.introduction(conn, deadline)?;
@@ -284,7 +307,7 @@ impl Session<'_> {
             return refuse(conn, share::STATUS_REJECT, Error::Busy);
         }
         self.asked = true;
-        let info = from.unwrap_or(EndpointInfo { name: None, device: crate::DeviceType::Unknown, qr: None });
+        let info = from.info.unwrap_or(EndpointInfo { name: None, device: crate::DeviceType::Unknown, qr: None });
         self.event(Event::Request { device: info.name, kind: info.device, code: pin, files: list, total });
         if files.values().any(|f| f.size > MAX_FILE_BYTES) {
             return refuse(conn, share::STATUS_REJECT, Error::TooLarge);
@@ -313,8 +336,21 @@ impl Session<'_> {
         self.event(Event::Accepted);
 
         let mut meter = Meter::new(total);
+        let mut patience = (total > BEARABLE && conn.is_slow()).then(|| Instant::now() + PATIENCE);
+        if total > SMALL && conn.is_slow() {
+            conn.offer_network(total, &from.mediums, &from.direct_types);
+        }
         while !files.is_empty() {
-            if let Msg::Chunk(c) = conn.next(Instant::now() + Duration::from_secs(60))? {
+            if patience.is_some() && !conn.is_slow() {
+                patience = None;
+            }
+            // Some devices start before the network is there, which is fine.
+            let m = match patience {
+                Some(until) if Instant::now() > until => return Err(Error::NoLink),
+                Some(_) => conn.poll(Duration::from_millis(100))?,
+                None => Some(conn.next(Instant::now() + Duration::from_secs(60))?),
+            };
+            if let Some(Msg::Chunk(c)) = m {
                 if let Some(p) = meter.add(c.body.len()) {
                     self.event(p);
                 }

@@ -20,6 +20,8 @@ pub enum Error {
     Busy,
     /// No connection to the other device.
     Unreachable,
+    /// Connected over Bluetooth, but no Wi-Fi link came about, and the files are too big.
+    NoLink,
     /// The connection dropped.
     Lost,
     /// A file couldn't be read or written on this device.
@@ -39,7 +41,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     /// The way between the two devices is the problem, so being on the same, better Wi-Fi helps.
     pub fn is_network(&self) -> bool {
-        matches!(self, Error::Unreachable | Error::Lost)
+        matches!(self, Error::Unreachable | Error::NoLink | Error::Lost)
     }
 
     /// For the screen, the same in every app. `sending` is this device's part.
@@ -58,6 +60,7 @@ impl Error {
             Error::Unsupported => "Only files can be received.",
             Error::Busy => "Another transfer is running.",
             Error::Unreachable => "Couldn't connect. Put both devices on the same Wi-Fi.",
+            Error::NoLink => "Couldn't make a Wi-Fi link between the devices. Put both on the same Wi-Fi.",
             Error::Lost => "The connection was lost. Send the files again.",
             Error::File if sending => "A file couldn't be read.",
             Error::File => "A file couldn't be saved.",

@@ -155,6 +155,7 @@ pub mod frame {
     pub const CONNECTION_REQUEST: i32 = 1;
     pub const CONNECTION_RESPONSE: i32 = 2;
     pub const PAYLOAD_TRANSFER: i32 = 3;
+    pub const UPGRADE: i32 = 4;
     pub const KEEP_ALIVE: i32 = 5;
     pub const DISCONNECTION: i32 = 6;
 }
@@ -177,6 +178,8 @@ pub struct OfflineV1 {
     pub connection_response: Option<ConnectionResponse>,
     #[prost(message, optional, tag = "4")]
     pub payload_transfer: Option<PayloadTransfer>,
+    #[prost(message, optional, tag = "5")]
+    pub upgrade: Option<Upgrade>,
     #[prost(message, optional, tag = "6")]
     pub keep_alive: Option<KeepAlive>,
     #[prost(message, optional, tag = "7")]
@@ -184,15 +187,47 @@ pub struct OfflineV1 {
 }
 
 impl OfflineFrame {
-
     pub fn with(frame_type: i32, fill: impl FnOnce(&mut OfflineV1)) -> Self {
         let mut v1 = OfflineV1 { frame_type: Some(frame_type), ..Default::default() };
         fill(&mut v1);
         Self { version: Some(VERSION_V1), v1: Some(v1) }
     }
+
+    pub fn upgrade(self) -> Option<Upgrade> {
+        self.v1.filter(|v| v.frame_type == Some(frame::UPGRADE)).and_then(|v| v.upgrade)
+    }
+
+    pub fn upgrade_event(&self) -> Option<i32> {
+        self.v1.as_ref().filter(|v| v.frame_type == Some(frame::UPGRADE))?.upgrade.as_ref()?.event
+    }
 }
 
-pub const MEDIUM_WIFI_LAN: i32 = 5;
+pub mod medium {
+    pub const WIFI_HOTSPOT: i32 = 3;
+    pub const WIFI_LAN: i32 = 5;
+    pub const WIFI_DIRECT: i32 = 8;
+    pub const BLE_L2CAP: i32 = 10;
+}
+
+pub const DIRECT_WITH_PASSWORD: i32 = 1;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MediumMetadata {
+    #[prost(bool, optional, tag = "1")]
+    pub supports_5_ghz: Option<bool>,
+    #[prost(message, optional, tag = "12")]
+    pub role: Option<MediumRole>,
+    #[prost(int32, repeated, tag = "13")]
+    pub direct_types: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MediumRole {
+    #[prost(bool, optional, tag = "2")]
+    pub direct_client: Option<bool>,
+    #[prost(bool, optional, tag = "4")]
+    pub hotspot_client: Option<bool>,
+}
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ConnectionRequest {
@@ -204,6 +239,8 @@ pub struct ConnectionRequest {
     pub mediums: Vec<i32>,
     #[prost(bytes = "vec", optional, tag = "6")]
     pub endpoint_info: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "7")]
+    pub medium_metadata: Option<MediumMetadata>,
     #[prost(int32, optional, tag = "8")]
     pub keep_alive_interval_millis: Option<i32>,
     #[prost(int32, optional, tag = "9")]
@@ -290,6 +327,121 @@ pub struct KeepAlive {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Disconnection {}
+
+// ---- changing networks during a connection ----
+
+pub mod upgrade {
+    pub const PATH_AVAILABLE: i32 = 1;
+    pub const LAST_WRITE: i32 = 2;
+    pub const SAFE_TO_CLOSE: i32 = 3;
+    pub const CLIENT_INTRODUCTION: i32 = 4;
+    pub const FAILURE: i32 = 5;
+    pub const CLIENT_INTRODUCTION_ACK: i32 = 6;
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Empty {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Upgrade {
+    #[prost(int32, optional, tag = "1")]
+    pub event: Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    pub path: Option<UpgradePath>,
+    #[prost(message, optional, tag = "3")]
+    pub introduction: Option<ClientIntroduction>,
+    #[prost(message, optional, tag = "4")]
+    pub ack: Option<Empty>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct UpgradePath {
+    #[prost(int32, optional, tag = "1")]
+    pub medium: Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    pub hotspot: Option<WifiHotspot>,
+    #[prost(message, optional, tag = "6")]
+    pub direct: Option<WifiDirect>,
+    #[prost(bool, optional, tag = "9")]
+    pub supports_ack: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ServiceAddress {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub ip: Option<Vec<u8>>,
+    #[prost(int32, optional, tag = "2")]
+    pub port: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WifiHotspot {
+    #[prost(string, optional, tag = "1")]
+    pub ssid: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub password: Option<String>,
+    #[prost(int32, optional, tag = "3")]
+    pub port: Option<i32>,
+    #[prost(string, optional, tag = "4")]
+    pub gateway: Option<String>,
+    #[prost(int32, optional, tag = "5")]
+    pub frequency: Option<i32>,
+    #[prost(message, repeated, tag = "6")]
+    pub addresses: Vec<ServiceAddress>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WifiDirect {
+    #[prost(string, optional, tag = "1")]
+    pub ssid: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub password: Option<String>,
+    #[prost(int32, optional, tag = "3")]
+    pub port: Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    pub frequency: Option<i32>,
+    #[prost(string, optional, tag = "5")]
+    pub gateway: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClientIntroduction {
+    #[prost(string, optional, tag = "1")]
+    pub endpoint_id: Option<String>,
+}
+
+// ---- control messages inside a Bluetooth channel (ble_frames.proto) ----
+
+pub mod control {
+    pub const INTRODUCTION: i32 = 1;
+    pub const ACK: i32 = 3;
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SocketControl {
+    #[prost(int32, optional, tag = "1")]
+    pub kind: Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    pub introduction: Option<SocketIntroduction>,
+    #[prost(message, optional, tag = "4")]
+    pub ack: Option<SocketAck>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SocketIntroduction {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub service: Option<Vec<u8>>,
+    #[prost(int32, optional, tag = "2")]
+    pub version: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SocketAck {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub service: Option<Vec<u8>>,
+    #[prost(int32, optional, tag = "2")]
+    pub size: Option<i32>,
+}
 
 // ---- Quick Share, carried inside bytes payloads ----
 

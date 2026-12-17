@@ -379,11 +379,11 @@ fn hub_runs_one_transfer_at_a_time() {
     let seen = a.nearby(&at_b.service_name, &at_b.txt).unwrap();
     assert_eq!((seen.name.as_str(), seen.scanned), ("Mac", false));
 
-    let sent = a.send("A", to(&at_b), vec![endless()], false).unwrap();
+    let sent = a.send("A", to(&at_b), None, vec![endless()], false).unwrap();
     let (asked, _) = wait(&bx, is_request);
     assert!(is_sending(sent) && !is_sending(asked));
-    assert_eq!(a.send("A", to(&at_b), vec![out("x", vec![1])], false), Err(Error::Busy));
-    assert_eq!(b.send("B", to(&at_a), vec![out("x", vec![1])], false), Err(Error::Busy), "a question is open");
+    assert_eq!(a.send("A", to(&at_b), None, vec![out("x", vec![1])], false), Err(Error::Busy));
+    assert_eq!(b.send("B", to(&at_a), None, vec![out("x", vec![1])], false), Err(Error::Busy), "a question is open");
     b.answer(asked, true);
     wait(&bx, |e| matches!(e, Event::Progress { .. }));
     // Someone else who asks the sending device is turned away without a question.
@@ -395,7 +395,7 @@ fn hub_runs_one_transfer_at_a_time() {
 
     // Free again at once, the other way round, and with new ids after a restart.
     let at_a = on(&a);
-    b.send("B", to(&at_a), vec![out("x", vec![1])], false).unwrap();
+    b.send("B", to(&at_a), None, vec![out("x", vec![1])], false).unwrap();
     let (again, _) = wait(&ax, is_request);
     assert!(again > sent);
     a.answer(again, true);
@@ -404,7 +404,7 @@ fn hub_runs_one_transfer_at_a_time() {
 
     // Quitting halfway leaves nothing unfinished behind.
     let at_a = on(&a);
-    b.send("B", to(&at_a), vec![endless()], false).unwrap();
+    b.send("B", to(&at_a), None, vec![endless()], false).unwrap();
     a.answer(wait(&ax, is_request).0, true);
     wait(&ax, |e| matches!(e, Event::Progress { .. }));
     a.shut_down();
@@ -538,18 +538,30 @@ struct Rogue {
 
 impl Rogue {
     fn connect(addr: SocketAddr) -> Self {
-        let mut link = Link::tcp(TcpStream::connect(addr).unwrap()).unwrap();
+        // Refused while too many others are waiting, which is how it should be.
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Self::try_connect(addr) {
+                Ok(r) => return r,
+                Err(e) => assert!(Instant::now() < until, "{e:?}"),
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn try_connect(addr: SocketAddr) -> Result<Self> {
+        let mut link = Link::tcp(TcpStream::connect(addr)?)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let req = OfflineFrame::with(frame::CONNECTION_REQUEST, |v| {
             v.connection_request = Some(ConnectionRequest::default());
         });
-        write_frame(&mut link.write, &req.encode_to_vec()).unwrap();
-        let keys = crate::ukey::client(&mut *link.read, &mut link.write, deadline).unwrap();
+        write_frame(&mut link.write, &req.encode_to_vec())?;
+        let keys = crate::ukey::client(&mut *link.read, &mut link.write, deadline)?;
         let ok = OfflineFrame::with(frame::CONNECTION_RESPONSE, |v| {
             v.connection_response = Some(ConnectionResponse { response: Some(RESPONSE_ACCEPT), ..Default::default() });
         });
-        write_frame(&mut link.write, &ok.encode_to_vec()).unwrap();
-        Self { link, seal: keys.split().unwrap().0 }
+        write_frame(&mut link.write, &ok.encode_to_vec())?;
+        Ok(Self { link, seal: keys.split()?.0 })
     }
 
     fn frame(&mut self, f: &OfflineFrame) {
@@ -768,11 +780,283 @@ fn finds_a_device_and_sends_to_it() {
     // Also the IPv6 ones, which name their network interface.
     assert!(to.iter().zip(&addrs).all(|(s, a)| s.parse() == Ok(*a)), "{to:?}");
     println!("found at {to:?}");
-    b.send("Sender", to, vec![out("a.txt", vec![7; 100_000])], false).unwrap();
+    b.send("Sender", to, None, vec![out("a.txt", vec![7; 100_000])], false).unwrap();
     a.answer(questions.recv_timeout(Duration::from_secs(20)).unwrap(), true);
     assert_eq!(ended(&bx), Event::Finished);
     assert_eq!(dir.names(), ["a.txt"]);
 
     drop(announcer);
     while !matches!(next(), Found::Gone { service_name } if service_name == at.service_name) {}
+}
+
+// ---- without a shared Wi-Fi ----
+
+/// What the phone and this test agreed on (google/nearby's format, seen on a real phone).
+#[test]
+fn reads_real_bluetooth_announcements() {
+    let hidden = "4a17235451493011322433c1da4578246ee23f7a174a8dbb542fb5";
+    let full = "48fc9f5e0000002723fc9f5e545149301622b650abf15a08dafe43cf8c22f9a4f72c045246484e0ce67c20c31e00002fb5010085";
+    let hex = |s: &str| -> Vec<u8> { s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect() };
+    assert_eq!(ble::parse(b"VSAAADAKAgEDAAA0X8LTAIU"), Some(ble::Seen::Ask { psm: 133, version: 0x345f_c2d3 }));
+    let Some(ble::Seen::Device { endpoint_id, info, psm }) = ble::parse(&hex(full)) else { panic!() };
+    assert_eq!((endpoint_id.as_str(), info.name.as_deref(), info.device, psm), ("TQI0", Some("RFHN"), DeviceType::Phone, Some(133)));
+    let Some(ble::Seen::Device { info, psm: None, .. }) = ble::parse(&hex(hidden)) else { panic!() };
+    assert_eq!(info.name, None, "a hidden phone");
+
+    // Ours, as others read it. It has to fit in an announcement of 31 bytes: 3 for the flags, 4
+    // before the data.
+    let p = profile("A name that is rather long");
+    let a = BleAdvert::new(&p.endpoint_id, &p.endpoint_info().unwrap(), 0x1234).unwrap();
+    assert_eq!(a.header.len(), 23);
+    assert!(matches!(ble::parse(&a.header), Some(ble::Seen::Ask { psm: 0x1234, .. })));
+    let Some(ble::Seen::Device { endpoint_id, info, psm }) = ble::parse(&a.full) else { panic!() };
+    assert_eq!((endpoint_id, info.name.unwrap(), psm), (p.endpoint_id_str(), p.name, Some(0x1234)));
+}
+
+#[cfg(unix)]
+mod bluetooth {
+    use super::*;
+    use crate::{
+        conn::{Conn, Msg},
+        network::{BEARABLE, SMALL},
+    };
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+
+    /// A pretend Wi-Fi network on this computer.
+    #[derive(Default)]
+    struct Air {
+        no_create: bool,
+        /// How many times joining fails.
+        fails: Mutex<usize>,
+        /// The network breaks as soon as it is in use.
+        breaks: bool,
+        joined: Mutex<Vec<WifiNetwork>>,
+        closed: AtomicUsize,
+    }
+
+    impl Network for Air {
+        fn create(&self) -> Option<WifiNetwork> {
+            (!self.no_create).then(|| WifiNetwork {
+                direct: true,
+                ssid: "DIRECT-qs-test".into(),
+                password: "secret123".into(),
+                frequency: 5180,
+                gateway: [127, 0, 0, 1].into(),
+            })
+        }
+
+        fn join(&self, n: &WifiNetwork, port: u16) -> Option<TcpStream> {
+            self.joined.lock().unwrap().push(n.clone());
+            let mut fails = self.fails.lock().unwrap();
+            if *fails > 0 {
+                *fails -= 1;
+                return None;
+            }
+            let s = TcpStream::connect((n.gateway, port)).unwrap();
+            if self.breaks {
+                let s = s.try_clone().unwrap();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(300));
+                    s.shutdown(std::net::Shutdown::Both)
+                });
+            }
+            Some(s)
+        }
+
+        fn close(&self) {
+            self.closed.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn pair() -> (Link, Link) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (Link::channel(a).unwrap(), Link::channel(b).unwrap())
+    }
+
+    struct Sent {
+        dir: TempDir,
+        rx: mpsc::Receiver<Event>,
+        tx: mpsc::Receiver<Event>,
+        air: Arc<Air>,
+        _r: Receiver,
+    }
+
+    /// Sends one file from a device that is only connected by Bluetooth, up to the yes.
+    fn send_one(air: Air, file: OutFile) -> Sent {
+        let (dir, air) = (TempDir::new(), Arc::new(air));
+        let (r, _, rx) = receiver(&dir);
+        r.bluetooth_advert(77).unwrap();
+        let (here, there) = pair();
+        r.accept_bluetooth(there, air.clone());
+        let (ev, tx) = chan();
+        let net = air.clone();
+        let open = move || ble::connect(here, net);
+        crate::send::send_over(1, open, profile("Sender"), vec![file], None, ev).unwrap();
+        until(&rx, is_request);
+        r.answer(1, true);
+        Sent { dir, rx, tx, air, _r: r }
+    }
+
+    impl Sent {
+        fn closed(&self) -> bool {
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.air.closed.load(SeqCst) < 2 && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            self.air.closed.load(SeqCst) >= 2
+        }
+    }
+
+    #[test]
+    fn asks_who_is_there() {
+        let dir = TempDir::new();
+        let (r, _, _rx) = receiver(&dir);
+        let a = r.bluetooth_advert(77).unwrap();
+        let (here, there) = pair();
+        r.accept_bluetooth(there, Arc::new(Air::default()));
+        assert_eq!(ble::fetch(here).ok(), ble::parse(&a.full));
+    }
+
+    #[test]
+    fn small_files_stay_on_bluetooth() {
+        let data: Vec<u8> = (0..SMALL as u32).map(|i| (i * 7 / 3) as u8).collect();
+        let s = send_one(Air::default(), out("a.bin", data.clone()));
+        assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+        assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+        assert!(s.air.joined.lock().unwrap().is_empty());
+        assert!(s.closed());
+    }
+
+    #[test]
+    fn big_files_move_to_wifi() {
+        for fails in [0, 1] {
+            let data: Vec<u8> = (0..20_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
+            let air = Air { fails: fails.into(), ..Air::default() };
+            let s = send_one(air, out("a.bin", data.clone()));
+            assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+            assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+            // Wi-Fi Direct first. If that fails, the same network as a hotspot.
+            let joined: Vec<bool> = s.air.joined.lock().unwrap().iter().map(|n| n.direct).collect();
+            assert_eq!(joined, [true, false][..=fails]);
+            assert!(s.closed(), "the network is removed on both sides");
+        }
+    }
+
+    #[test]
+    fn without_a_network_big_files_fail_clearly() {
+        for air in [Air { no_create: true, ..Air::default() }, Air { fails: 9.into(), ..Air::default() }] {
+            let s = send_one(air, out("a.bin", vec![7; BEARABLE as usize + 1]));
+            assert_eq!(ended(&s.rx), Event::Failed(Error::NoLink));
+            assert_eq!(ended(&s.tx), Event::Failed(Error::NoLink));
+            assert!(s.dir.names().is_empty());
+            assert!(s.closed());
+        }
+    }
+
+    #[test]
+    fn without_a_network_smaller_files_use_bluetooth() {
+        let data: Vec<u8> = (0..BEARABLE as u32).map(|i| (i * 7 / 3) as u8).collect();
+        let airs = [Air { no_create: true, ..Air::default() }, Air { fails: 9.into(), ..Air::default() }];
+        let all = airs.map(|air| send_one(air, out("a.bin", data.clone())));
+        for s in all {
+            assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Finished, Event::Finished));
+            assert!(fs::read(s.dir.0.join("a.bin")).unwrap() == data);
+            assert!(s.closed());
+        }
+    }
+
+    #[test]
+    fn a_network_that_breaks_leaves_nothing() {
+        let s = send_one(Air { breaks: true, ..Air::default() }, endless());
+        assert_eq!((ended(&s.tx), ended(&s.rx)), (Event::Failed(Error::Lost), Event::Failed(Error::Lost)));
+        assert!(s.dir.names().is_empty());
+        assert!(s.closed());
+    }
+
+    #[test]
+    fn cancelling_while_the_network_is_made() {
+        let (dir, air) = (TempDir::new(), Arc::new(Air { fails: 9.into(), ..Air::default() }));
+        let (r, _, rx) = receiver(&dir);
+        r.bluetooth_advert(77).unwrap();
+        let (here, there) = pair();
+        r.accept_bluetooth(there, air.clone());
+        let (ev, tx) = chan();
+        let net = air.clone();
+        let s = crate::send::send_over(1, move || ble::connect(here, net), profile("S"), vec![endless()], None, ev).unwrap();
+        until(&rx, is_request);
+        s.cancel();
+        assert_eq!((ended(&tx), ended(&rx)), (Event::Failed(Error::Cancelled), Event::Failed(Error::PeerCancelled)));
+    }
+
+    /// Both sides keep sending while the connection moves, as some phones do.
+    #[test]
+    fn moving_loses_and_repeats_nothing() {
+        let (a, b) = pair();
+        let air = Arc::new(Air::default());
+        let net = air.clone();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let done = Arc::new(std::sync::Barrier::new(2));
+        let run = move |link: Link, server: bool, done: &std::sync::Barrier| {
+            let k = keys([1; 32], [2; 32], server);
+            let mut c = Conn::start(link, &k, Os::Android, "ABCD".into(), Arc::default(), deadline).unwrap();
+            if server {
+                c.offer_network(u64::MAX, &[medium::WIFI_HOTSPOT], &[]);
+            }
+            const N: i64 = 3000;
+            let (mut sent, mut got, mut sent_slow, mut got_slow) = (0, 0, 0, 0);
+            while sent < N || got < N {
+                assert!(Instant::now() < deadline, "sent {sent}, got {got}");
+                if sent < N {
+                    c.send(&chunk(5, PAYLOAD_FILE, 1 << 40, sent, 0, Some(vec![1; 10].into()))).unwrap();
+                    sent += 1;
+                    sent_slow += i64::from(c.is_slow());
+                }
+                while let Some(m) = c.poll(Duration::ZERO).unwrap() {
+                    let Msg::Chunk(m) = m else { panic!() };
+                    assert_eq!(m.offset, got);
+                    got += 1;
+                    got_slow += i64::from(c.is_slow());
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+            assert!(!c.is_slow());
+            // Neither hangs up before the other has everything.
+            done.wait();
+            (0 < sent_slow && sent_slow < N, 0 < got_slow && got_slow < N)
+        };
+        let (other, server_done) = (run, done.clone());
+        let server = thread::spawn(move || other(ble::serve(b, net, &[]).unwrap(), true, &server_done));
+        // Both before and after the move, in both directions.
+        assert_eq!(run(ble::connect(a, air).unwrap(), false, &done), (true, true));
+        assert_eq!(server.join().unwrap(), (true, true));
+    }
+
+    #[test]
+    fn random_bluetooth_input_never_panics() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let real = ble::BleAdvert::new(b"ABCD", &profile("Phone").endpoint_info().unwrap(), 7).unwrap();
+        for _ in 0..20_000 {
+            let _ = ble::parse(&rng.bytes(80));
+            let mut x = real.full.clone();
+            let at = rng.next() as usize % x.len();
+            x[at] = rng.next() as u8;
+            x.truncate(rng.next() as usize % (x.len() + 1));
+            let _ = ble::parse(&x);
+        }
+        for i in 0..40 {
+            let (here, mut there) = pair();
+            let mut junk = rng.bytes(200);
+            if i % 2 == 0 {
+                junk.splice(..0, [0, 0, 0, 1, 23]);
+            }
+            there.write.write_all(&junk).unwrap();
+            (there.close)();
+            if let Ok(mut l) = ble::connect(here, Arc::new(Air::default())) {
+                assert!(read_frame(&mut *l.read, 1 << 20, Instant::now() + Duration::from_secs(5)).is_err());
+            }
+        }
+    }
 }

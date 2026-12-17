@@ -5,19 +5,20 @@
 use crate::{
     endpoint::{random, random_id, Os},
     error::{Error, Result},
+    network::{upgrade_frame, Step, Switch, BEARABLE, PATIENCE},
     proto::*,
     secure::{Keys, Sealer},
-    wire::{read_frame, write_frame, Closer, Link, MAX_FRAME, MAX_PLAIN_FRAME},
+    wire::{read_frame, write_frame, Closer, Link, LinkRead, MAX_FRAME, MAX_PLAIN_FRAME},
     Control,
 };
 use bytes::Bytes;
 use prost::Message;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Write,
     sync::{
-        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
-        Arc,
+        mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError},
+        Arc, Mutex, PoisonError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -29,6 +30,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 /// Waiting frames in each direction. At 64 KB each this is 2 MB: enough to keep Wi-Fi busy.
 const QUEUE: usize = 32;
+/// For both sides to finish with the old connection when changing to a new one.
+const MOVE: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_millis(100);
 /// Limits on the small messages that set up a transfer.
 const MAX_MESSAGE: usize = 1024 * 1024;
@@ -47,14 +50,35 @@ pub(crate) enum Msg {
 }
 
 type WriteHalf = Box<dyn Write + Send>;
+type ReadHalf = Box<dyn LinkRead>;
+
+/// For the writing thread.
+enum Out {
+    Frame(Vec<u8>),
+    /// Says goodbye to the old connection, and carries on with this one.
+    Move(WriteHalf),
+}
 
 pub(crate) struct Conn {
     seal: Sealer,
-    out: Option<SyncSender<Vec<u8>>>,
+    out: Option<SyncSender<Out>>,
     writer: Option<JoinHandle<Option<WriteHalf>>>,
     inbox: Receiver<Result<OfflineFrame>>,
     close: Closer,
+    /// What `close` closes: the connection, and the one it moved to.
+    closers: Arc<Mutex<Vec<Closer>>>,
     ctl: Arc<Control>,
+    /// Arrived while this side was busy with something else.
+    pending: VecDeque<Msg>,
+    /// Set if the connection started over Bluetooth.
+    switch: Option<Switch>,
+    /// Hands the reading thread the new connection.
+    next_read: Sender<ReadHalf>,
+    /// The other side is done with the old connection: writing, then reading.
+    peer_last_write: bool,
+    peer_safe: bool,
+    /// Between our last message on the old connection and the first on the new one.
+    moving: bool,
     messages: HashMap<i64, Vec<u8>>,
     /// Payloads that are files. Small ones may arrive marked as messages.
     files: HashSet<i64>,
@@ -63,7 +87,15 @@ pub(crate) struct Conn {
 
 impl Conn {
     /// Both sides accept the connection, still unencrypted, and encryption starts.
-    pub fn start(mut link: Link, keys: &Keys, os: Os, ctl: Arc<Control>, deadline: Instant) -> Result<Self> {
+    /// `sender_id` is the sending device's endpoint id.
+    pub fn start(
+        mut link: Link,
+        keys: &Keys,
+        os: Os,
+        sender_id: String,
+        ctl: Arc<Control>,
+        deadline: Instant,
+    ) -> Result<Self> {
         let accept = OfflineFrame::with(frame::CONNECTION_RESPONSE, |v| {
             v.connection_response = Some(ConnectionResponse {
                 status: Some(0),
@@ -86,12 +118,20 @@ impl Conn {
                 _ => return Err(Error::Protocol("expected a connection response")),
             }
         }
-        Self::encrypted(link, keys, ctl)
+        Self::encrypted(link, keys, sender_id, ctl)
     }
 
-    fn encrypted(link: Link, keys: &Keys, ctl: Arc<Control>) -> Result<Self> {
+    fn encrypted(link: Link, keys: &Keys, sender_id: String, ctl: Arc<Control>) -> Result<Self> {
         let (seal, mut open) = keys.split()?;
-        let Link { mut read, mut write, close } = link;
+        let Link { mut read, mut write, close: old, bluetooth } = link;
+        let switch = bluetooth.map(|n| Switch::new(n, sender_id, !keys.server));
+        let closers = Arc::new(Mutex::new(vec![old.clone()]));
+        let all = closers.clone();
+        let close: Closer = Arc::new(move || {
+            all.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|c| c());
+        });
+        let (next_read, next) = channel::<ReadHalf>();
+        let mut next = switch.is_some().then_some(next);
 
         let (in_tx, inbox) = sync_channel(QUEUE);
         let spawn = |name: &str| thread::Builder::new().name(format!("quickshare-{name}"));
@@ -99,20 +139,38 @@ impl Conn {
             .spawn(move || loop {
                 let frame = read_frame(&mut *read, MAX_FRAME, Instant::now() + IDLE).and_then(|d| open.open(d));
                 let stop = frame.is_err();
+                let moves = frame.as_ref().is_ok_and(|f| f.upgrade_event() == Some(upgrade::SAFE_TO_CLOSE));
                 if in_tx.send(frame).is_err() || stop {
                     return;
+                }
+                // That was the last message here. The next one comes over the new connection.
+                if let Some(next) = moves.then(|| next.take()).flatten() {
+                    match next.recv() {
+                        Ok(r) => read = r,
+                        Err(_) => return,
+                    }
                 }
             })
             .map_err(|_| Error::Internal)?;
 
-        let (out, out_rx) = sync_channel::<Vec<u8>>(QUEUE);
+        let (out, out_rx) = sync_channel::<Out>(QUEUE);
         let on_error = close.clone();
         let writer = spawn("write")
             .spawn(move || {
-                for frame in out_rx {
-                    if write_frame(&mut write, &frame).is_err() {
-                        on_error();
-                        return None;
+                for o in out_rx {
+                    match o {
+                        Out::Frame(f) => {
+                            if write_frame(&mut write, &f).is_err() {
+                                on_error();
+                                return None;
+                            }
+                        }
+                        Out::Move(new) => {
+                            // This one isn't encrypted: it isn't part of the numbered messages.
+                            let _ = write_frame(&mut write, &goodbye().encode_to_vec());
+                            old();
+                            write = new;
+                        }
                     }
                 }
                 Some(write)
@@ -125,7 +183,14 @@ impl Conn {
             writer: Some(writer),
             inbox,
             close,
+            closers,
             ctl,
+            pending: VecDeque::new(),
+            switch,
+            next_read,
+            peer_last_write: false,
+            peer_safe: false,
+            moving: false,
             messages: HashMap::new(),
             files: HashSet::new(),
             said_hello: Instant::now(),
@@ -138,7 +203,11 @@ impl Conn {
 
     /// Queues one frame, waiting while the network catches up.
     pub fn send(&mut self, f: &OfflineFrame) -> Result<()> {
-        let mut data = self.seal.seal(f)?;
+        let data = self.seal.seal(f)?;
+        self.queue(Out::Frame(data))
+    }
+
+    fn queue(&mut self, mut data: Out) -> Result<()> {
         loop {
             match self.out.as_ref().ok_or(Error::Lost)?.try_send(data) {
                 Ok(()) => return Ok(()),
@@ -199,12 +268,31 @@ impl Conn {
 
     /// Like `next`, but gives up after `wait`. Also keeps the connection alive, so call it often.
     pub fn poll(&mut self, wait: Duration) -> Result<Option<Msg>> {
+        if self.pending.is_empty() {
+            self.work(wait)?;
+        }
+        Ok(self.pending.pop_front())
+    }
+
+    /// Everything but reading messages, which go to `pending`.
+    fn work(&mut self, wait: Duration) -> Result<()> {
         if self.ctl.cancelled() {
             return Err(Error::Cancelled);
         }
-        if self.out.is_some() && self.said_hello.elapsed() > KEEP_ALIVE {
-            self.keep_alive(false)?;
+        if self.out.is_some() {
+            if self.said_hello.elapsed() > KEEP_ALIVE {
+                self.keep_alive(false)?;
+            }
+            if let Some(step) = self.switch.as_mut().and_then(|s| s.steps.try_recv().ok()) {
+                self.step(step)?;
+            }
         }
+        let m = self.receive(wait)?;
+        self.pending.extend(m);
+        Ok(())
+    }
+
+    fn receive(&mut self, wait: Duration) -> Result<Option<Msg>> {
         let f = if wait.is_zero() {
             self.inbox.try_recv().map_err(|e| match e {
                 TryRecvError::Empty => RecvTimeoutError::Timeout,
@@ -230,15 +318,120 @@ impl Conn {
         match v1.frame_type {
             Some(frame::PAYLOAD_TRANSFER) => self.payload(v1.payload_transfer.unwrap_or_default()),
             Some(frame::KEEP_ALIVE) => {
-                if self.out.is_some() && v1.keep_alive.and_then(|k| k.ack) != Some(true) {
+                if self.out.is_some() && !self.moving && v1.keep_alive.and_then(|k| k.ack) != Some(true) {
                     self.keep_alive(true)?;
                 }
                 Ok(None)
             }
             Some(frame::DISCONNECTION) => Err(Error::Lost),
-            // Offers to change networks, and whatever Google adds later.
+            Some(frame::UPGRADE) => self.upgrade(v1.upgrade.unwrap_or_default()).map(|()| None),
+            // Whatever Google adds later.
             _ => Ok(None),
         }
+    }
+
+    // ---- from Bluetooth to Wi-Fi ----
+
+    /// Still on the slow connection it started with.
+    pub fn is_slow(&self) -> bool {
+        self.switch.as_ref().is_some_and(|s| !s.done)
+    }
+
+    /// Receiving: makes a network and offers it. `mediums` and `direct_types` are what the other
+    /// device can join.
+    pub fn offer_network(&mut self, total: u64, mediums: &[i32], direct_types: &[i32]) {
+        if let Some(s) = &mut self.switch {
+            s.optional = total <= BEARABLE;
+            s.offer(mediums, direct_types);
+        }
+    }
+
+    /// Sending: waits until the connection is a fast one, or the files can go without.
+    pub fn wait_for_network(&mut self, total: u64) -> Result<()> {
+        let Some(s) = &mut self.switch else { return Ok(()) };
+        s.optional = total <= BEARABLE;
+        let (optional, until) = (s.optional, Instant::now() + s.patience());
+        while self.is_slow() {
+            // The other device may give up first, and hangs up then.
+            self.work(TICK).map_err(|e| if e == Error::Lost { Error::NoLink } else { e })?;
+            if Instant::now() > until {
+                return if optional { Ok(()) } else { Err(Error::NoLink) };
+            }
+        }
+        Ok(())
+    }
+
+    /// The other side's messages about changing networks.
+    fn upgrade(&mut self, u: Upgrade) -> Result<()> {
+        let Some(s) = &mut self.switch else { return Ok(()) };
+        match u.event {
+            // Too late once everything is sent: the files are there already.
+            Some(upgrade::PATH_AVAILABLE) if self.out.is_some() => s.offered(u.path.unwrap_or_default()),
+            Some(upgrade::FAILURE) if s.working => match s.offers.pop() {
+                Some(next) => self.send(&upgrade_frame(upgrade::PATH_AVAILABLE, |u| u.path = Some(next)))?,
+                None if s.optional => s.working = false,
+                None => return Err(Error::NoLink),
+            },
+            Some(upgrade::LAST_WRITE) => self.peer_last_write = true,
+            Some(upgrade::SAFE_TO_CLOSE) if self.moving && !self.peer_safe => self.peer_safe = true,
+            Some(upgrade::SAFE_TO_CLOSE) => return Err(Error::Protocol("left a connection that is in use")),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// News from the thread that makes or joins the network.
+    fn step(&mut self, step: Step) -> Result<()> {
+        let Some(s) = &mut self.switch else { return Ok(()) };
+        match step {
+            Step::Offer(mut offers) => {
+                let first = offers.pop();
+                s.offers = offers;
+                self.send(&upgrade_frame(upgrade::PATH_AVAILABLE, |u| u.path = first))
+            }
+            Step::Ready(link) => self.move_to(link),
+            Step::Failed => {
+                s.working = false;
+                match s.trying.take() {
+                    // The other device may have another way.
+                    Some(path) => self.send(&upgrade_frame(upgrade::FAILURE, |u| {
+                        u.path = Some(UpgradePath { medium: path.medium, ..Default::default() });
+                    })),
+                    None if s.optional => Ok(()),
+                    None => Err(Error::NoLink),
+                }
+            }
+        }
+    }
+
+    /// Carries on over `link` with the same keys and numbering, so nothing may be lost, repeated
+    /// or overtaken: each side finishes writing, confirms that it has read everything, and only
+    /// then uses the new connection.
+    fn move_to(&mut self, link: Link) -> Result<()> {
+        let Link { read, write, close, .. } = link;
+        self.closers.lock().unwrap_or_else(PoisonError::into_inner).push(close);
+        self.send(&upgrade_frame(upgrade::LAST_WRITE, |_| {}))?;
+        self.moving = true;
+        let until = Instant::now() + MOVE;
+        let mut confirmed = false;
+        while !(confirmed && self.peer_safe) {
+            if self.peer_last_write && !confirmed {
+                self.send(&upgrade_frame(upgrade::SAFE_TO_CLOSE, |_| {}))?;
+                confirmed = true;
+            }
+            let m = self.receive(Duration::from_millis(20))?;
+            self.pending.extend(m);
+            if Instant::now() > until {
+                return Err(Error::Lost);
+            }
+        }
+        self.next_read.send(read).map_err(|_| Error::Lost)?;
+        self.queue(Out::Move(write))?;
+        self.moving = false;
+        if let Some(s) = &mut self.switch {
+            (s.working, s.done) = (false, true);
+        }
+        Ok(())
     }
 
     fn payload(&mut self, p: PayloadTransfer) -> Result<Option<Msg>> {
@@ -298,6 +491,11 @@ impl Conn {
 
     /// Everything is sent: waits for the other side to hang up, its way of saying it has it all.
     pub fn wait_for_goodbye(mut self, max: Duration) -> Result<()> {
+        // Both sides must agree on which connection the last message is on.
+        let until = Instant::now() + PATIENCE;
+        while self.switch.as_ref().is_some_and(|s| s.working) && Instant::now() < until {
+            self.work(TICK)?;
+        }
         let Some(mut write) = self.flush(Duration::from_secs(60)) else {
             return Err(if self.ctl.cancelled() { Error::Cancelled } else { self.why_lost() });
         };

@@ -23,7 +23,7 @@ pub use labels::{BatteryLevel, PeerStatus, RouteKind};
 pub use location::{location_from_you, location_preview, split_location, with_location, LocatedText, SharedLocation};
 pub use node::Node;
 pub use quick_share::{
-    quick_share_service_type, QuickShare, QuickShareAnnouncement, QuickShareDevice, QuickShareError, QuickShareEvent,
+    quick_share_service_type, QuickShare, QuickShareAnnouncement, QuickShareBleAdvert, QuickShareBleDevice, QuickShareBluetooth, QuickShareNetwork, QuickShareDevice, QuickShareError, QuickShareEvent,
     QuickShareEvents, QuickShareFile, QuickShareKind, QuickShareOpenFile, QuickShareSlot, QuickShareStorage,
 };
 
