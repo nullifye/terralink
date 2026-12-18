@@ -2,7 +2,8 @@
 <script lang="ts">
   import { bytes, fileNames, formatDateTime, minSec } from '../lib/format'
   import { app } from '../lib/app.svelte'
-  import { LEAVES_WIFI, fileCount, filesDone, percent, quickShare as share, timeLeft, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
+  import { call } from '../lib/api'
+  import { WIFI_NOTICE, fileCount, filesDone, percent, quickShare as share, timeLeft, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
   import Dialog from './Dialog.svelte'
   import Icon, { type IconName } from './Icon.svelte'
 
@@ -97,7 +98,7 @@
             </div>
             <div class="buttons"><button class="btn" onclick={() => share.cancel()}>Cancel</button></div>
           {:else}
-            {#if t.leavesWifi}<p class="secondary">{LEAVES_WIFI}</p>{/if}
+            {#if t.wifi !== 'nothing'}<p class={t.wifi === 'leave' ? 'secondary' : 'warning'}>{WIFI_NOTICE[t.wifi]}</p>{/if}
             <div class="buttons">
               <button class="btn accent" onclick={() => share.answer(true)}>Accept</button>
               <button class="btn" onclick={() => share.answer(false)}>Decline</button>
@@ -289,7 +290,7 @@
   {#if share.dropping}<div class="drop"><span class="subtitle">Drop to send</span></div>{/if}
 </div>
 
-{#if share.leaving}
+{#if share.leaving && share.wifiNeed === 'leave'}
   <Dialog title="Leave your Wi-Fi for a moment?" onclose={() => share.leaveWifi(false)}>
     <p>
       To send to {share.leaving.name}, this PC leaves its Wi-Fi and joins a temporary network between the two devices. Its internet
@@ -298,6 +299,27 @@
     {#snippet footer()}
       <button class="btn accent" onclick={() => share.leaveWifi(true)}>Send</button>
       <button class="btn" onclick={() => share.leaveWifi(false)}>Cancel</button>
+    {/snippet}
+  </Dialog>
+{:else if share.leaving && share.wifiNeed === 'turnOn'}
+  <Dialog title="Turn on Wi-Fi" onclose={() => share.leaveWifi(false)}>
+    <p>
+      To send this much to {share.leaving.name}, this PC joins a temporary network between the two devices. Turn on its Wi-Fi first. It
+      doesn’t need to connect to a network.
+    </p>
+    {#snippet footer()}
+      <button class="btn accent" onclick={() => { call('open_url', { url: 'ms-settings:network-wifi' }); share.leaveWifi(false) }}>Open Wi-Fi Settings</button>
+      <button class="btn" onclick={() => share.leaveWifi(false)}>Cancel</button>
+    {/snippet}
+  </Dialog>
+{:else if share.leaving && share.wifiNeed === 'missing'}
+  <Dialog title="Wi-Fi needed" onclose={() => share.leaveWifi(false)}>
+    <p>
+      To send this much to {share.leaving.name}, this PC would join a temporary network between the two devices, but it has no Wi-Fi.
+      Files up to 128 KB in all can still go over Bluetooth.
+    </p>
+    {#snippet footer()}
+      <button class="btn accent" onclick={() => share.leaveWifi(false)}>OK</button>
     {/snippet}
   </Dialog>
 {/if}
@@ -454,4 +476,5 @@
     animation: spin 0.9s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .warning { color: var(--caution); }
 </style>

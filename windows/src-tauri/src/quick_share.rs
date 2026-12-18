@@ -84,11 +84,37 @@ struct Update {
     event: UiEvent,
 }
 
+/// What a transfer that started over Bluetooth needs of this PC's Wi-Fi.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WifiNeed {
+    /// Nothing more, or it stays on Bluetooth.
+    Nothing,
+    /// It leaves the Wi-Fi it is on.
+    Leave,
+    /// The Wi-Fi is switched off.
+    TurnOn,
+    /// This PC has no Wi-Fi.
+    Missing,
+}
+
+fn wifi_need(moves: bool) -> WifiNeed {
+    if !moves {
+        return WifiNeed::Nothing;
+    }
+    match near::radio_on() {
+        None => WifiNeed::Missing,
+        Some(false) => WifiNeed::TurnOn,
+        Some(true) if near::on_wifi() => WifiNeed::Leave,
+        Some(true) => WifiNeed::Nothing,
+    }
+}
+
 #[derive(Serialize, Clone)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum UiEvent {
-    /// `leaves_wifi`: this PC has to leave its Wi-Fi network for these files.
-    Request { device: String, kind: &'static str, code: String, files: Vec<FileItem>, total: u64, leaves_wifi: bool },
+    /// `wifi`: what these files need of this PC's Wi-Fi.
+    Request { device: String, kind: &'static str, code: String, files: Vec<FileItem>, total: u64, wifi: WifiNeed },
     Code { code: String },
     Accepted,
     Progress { done: u64, bytes_per_sec: u64 },
@@ -126,14 +152,24 @@ impl Events for ToUi {
                 code,
                 files: files.into_iter().map(|f| FileItem { name: f.name, size: f.size }).collect(),
                 total,
-                leaves_wifi: moves && near::on_wifi(),
+                wifi: wifi_need(moves),
             },
             Event::Code(code) => UiEvent::Code { code },
             Event::Accepted => UiEvent::Accepted,
             Event::Progress { done, bytes_per_sec, .. } => UiEvent::Progress { done, bytes_per_sec },
             Event::FileSaved { name, place } => UiEvent::Saved { name, place },
-            Event::Finished => UiEvent::Finished,
-            Event::Failed(e) => UiEvent::Failed { network: e.is_network(), why: e.explain(quickshare::is_sending(id)) },
+            Event::Finished => {
+                near::failed_for_radio();
+                UiEvent::Finished
+            }
+            Event::Failed(e) => {
+                let sending = quickshare::is_sending(id);
+                match (near::failed_for_radio() && e.is_network(), sending) {
+                    (true, true) => UiEvent::Failed { network: false, why: "Turn on Wi-Fi on this PC, then send the files again." },
+                    (true, false) => UiEvent::Failed { network: false, why: "Turn on Wi-Fi on this PC, then have the files sent again." },
+                    _ => UiEvent::Failed { network: e.is_network(), why: e.explain(sending) },
+                }
+            }
         };
         let _ = self.0.emit("quick-share", Update { id, event });
     }
@@ -365,11 +401,10 @@ pub fn quick_share_code(app: AppHandle, qs: State<QuickShare>) -> Res<Vec<Vec<bo
     Ok(squares)
 }
 
-/// Whether this PC has to leave its Wi-Fi network to send this much to a device that only Bluetooth
-/// found.
+/// What sending this much to a device that only Bluetooth found needs of this PC's Wi-Fi.
 #[tauri::command(async)]
-pub fn quick_share_leaves_wifi(total: u64) -> bool {
-    quickshare::moves_to_wifi(total) && near::on_wifi()
+pub fn quick_share_wifi_need(total: u64) -> WifiNeed {
+    wifi_need(quickshare::moves_to_wifi(total))
 }
 
 /// Returns the id that comes with the "quick-share" events.

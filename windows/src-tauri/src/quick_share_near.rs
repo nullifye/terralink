@@ -6,7 +6,7 @@ use quickshare::{DeviceType, Nearby, NearbyBluetooth};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-pub use imp::{log, on_wifi, way, Finder, Host};
+pub use imp::{failed_for_radio, log, on_wifi, radio_on, way, Finder, Host};
 
 /// A device that isn't heard for this long is gone.
 const FORGET: Duration = Duration::from_secs(20);
@@ -155,6 +155,12 @@ mod imp {
     pub fn on_wifi() -> bool {
         false
     }
+    pub fn radio_on() -> Option<bool> {
+        Some(true)
+    }
+    pub fn failed_for_radio() -> bool {
+        false
+    }
     pub fn log(line: String) {
         eprintln!("quick share: {line}");
     }
@@ -177,7 +183,7 @@ mod imp {
     use tauri::{AppHandle, Manager};
 
     pub use ble::Address;
-    pub use wifi::on_wifi;
+    pub use wifi::{failed_for_radio, on_wifi, radio_on};
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(PoisonError::into_inner)

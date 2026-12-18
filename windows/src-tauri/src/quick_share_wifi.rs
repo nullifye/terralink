@@ -23,11 +23,12 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_infrastructure, dot11_phy_type_ofdm, dot11_phy_type_vht, wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
-    wlan_interface_state_connected, wlan_interface_state_disconnected, wlan_intf_opcode_current_connection,
+    dot11_radio_state_off, wlan_interface_state_connected, wlan_interface_state_disconnected,
+    wlan_intf_opcode_current_connection, wlan_intf_opcode_radio_state,
     WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetInterfaceCapability,
     WlanGetNetworkBssList, WlanOpenHandle,
     WlanQueryInterface, WlanScan, DOT11_SSID, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE,
-    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_CAPABILITY, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE,
+    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_CAPABILITY, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE, WLAN_RADIO_STATE,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
@@ -39,6 +40,9 @@ const CHANNELS: [i32; 11] = [2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 245
 const CHANNELS_5_GHZ: [i32; 8] = [5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805];
 /// What Windows gives itself on a network it makes.
 const USUAL_GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
+
+/// A network couldn't be joined because the Wi-Fi was switched off, and nobody was told yet.
+static FOUND_OFF: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -154,6 +158,10 @@ impl Wifi {
     fn enter(&self, n: &WifiNetwork, port: u16) -> Result<TcpStream, String> {
         let until = Instant::now() + PATIENCE;
         let wlan = Wlan::open()?;
+        if !wlan.radio_on() {
+            FOUND_OFF.store(true, Ordering::SeqCst);
+            return Err("the Wi-Fi is switched off".into());
+        }
         {
             let mut joined = lock(&self.joined);
             if joined.is_none() {
@@ -276,6 +284,16 @@ pub fn on_wifi() -> bool {
     Wlan::open().is_ok_and(|w| w.state() == Some(wlan_interface_state_connected))
 }
 
+/// Whether this PC can join a network: None if it has no Wi-Fi, false if that is switched off.
+pub fn radio_on() -> Option<bool> {
+    Wlan::open().ok().map(|w| w.radio_on())
+}
+
+/// Whether a transfer failed because the Wi-Fi was switched off. Says so once.
+pub fn failed_for_radio() -> bool {
+    FOUND_OFF.swap(false, Ordering::SeqCst)
+}
+
 fn profile(n: &WifiNetwork) -> String {
     let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let (ssid, password) = (escape(&n.ssid), escape(&n.password));
@@ -354,6 +372,23 @@ impl Wlan {
             let name = PCWSTR((*(data as *const WLAN_CONNECTION_ATTRIBUTES)).strProfileName.as_ptr()).to_hstring();
             WlanFreeMemory(data);
             Ok(name)
+        }
+    }
+
+    /// False if the Wi-Fi is switched off, in Windows or by a switch on the PC.
+    fn radio_on(&self) -> bool {
+        let (mut size, mut data) = (0u32, std::ptr::null_mut::<c_void>());
+        // SAFETY: on success `data` is a WLAN_RADIO_STATE, freed once.
+        unsafe {
+            let op = wlan_intf_opcode_radio_state;
+            if WlanQueryInterface(self.handle, &self.id, op, None, &mut size, &mut data, None) != 0 || data.is_null() {
+                return true;
+            }
+            let s = &*(data as *const WLAN_RADIO_STATE);
+            let phys = s.PhyRadioState.iter().take(s.dwNumberOfPhys as usize);
+            let all: Vec<_> = phys.map(|p| (p.dot11SoftwareRadioState, p.dot11HardwareRadioState)).collect();
+            WlanFreeMemory(data);
+            all.is_empty() || all.iter().any(|(soft, hard)| *soft != dot11_radio_state_off && *hard != dot11_radio_state_off)
         }
     }
 

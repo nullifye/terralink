@@ -193,7 +193,7 @@ fn main() {
             quick_share::quick_share_look,
             quick_share::quick_share_look_away,
             quick_share::quick_share_code,
-            quick_share::quick_share_leaves_wifi,
+            quick_share::quick_share_wifi_need,
             quick_share::quick_share_send,
             quick_share::quick_share_show,
             quick_share::quick_share_open,
