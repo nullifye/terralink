@@ -127,10 +127,16 @@ impl BleAdvert {
 
         let mut header = vec![HEADER];
         header.extend_from_slice(&FILTER);
-        header.extend(Sha256::digest(&full).iter().take(4));
+        header.extend_from_slice(&advert_version(&full).to_be_bytes());
         header.extend_from_slice(&psm.to_be_bytes());
         Ok(Self { header: URL_SAFE_NO_PAD.encode(&header).into_bytes(), short_header: header, full })
     }
+}
+
+/// The `version` in the short form of the announcement whose full form this is. A phone can offer
+/// several Quick Share services, one for each app: this tells which one was heard.
+pub fn advert_version(full: &[u8]) -> u32 {
+    u32::from_be_bytes(Sha256::digest(full).first_chunk().copied().unwrap_or_default())
 }
 
 // ---- the channel ----

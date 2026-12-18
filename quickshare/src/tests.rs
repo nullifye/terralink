@@ -812,6 +812,8 @@ fn reads_real_bluetooth_announcements() {
     assert_eq!(a.short_header.len(), 17);
     assert_eq!(ble::parse(&a.short_header), ble::parse(&a.header));
     assert!(matches!(ble::parse(&a.header), Some(ble::Seen::Ask { psm: 0x1234, .. })));
+    let Some(ble::Seen::Ask { version, .. }) = ble::parse(&a.short_header) else { panic!() };
+    assert_eq!(version, crate::advert_version(&a.full), "which service was heard");
     let Some(ble::Seen::Device { endpoint_id, info, psm }) = ble::parse(&a.full) else { panic!() };
     assert_eq!((endpoint_id, info.name.unwrap(), psm), (p.endpoint_id_str(), p.name.clone(), Some(0x1234)));
     let a = BleAdvert::new(&p.endpoint_id, &p.endpoint_info().unwrap(), 0).unwrap();

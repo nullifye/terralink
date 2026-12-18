@@ -3,14 +3,21 @@
 //! mesh, and works without a running node. The Windows app uses the crate directly.
 
 use quickshare::{
-    ByBluetooth, DeviceType, Error, Event, Events, Folder, Hub, Link, Nearby, NearbyBluetooth, Network, Os, OutFile,
-    Sink, Storage, WifiNetwork,
+    ByBluetooth, DeviceType, Error, Event, Events, Folder, Gatt, Hub, Link, Nearby, NearbyBluetooth, Network, Os,
+    OutFile, Sink, Storage, WifiNetwork,
 };
 use std::{
     fs::File,
     io::{self, Write},
-    sync::Arc,
+    sync::{
+        mpsc::{channel as packets, Receiver, Sender},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum QuickShareError {
@@ -202,9 +209,61 @@ pub struct QuickShareNetwork {
 /// the file descriptors it returns; -1 means it failed.
 pub trait QuickShareBluetooth: Send + Sync {
     fn open_channel(&self) -> i32;
+    fn by_gatt(&self) -> bool;
+    fn open_gatt(&self, inbox: Arc<QuickShareInbox>) -> u32;
+    fn gatt_send(&self, packet: Vec<u8>) -> bool;
+    fn gatt_close(&self);
     fn create_network(&self) -> Option<QuickShareNetwork>;
     fn join_network(&self, network: QuickShareNetwork, port: u16) -> i32;
     fn close(&self);
+}
+
+/// Packets that arrive through GATT, on their way to the library.
+pub struct QuickShareInbox {
+    tx: Mutex<Option<Sender<Vec<u8>>>>,
+    rx: Mutex<Option<Receiver<Vec<u8>>>>,
+}
+
+impl QuickShareInbox {
+    pub fn new() -> Self {
+        let (tx, rx) = packets();
+        Self { tx: Mutex::new(Some(tx)), rx: Mutex::new(Some(rx)) }
+    }
+
+    pub fn packet(&self, packet: Vec<u8>) {
+        if let Some(tx) = lock(&self.tx).as_ref() {
+            let _ = tx.send(packet);
+        }
+    }
+
+    pub fn end(&self) {
+        *lock(&self.tx) = None;
+    }
+}
+
+impl Default for QuickShareInbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A connection through GATT, with the packets arriving in `inbox`. `connecting`: this device
+/// connected to the other one. Blocks until the two agree on the packet size.
+fn gatt(inbox: &Arc<QuickShareInbox>, max_packet: u32, app: Arc<dyn QuickShareBluetooth>, connecting: bool) -> Option<Link> {
+    let packets = lock(&inbox.rx).take()?;
+    let max_packet = usize::try_from(max_packet).ok().filter(|m| *m > 0)?;
+    let (sender, inbox) = (app.clone(), inbox.clone());
+    let gatt = Gatt {
+        send: Box::new(move |p| sender.gatt_send(p.to_vec())),
+        packets,
+        max_packet,
+        max_reply: max_packet,
+        close: Arc::new(move || {
+            inbox.end();
+            app.gatt_close();
+        }),
+    };
+    Link::gatt(gatt, connecting).ok()
 }
 
 struct AppNetwork(Arc<dyn QuickShareBluetooth>);
@@ -383,6 +442,18 @@ impl QuickShare {
         self.hub.ask_bluetooth(channel(fd)?, psm).map(Into::into)
     }
 
+    pub fn nearby_gatt(&self, data: Vec<u8>) -> Option<QuickShareBleDevice> {
+        self.hub.nearby_gatt(&data).map(Into::into)
+    }
+
+    pub fn accept_gatt(&self, inbox: Arc<QuickShareInbox>, max_packet: u32, bluetooth: Box<dyn QuickShareBluetooth>) {
+        let app: Arc<dyn QuickShareBluetooth> = Arc::from(bluetooth);
+        match gatt(&inbox, max_packet, app.clone(), false) {
+            Some(link) => self.hub.accept_bluetooth(link, Arc::new(AppNetwork(app))),
+            None => app.gatt_close(),
+        }
+    }
+
     pub fn send_paths(
         &self,
         name: String,
@@ -416,7 +487,17 @@ impl QuickShare {
         let bluetooth = bluetooth.map(|b| {
             let b: Arc<dyn QuickShareBluetooth> = Arc::from(b);
             let network = Arc::new(AppNetwork(b.clone()));
-            let by: ByBluetooth = (Box::new(move || channel(b.open_channel())), network);
+            let open = move || {
+                if !b.by_gatt() {
+                    return channel(b.open_channel());
+                }
+                let inbox = Arc::new(QuickShareInbox::new());
+                match b.open_gatt(inbox.clone()) {
+                    0 => None,
+                    max => gatt(&inbox, max, b, true),
+                }
+            };
+            let by: ByBluetooth = (Box::new(open), network);
             by
         });
         self.hub.send(&name, to, bluetooth, files, scanned).map_err(failed(true))
@@ -425,4 +506,128 @@ impl QuickShare {
 
 pub fn quick_share_service_type() -> String {
     quickshare::SERVICE_TYPE.into()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{
+        os::fd::IntoRawFd,
+        sync::mpsc::{channel, Receiver as Events},
+        time::Duration,
+    };
+
+    struct Chan(Mutex<Sender<(u64, QuickShareEvent)>>);
+
+    impl QuickShareEvents for Chan {
+        fn on_event(&self, id: u64, event: QuickShareEvent) {
+            let _ = lock(&self.0).send((id, event));
+        }
+    }
+
+    fn device() -> (Arc<QuickShare>, Events<(u64, QuickShareEvent)>) {
+        let (tx, rx) = channel();
+        (Arc::new(QuickShare::new(Box::new(Chan(Mutex::new(tx))))), rx)
+    }
+
+    /// The air between a phone and a PC that connects to its GATT service, as the app passes it on.
+    #[derive(Default)]
+    struct Air {
+        receiver: Mutex<Option<Arc<QuickShare>>>,
+        to_receiver: Mutex<Option<Arc<QuickShareInbox>>>,
+        to_sender: Mutex<Option<Arc<QuickShareInbox>>>,
+    }
+
+    struct Side {
+        air: Arc<Air>,
+        sending: bool,
+    }
+
+    impl QuickShareBluetooth for Side {
+        fn open_channel(&self) -> i32 {
+            -1
+        }
+        fn by_gatt(&self) -> bool {
+            true
+        }
+        fn open_gatt(&self, inbox: Arc<QuickShareInbox>) -> u32 {
+            *lock(&self.air.to_sender) = Some(inbox);
+            100
+        }
+        fn gatt_send(&self, packet: Vec<u8>) -> bool {
+            let to = if self.sending { &self.air.to_receiver } else { &self.air.to_sender };
+            if let Some(inbox) = lock(to).as_ref() {
+                inbox.packet(packet);
+                return true;
+            }
+            // The first packet: the receiving side learns of a connection.
+            let inbox = Arc::new(QuickShareInbox::new());
+            inbox.packet(packet);
+            *lock(to) = Some(inbox.clone());
+            let (air, receiver) = (self.air.clone(), lock(&self.air.receiver).clone());
+            std::thread::spawn(move || {
+                if let Some(r) = receiver {
+                    r.accept_gatt(inbox, 20, Box::new(Side { air, sending: false }));
+                }
+            });
+            true
+        }
+        fn gatt_close(&self) {
+            for inbox in [&self.air.to_receiver, &self.air.to_sender] {
+                if let Some(i) = lock(inbox).as_ref() {
+                    i.end();
+                }
+            }
+        }
+        fn create_network(&self) -> Option<QuickShareNetwork> {
+            None
+        }
+        fn join_network(&self, _: QuickShareNetwork, _: u16) -> i32 {
+            -1
+        }
+        fn close(&self) {}
+    }
+
+    fn ended(rx: &Events<(u64, QuickShareEvent)>, answer: Option<&QuickShare>) -> QuickShareEvent {
+        loop {
+            let (id, e) = rx.recv_timeout(Duration::from_secs(30)).expect("an event");
+            match e {
+                QuickShareEvent::Request { .. } => answer.expect("not asked").answer(id, true),
+                QuickShareEvent::Finished | QuickShareEvent::Failed { .. } => return e,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_pc_and_a_phone_meet_through_gatt() {
+        let dir = std::env::temp_dir().join(format!("tl-gatt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let data: Vec<u8> = (0..30_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let path = dir.join("note.bin");
+        std::fs::write(&path, &data).unwrap();
+
+        let (receiver, received) = device();
+        receiver.start_receiving("Phone".into(), dir.join("in").to_string_lossy().into()).unwrap();
+        // As the app does before anyone can connect.
+        receiver.bluetooth_advert(0).unwrap();
+        let (sender, sent) = device();
+        let air = Arc::new(Air::default());
+        *lock(&air.receiver) = Some(receiver.clone());
+
+        let fd = File::open(&path).unwrap().into_raw_fd();
+        let file = QuickShareOpenFile { name: "note.bin".into(), size: data.len() as u64, fd };
+        let side = Box::new(Side { air, sending: true });
+        sender.send_open_files("PC".into(), Vec::new(), Some(side), vec![file], false).unwrap();
+
+        let s = std::thread::spawn(move || ended(&sent, None));
+        let r = ended(&received, Some(&receiver));
+        let s = s.join().unwrap();
+        assert!(matches!((&r, &s), (QuickShareEvent::Finished, QuickShareEvent::Finished)), "{r:?} {s:?}");
+        assert_eq!(std::fs::read(dir.join("in/note.bin")).unwrap(), data);
+        receiver.shut_down();
+        sender.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

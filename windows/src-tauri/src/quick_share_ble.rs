@@ -2,7 +2,7 @@
 //! channels, so this uses GATT. Separate from `ble.rs`, which is TerraLink's beacon. What the
 //! bytes mean is in the `quickshare` crate; the method is that of google/nearby's Windows code.
 
-use quickshare::{BleAdvert, Gatt, Link, BLE_SERVICE, GATT_ADVERT, GATT_INDICATE, GATT_SMALL, GATT_WRITE};
+use quickshare::{advert_version, BleAdvert, Gatt, Link, BLE_SERVICE, GATT_ADVERT, GATT_INDICATE, GATT_SMALL, GATT_WRITE};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -59,6 +59,9 @@ fn bytes(buf: &IBuffer) -> Result<Vec<u8>> {
 pub struct Address {
     pub at: u64,
     pub random: bool,
+    /// Which of the device's Quick Share services was heard, as `advert_version` gives it. A phone
+    /// has one for each app that offers Quick Share. 0 if unknown.
+    pub version: u32,
 }
 
 // ---- looking for devices ----
@@ -78,7 +81,7 @@ impl Scanner {
                 }
                 if let Some(data) = bytes(&s.Data()?)?.strip_prefix(&SERVICE_16) {
                     let random = a.BluetoothAddressType()? != BluetoothAddressType::Public;
-                    heard(Address { at: a.BluetoothAddress()?, random }, data.to_vec(), a.RawSignalStrengthInDBm()?);
+                    heard(Address { at: a.BluetoothAddress()?, random, version: 0 }, data.to_vec(), a.RawSignalStrengthInDBm()?);
                 }
             }
             Ok(())
@@ -113,32 +116,67 @@ impl Remote {
         let device = BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(a.at, kind)
             .and_then(|d| d.get())
             .map_err(|e| format!("Windows doesn't know the address: {e}"))?;
-        Self::look(&device, log).unwrap_or_else(|e| Err(format!("connecting failed: {e}"))).inspect_err(|_| {
+        Self::look(&device, a.version, log).unwrap_or_else(|e| Err(format!("connecting failed: {e}"))).inspect_err(|_| {
             let _ = device.Close();
         })
     }
 
     /// Asks for all services. Asking for ours alone finds nothing on Android, which offers it in a
     /// separate, simpler way.
-    fn look(device: &BluetoothLEDevice, log: fn(String)) -> Result<std::result::Result<Self, String>> {
+    fn look(device: &BluetoothLEDevice, version: u32, log: fn(String)) -> Result<std::result::Result<Self, String>> {
         for mode in [BluetoothCacheMode::Uncached, BluetoothCacheMode::Uncached, BluetoothCacheMode::Cached] {
             let found = device.GetGattServicesWithCacheModeAsync(mode)?.get()?;
             let status = found.Status()?;
-            let mut others: Vec<GattDeviceService> = found.Services()?.into_iter().collect();
-            let ids: Vec<_> = others.iter().filter_map(|s| s.Uuid().ok()).collect();
+            let all: Vec<GattDeviceService> = found.Services()?.into_iter().collect();
+            let ids: Vec<_> = all.iter().filter_map(|s| s.Uuid().ok()).collect();
             log(format!("services ({mode:?}, {status:?}): {ids:?}"));
-            if let Some(i) = ids.iter().position(|u| *u == guid(BLE_SERVICE)) {
-                let service = others.swap_remove(i);
-                let found = service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get()?;
-                let all: Vec<GattCharacteristic> = found.Characteristics()?.into_iter().collect();
-                let one = |c: &GattCharacteristic| Some(format!("{:?} {:?}", c.Uuid().ok()?, c.CharacteristicProperties().ok()?));
-                let names: Vec<_> = all.iter().filter_map(one).collect();
-                log(format!("characteristics ({:?}): {names:?}", found.Status()?));
-                return Ok(Ok(Self { device: device.clone(), service, all, others }));
+            let (quick, others): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|s| s.Uuid().is_ok_and(|u| u == guid(BLE_SERVICE)));
+            if quick.is_empty() {
+                thread::sleep(Duration::from_millis(500));
+                continue;
             }
-            thread::sleep(Duration::from_millis(500));
+            let mut quick = quick
+                .into_iter()
+                .map(|service| {
+                    let found = service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?.get()?;
+                    let all: Vec<GattCharacteristic> = found.Characteristics()?.into_iter().collect();
+                    let one = |c: &GattCharacteristic| Some(format!("{:?} {:?}", c.Uuid().ok()?, c.CharacteristicProperties().ok()?));
+                    let names: Vec<_> = all.iter().filter_map(one).collect();
+                    log(format!("characteristics ({:?}): {names:?}", found.Status()?));
+                    Ok((service, all))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let chosen = Self::choose(&quick, version);
+            if quick.len() > 1 {
+                log(format!("{} Quick Share services; the one heard is number {}", quick.len(), chosen + 1));
+            }
+            let (service, all) = quick.swap_remove(chosen);
+            for (s, _) in quick {
+                let _ = s.Close();
+            }
+            return Ok(Ok(Self { device: device.clone(), service, all, others }));
         }
         Ok(Err("it has no Quick Share service".into()))
+    }
+
+    /// One app's service holds its full announcement, which matches what was heard. Android's own
+    /// Quick Share has none.
+    fn choose(quick: &[(GattDeviceService, Vec<GattCharacteristic>)], version: u32) -> usize {
+        if quick.len() < 2 {
+            return 0;
+        }
+        let advert = |all: &[GattCharacteristic]| -> Option<Vec<u8>> {
+            let c = all.iter().find(|c| c.Uuid().is_ok_and(|u| u == guid(GATT_ADVERT)))?;
+            let v = c.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached).ok()?.get().ok()?;
+            (v.Status().ok()? == GattCommunicationStatus::Success).then(|| bytes(&v.Value().ok()?).ok())?
+        };
+        let adverts: Vec<_> = quick.iter().map(|(_, all)| advert(all)).collect();
+        adverts
+            .iter()
+            .position(|a| a.as_deref().is_some_and(|a| version != 0 && advert_version(a) == version))
+            .or_else(|| adverts.iter().position(Option::is_none))
+            .unwrap_or(0)
     }
 
     fn find(&self, id: &str) -> Option<&GattCharacteristic> {

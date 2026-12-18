@@ -31,6 +31,7 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import uniffi.terralink_core.QuickShare
+import uniffi.terralink_core.QuickShareBleDevice
 import uniffi.terralink_core.QuickShareDevice
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -39,8 +40,8 @@ import java.util.concurrent.Executors
 
 /**
  * Quick Share without a shared Wi-Fi: finds devices by Bluetooth, lets others find this phone, and
- * opens the channel over which they agree. Apart from the chats' Bluetooth (BleLinks, BleBeacon) on
- * purpose. Needs Android 10; on older phones it does nothing. Everything here runs on the main
+ * opens the channel over which they agree. PCs open none: with them it's GATT (QuickShareGatt).
+ * Apart from the chats' Bluetooth (BleLinks, BleBeacon) on purpose. Needs Android 10; on older phones it does nothing. Everything here runs on the main
  * thread unless noted.
  */
 @SuppressLint("MissingPermission", "NewApi") // checked in `adapter`
@@ -88,6 +89,7 @@ class QuickShareBle(
     // ---- This phone, while it receives ----
 
     private var server: BluetoothServerSocket? = null
+    private var host: GattHost? = null
     private var announcement: AdvertiseCallback? = null
     private var extended: AdvertisingSetCallback? = null
 
@@ -95,11 +97,15 @@ class QuickShareBle(
         stopListening()
         val adapter = adapter ?: return
         runCatching {
-            val s = adapter.listenUsingInsecureL2capChannel()
+            // A channel for phones. PCs can't open one: they connect to this phone's service.
+            val s = runCatching { adapter.listenUsingInsecureL2capChannel() }
+                .onFailure { Log.w(TAG, "no Bluetooth channel", it) }.getOrNull()
             server = s
-            val advert = share().bluetoothAdvert(s.psm.toUShort())
+            val advert = share().bluetoothAdvert((s?.psm ?: 0).toUShort())
+            host = GattHost(context, share).takeIf { it.open(advert.full) }
+            if (host == null) Log.w(TAG, "no Quick Share service for PCs")
             announce(adapter, advert.header, advert.full)
-            Thread({ accept(s) }, "quickshare-bluetooth").start()
+            s?.let { Thread({ accept(it) }, "quickshare-bluetooth").start() }
         }.onFailure {
             Log.w(TAG, "receiving by Bluetooth failed", it)
             stopListening()
@@ -126,6 +132,8 @@ class QuickShareBle(
     fun stopListening() {
         runCatching { server?.close() }
         server = null
+        host?.retire()
+        host = null
         val advertiser = adapter?.bluetoothLeAdvertiser
         runCatching { announcement?.let { advertiser?.stopAdvertising(it) } }
         runCatching { extended?.let { advertiser?.stopAdvertisingSet(it) } }
@@ -246,7 +254,8 @@ class QuickShareBle(
 
     private fun sighted(r: ScanResult) {
         val data = r.scanRecord?.getServiceData(SERVICE) ?: return
-        val read = share().nearbyBluetooth(data) ?: return
+        // Phones open a channel; PCs only take GATT connections.
+        val read = share().let { it.nearbyBluetooth(data) ?: it.nearbyGatt(data) } ?: return
         val psm = read.psm.toInt()
         read.device?.let { return add(it, r.device, psm) }
         val version = read.version
@@ -261,6 +270,7 @@ class QuickShareBle(
         val current = scan
         asker.execute {
             val answer = runCatching {
+                if (psm == 0) return@runCatching askGatt(r.device)
                 val socket = r.device.createInsecureL2capChannel(psm)
                 try {
                     socket.connect()
@@ -285,6 +295,18 @@ class QuickShareBle(
                     device?.let { add(it, r.device, psm) }
                 }
             }
+        }
+    }
+
+    /** On the asking thread. */
+    private fun askGatt(d: BluetoothDevice): QuickShareBleDevice? {
+        val c = GattClient(context, d)
+        try {
+            if (!c.open()) throw IOException("no Quick Share service")
+            val full = c.readAdvert() ?: throw IOException("its announcement can't be read")
+            return share().nearbyGatt(full)
+        } finally {
+            c.close()
         }
     }
 

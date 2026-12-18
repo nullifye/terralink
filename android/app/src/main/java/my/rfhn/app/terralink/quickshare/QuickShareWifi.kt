@@ -20,6 +20,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.edit
 import uniffi.terralink_core.QuickShareBluetooth
+import uniffi.terralink_core.QuickShareInbox
 import uniffi.terralink_core.QuickShareNetwork
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -40,11 +41,15 @@ private const val TAG = "QuickShare"
 class QuickShareLink(
     private val context: Context,
     private val device: BluetoothDevice?,
+    /** 0: it opens no channel, so this phone connects through GATT. */
     private val psm: Int,
+    /** Set when the device connected to this phone's own service. */
+    private val host: GattHost? = null,
 ) : QuickShareBluetooth {
     @Volatile var closed = false
         private set
     @Volatile private var connecting: BluetoothSocket? = null
+    @Volatile private var client: GattClient? = null
 
     private fun <T> safely(otherwise: T, run: () -> T): T = try {
         run()
@@ -73,6 +78,36 @@ class QuickShareLink(
         -1
     }
 
+    override fun byGatt(): Boolean = psm == 0 && host == null
+
+    override fun openGatt(inbox: QuickShareInbox): UInt = safely(0u) {
+        val d = device ?: return@safely 0u
+        for (attempt in 1..2) {
+            if (closed) break
+            val c = GattClient(context, d)
+            client = c
+            if (c.open()) {
+                val max = c.listen(inbox)
+                if (max > 0) return@safely max.toUInt()
+                c.close()
+            }
+            Thread.sleep(300)
+        }
+        0u
+    }
+
+    override fun gattSend(packet: ByteArray): Boolean = safely(false) {
+        val d = device ?: return@safely false
+        host?.indicate(d, packet) ?: client?.send(packet) ?: false
+    }
+
+    override fun gattClose() {
+        safely(Unit) {
+            client?.close()
+            if (device != null) host?.drop(device)
+        }
+    }
+
     override fun createNetwork(): QuickShareNetwork? = safely(null) { QuickShareWifi.create(context, this) }
 
     override fun joinNetwork(network: QuickShareNetwork, port: UShort): Int =
@@ -81,6 +116,7 @@ class QuickShareLink(
     override fun close() = safely(Unit) {
         closed = true
         runCatching { connecting?.close() }
+        client?.close()
         QuickShareWifi.leave(context, this)
     }
 }

@@ -677,10 +677,24 @@ dictionary QuickShareNetwork {
     string gateway; // the address of the device that made it
 };
 
+// Packets that arrive through GATT, for devices that open no channel (Windows). The app hands them
+// over in the order they came, from any thread.
+interface QuickShareInbox {
+    constructor();
+    void packet(bytes packet);
+    void end(); // the connection is gone
+};
+
 // One connection over Bluetooth. Called on Quick Share's own threads, where it may block for up to
 // 20 seconds. Must not throw. File descriptors are closed by the library; -1 = failed.
 callback interface QuickShareBluetooth {
     i32 open_channel(); // one end of a socket pair that carries the Bluetooth channel
+    boolean by_gatt(); // sending: connect through GATT instead of a channel
+    // Sending: connects through GATT and listens; what arrives goes to inbox. Returns the largest
+    // packet, 0 = failed.
+    u32 open_gatt(QuickShareInbox inbox);
+    boolean gatt_send(bytes packet); // returns once the other device has it; false = gone
+    void gatt_close(); // disconnects; may come more than once
     QuickShareNetwork? create_network();
     i32 join_network(QuickShareNetwork network, u16 port); // connected to the gateway
     void close(); // always the last call: removes or leaves the network
@@ -711,6 +725,12 @@ interface QuickShare {
     void accept_bluetooth(i32 fd, QuickShareBluetooth bluetooth);
     QuickShareBleDevice? nearby_bluetooth(bytes service_data);
     QuickShareBleDevice? ask_bluetooth(i32 fd, u16 psm); // blocks for some seconds
+    // The same for devices that open no channel. For one without a device, read the characteristic
+    // whose value is the full announcement, and give that to this too.
+    QuickShareBleDevice? nearby_gatt(bytes data);
+    // Another device connected through GATT and sent inbox its first packet. max_packet is the MTU
+    // less 3. Blocks for some seconds.
+    void accept_gatt(QuickShareInbox inbox, u32 max_packet, QuickShareBluetooth bluetooth);
     // to: "host:port" entries of the discovered service. Returns the id used in the events.
     [Throws=QuickShareError]
     u64 send_paths(string name, sequence<string> to, sequence<string> paths, boolean scanned);

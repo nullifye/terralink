@@ -297,6 +297,11 @@ mod imp {
             }
             // Others are hidden, or are this PC.
             let Some(what) = self.hub.nearby_gatt(data) else { return };
+            let version = match &what {
+                NearbyBluetooth::Ask { version, .. } => *version,
+                NearbyBluetooth::Device { .. } => quickshare::advert_version(data),
+            };
+            let at = Address { version, ..at };
             let News { changed, ask } = lock(&self.tracker).heard(what, at, rssi, Instant::now());
             if let Some(version) = ask {
                 let _ = self.asks.send((version, at));

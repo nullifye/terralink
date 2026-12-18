@@ -23,7 +23,7 @@ mod send;
 mod ukey;
 mod wire;
 
-pub use ble::{BleAdvert, BLE_SERVICE};
+pub use ble::{advert_version, BleAdvert, BLE_SERVICE};
 pub use endpoint::{clean_label, endpoint_id_of, DeviceType, EndpointInfo, Os, Profile, SERVICE_TYPE, TXT_KEY};
 pub use error::{Error, Result};
 pub use gatt::{Gatt, SendPacket, GATT_ADVERT, GATT_INDICATE, GATT_SMALL, GATT_WRITE};
