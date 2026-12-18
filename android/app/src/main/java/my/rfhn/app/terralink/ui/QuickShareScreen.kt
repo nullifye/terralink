@@ -389,7 +389,7 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
             }
         }
         Note(
-            if (QuickShareBle.supported) "Phones don't need the same Wi-Fi, only Wi-Fi and Bluetooth switched on. Computers need the same Wi-Fi."
+            if (QuickShareBle.supported) "With Wi-Fi and Bluetooth switched on, a phone doesn't need the same Wi-Fi as another phone or a Windows PC. Other pairs, and any Mac, need the same Wi-Fi."
             else "Both devices need the same Wi-Fi.",
             Modifier.fillMaxWidth(), center = true,
         )

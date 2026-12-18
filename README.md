@@ -7,6 +7,7 @@ is no Wi-Fi and Meshtastic LoRa radios for kilometre range. See [PRD.md](PRD.md)
 
 ```
 core-rust/   Rust engine shared by both apps (UniFFI bindings + real-time C audio ABI)
+quickshare/  Quick Share file sharing, separate from the messenger (no TerraLink identity, peers or ports)
 android/     Kotlin + Jetpack Compose app, AAudio C++ bridge, foreground service
 macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
 windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly, Svelte UI in Windows 11 style
@@ -326,6 +327,66 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
   API for BLE L2CAP channels, so a PC only uses Bluetooth to find devices and reaches them over the network.
 - The platform only moves bytes. Framing, identification, spam limits, encryption, routing and the outbox are the same
   Rust code as over TCP.
+
+## Quick Share (from 1.0.0)
+
+A **Quick Share** button on the main screen sends and receives files with any nearby device that speaks Google's
+Quick Share: Android phones without TerraLink, PCs with Google's Quick Share app, and other TerraLink apps. It is
+separate from the messenger: it needs no TerraLink peer or contact, works with the radio stopped, and uses none of
+TerraLink's identity keys, trusted or blocked lists, message database or ports. Others see this device's name, which
+can be changed on the Quick Share screen. The screen has the same layout, wording and steps on Android, the Mac and
+Windows.
+
+- **Receive** is off by default. Turning it on makes this device visible for 10 minutes (up to an hour with *Add 10
+  minutes*), or until it is turned off. Anyone on the same Wi-Fi or within Bluetooth range can then see its name.
+- **Nothing is saved before you accept.** The Accept screen shows the device's name, the files, their total size and a
+  4-digit code to compare with the other screen. Files go to Downloads; names are cleaned, existing files are never
+  overwritten, and free space is checked first. Up to 1,000 files of up to 4 GB each. An interrupted transfer is deleted
+  and must be sent again.
+- **Send:** pick files, then pick a device, or let a phone scan the QR code. On a Mac the QR code is the reliable way to
+  reach a phone, because a phone only shows up after a Bluetooth signal that Mac apps can't send.
+- **Speed:** files move in 64 KB chunks with reading, encryption and sending overlapping. A short history (file, device
+  name, result) is kept apart from chats and can be cleared.
+- **Encryption:** the UKEY2 key exchange and Quick Share's own encryption, as Google's apps use.
+  `quickshare/` is MIT licensed and follows Google's Apache-2.0 sources; see
+  [quickshare/NOTICE.md](quickshare/NOTICE.md).
+
+### Without a shared Wi-Fi (Android 10+ and Windows)
+
+1. The devices find each other and agree over Bluetooth LE: keys, the 4-digit code and Accept, before any Wi-Fi changes.
+   Windows has no public API for BLE L2CAP channels, so a PC talks to phones over Bluetooth GATT instead.
+2. Files up to 128 KB in total stay on Bluetooth. Larger ones move to a temporary password-protected Wi-Fi network
+   that one of the devices makes, with the name and password sent over the encrypted Bluetooth connection. Up to 1 MB
+   still goes over Bluetooth if no network is ready; anything larger stops with a clear message if none is ready within
+   30 seconds, instead of crawling over Bluetooth.
+3. Afterwards, or after a failure or cancel, the temporary network is removed and the PC goes back to its own Wi-Fi.
+
+On Windows, the PC asks first before leaving its Wi-Fi (the internet may stop during the transfer), and the Accept
+screen says so too. The PC's Wi-Fi must be **switched on**, but it doesn't need to be connected; if it is off, the app
+says so and offers Wi-Fi settings.
+
+An Android phone can be listed twice on other devices while TerraLink's Receive is on **and** the phone's built-in Quick
+Share is visible too: two apps announce the same phone, and either entry works. The Receive screen suggests turning off
+the built-in visibility.
+
+### Limits
+
+- **The Mac needs a shared Wi-Fi network,** or the phone's hotspot joined by hand, because Mac apps can't send the
+  Bluetooth signal Quick Share uses.
+- **Two computers need a shared Wi-Fi network.** Without one, a Windows PC shares only with phones.
+- Transfers without a shared Wi-Fi may fail on some phones. Samsung phones use another Bluetooth method, which isn't
+  included.
+- **Receiving on Windows from a phone's built-in Quick Share is slower** without a shared Wi-Fi: that phone makes its
+  network on 2.4 GHz (about 2–7 MB/s measured). TerraLink on Android makes it on 5 GHz where it can.
+- When a phone's built-in Quick Share makes the temporary network, it turns off the connection's own encryption and
+  relies on the network's password, which was sent over the encrypted Bluetooth connection. TerraLink never asks for
+  this itself.
+- A TerraLink call on the same device may be interrupted while the Wi-Fi changes.
+- Some public Wi-Fi networks block devices from reaching each other.
+- A phone using its built-in Quick Share must be visible to **Everyone**; *Contacts* and *Your devices* need a Google
+  account.
+- Google can change its protocol at any time, which could break this until TerraLink is updated.
+- Not included: text and links (files only), resuming a transfer, iPhone and AirDrop.
 
 ## Reaching 5 km
 

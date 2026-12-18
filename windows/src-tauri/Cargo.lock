@@ -4905,7 +4905,7 @@ dependencies = [
 
 [[package]]
 name = "terralink-windows"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "native-tls",
@@ -4924,7 +4924,7 @@ dependencies = [
 
 [[package]]
 name = "terralink_core"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "audiopus",

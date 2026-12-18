@@ -210,7 +210,7 @@
           </div>
           <p class="secondary last">
             {bluetooth
-              ? "Phones don't need the same Wi-Fi, only Wi-Fi and Bluetooth switched on. Computers need the same Wi-Fi."
+              ? "With Wi-Fi and Bluetooth switched on, a phone doesn't need the same Wi-Fi as another phone or a Windows PC. Other pairs, and any Mac, need the same Wi-Fi."
               : 'Both devices need the same Wi-Fi.'}
           </p>
         </section>
