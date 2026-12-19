@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.AlertCenter
+import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -65,6 +66,8 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
     val k = known.firstOrNull { it.peerId == peerId }
     var details by remember { mutableStateOf<PeerDetails?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var deletingChat by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     // Reload on this peer's updates and on new chat entries; never polls the core.
     LaunchedEffect(peerId, peer?.lastSeenEpoch, messages[peerId]?.size) {
@@ -75,6 +78,18 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
         while (true) {
             delay(1_000)
             now = System.currentTimeMillis()
+        }
+    }
+
+    if (deletingChat) {
+        DeleteChatAlert(
+            "Delete this chat?", "All messages and calls in this chat are removed from this device only.",
+            onDismiss = { deletingChat = false },
+        ) {
+            scope.launch {
+                NodeRepository.deleteChat(Channel.Peer(peerId))?.join()
+                details = withContext(Dispatchers.IO) { NodeRepository.peerDetails(peerId) }
+            }
         }
     }
 
@@ -223,11 +238,35 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                     RowDivider(16.dp)
                     InfoRow("Encounters", "Seen $count×" + (d?.knownSinceEpoch?.let { " since ${PeerTelemetry.dateTime(it)}" } ?: ""))
                 }
+                RowDivider(16.dp)
+                val any = d != null && d.messagesSent + d.messagesReceived + d.calls > 0u
+                Text(
+                    "Delete chat", color = if (any) tl.red else tl.secondary, fontSize = 15.sp,
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = any) { deletingChat = true }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                )
             }
+            SectionFooter("Deleting the chat removes its messages and calls from this device only.")
         }
     }
 }
 
+/** The question before a chat's messages go from this device. */
+@Composable
+fun DeleteChatAlert(title: String, message: String, onDismiss: () -> Unit, onDelete: () -> Unit) {
+    IosAlert(
+        title = title,
+        message = message,
+        onDismiss = onDismiss,
+        actions = listOf(
+            AlertAction("Cancel", onClick = onDismiss),
+            AlertAction("Delete", bold = true, destructive = true) {
+                onDismiss()
+                onDelete()
+            },
+        ),
+    )
+}
 
 @Composable
 fun InfoRow(label: String, value: String, valueColor: Color = tl.text) {

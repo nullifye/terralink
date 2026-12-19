@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import my.rfhn.app.terralink.R
@@ -204,6 +205,16 @@ object Notifications {
                 .putExtra(TerraLinkService.EXTRA_PEER, a.peerId).putExtra(TerraLinkService.EXTRA_ALERT, a.id.toInt()),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val title = if (sos) "SOS from ${a.name}" else "${a.name} is ringing this device"
+        val text = if (sos) "Tap to see where they are." else "Tap Stop to end the sound."
+        // Not a system button: Android 17 picks its colour itself here, unreadable on some phones' dark cards.
+        val card = RemoteViews(ctx.packageName, R.layout.alert).apply {
+            setInt(R.id.alert_stop, "setBackgroundResource", if (sos) R.drawable.alert_sos else R.drawable.alert_ring)
+            setTextViewText(R.id.alert_title, title)
+            setTextViewText(R.id.alert_text, text)
+            setTextViewText(R.id.alert_stop, if (sos) "Silence" else "Stop")
+            setOnClickPendingIntent(R.id.alert_stop, stop)
+        }
         val channel = when {
             !a.loud -> if (sos) CH_EMERGENCY else CH_MESSAGES
             ownSound -> CH_ALERTS_SOUND
@@ -211,15 +222,17 @@ object Notifications {
         }
         val n = NotificationCompat.Builder(ctx, channel)
             .setSmallIcon(R.drawable.ic_stat_radio)
-            .setContentTitle(if (sos) "SOS from ${a.name}" else "${a.name} is ringing this device")
-            .setContentText(if (sos) "They need help. Tap to see where they are." else "Tap to stop the sound.")
+            .setContentTitle(title)
+            .setContentText(if (sos) text else "Open to stop the sound.") // closed, it has no button
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomHeadsUpContentView(card)
+            .setCustomBigContentView(card)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .addAction(0, if (sos) "Silence" else "Stop", stop)
             .apply { if (a.loud) setFullScreenIntent(open, true) }
             .build()
         if (ownSound && a.loud) n.flags = n.flags or Notification.FLAG_INSISTENT

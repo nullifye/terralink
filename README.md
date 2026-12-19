@@ -217,7 +217,8 @@ publishes the release, and the apps find it on their next check.
   Nearby list. Missed calls count too; message requests and blocked peers never do.
 - **Delete and cancel:** long-press or right-click a message and choose *Delete*. On a message still waiting to go
   out it reads *Cancel sending*, and the message is never sent, unless it is already in another device's mailbox,
-  where it can't be called back. *Delete chat* in a chat's menu clears the whole conversation on this device.
+  where it can't be called back. *Delete chat*, at the end of a person's or group's info page, clears the whole
+  conversation on this device. The Emergency Channel has no info page, so there it is in the chat's menu.
 - **Message info:** *Info* in the same menu shows when the message was sent, received, delivered and read, how many
   hops it took, the link it arrived on (for example *Bluetooth via Aisyah's phone* or *Wi-Fi, direct*), the signal
   of that link for Bluetooth and LoRa, the send attempts, and whether it came from a mailbox.
@@ -264,8 +265,7 @@ publishes the release, and the apps find it on their next check.
 - **Create a group** from the chat list (*New group*): give it a name and pick members from your **trusted** peers. Up
   to 32 people. The creator is the group's admin: only they add, remove and rename; anyone can leave. When the admin
   leaves, the group ends for everyone.
-- **Delete a group** from its info, or from the chat's menu once you are no longer in it: you leave it, and the group
-  and its messages go from your device. It works even when the creator is gone for good, for example because they
+- **Delete a group** from its info page: you leave it, and the group and its messages go from your device. It works even when the creator is gone for good, for example because they
   uninstalled TerraLink; nobody can be told of that, so the group stays until you delete it, and the other members can
   keep chatting. If the creator was only away, they hear that you left when they are back, and the group returns only
   if they add you again.

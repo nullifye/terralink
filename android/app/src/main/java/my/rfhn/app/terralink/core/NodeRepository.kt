@@ -601,15 +601,15 @@ object NodeRepository {
         if (_running.value) scope.launch { uniffi.terralink_core.deleteMessage(messageId) }
     }
 
-    /** Deletes a conversation's history on this device; the list empties at once. */
-    fun deleteChat(channel: Channel) {
-        if (!_running.value) return
+    /** Deletes a conversation's history on this device; the list empties at once, the rest when the job ends. */
+    fun deleteChat(channel: Channel): Job? {
+        if (!_running.value) return null
         VoicePlayer.stop()
         _messages.update { it + (channel.key to emptyList()) }
         _hasEarlier.update { it + (channel.key to false) }
         _unread.update { it - channel.key }
         Notifications.cancelMessages(app, channel.key)
-        scope.launch {
+        return scope.launch {
             when (channel) {
                 Channel.Emergency -> uniffi.terralink_core.deleteEmergencyHistory()
                 is Channel.Peer -> uniffi.terralink_core.deleteConversation(channel.peerId)

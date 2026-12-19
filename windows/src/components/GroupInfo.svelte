@@ -2,7 +2,7 @@
      renames; anyone can leave (the admin leaving ends the group for everyone). -->
 <script lang="ts">
   import { app } from '../lib/app.svelte'
-  import type { GroupMember } from '../lib/types'
+  import { groupKey, type GroupMember } from '../lib/types'
   import { player } from '../lib/voice.svelte'
   import Dialog from './Dialog.svelte'
   import Icon from './Icon.svelte'
@@ -45,6 +45,17 @@
     const ok = await app.leaveGroup(groupId)
     busy = false
     if (ok) close()
+  }
+
+  const key = $derived(groupKey(groupId))
+  const anyMessages = $derived(!!app.messages[key]?.length || !!app.hasEarlier[key])
+
+  function deleteChat() {
+    app.confirmation = {
+      message: `Delete the messages in ${group?.name}? They're removed from this device only; you stay in the group.`,
+      confirm: 'Delete',
+      run: () => app.deleteChat(key),
+    }
   }
 
   async function remove() {
@@ -167,6 +178,9 @@
             <Icon name="leave" size={16} /> {group.isAdmin ? 'Leave and end the group' : 'Leave group'}
           </button>
         </div>
+        <div class="row">
+          <button class="link leave" disabled={!anyMessages} onclick={deleteChat}><Icon name="trash" size={16} /> Delete chat</button>
+        </div>
       {/if}
       <div class="row">
         <button class="link leave" onclick={() => (mode = { kind: 'delete' })}><Icon name="trash" size={16} /> Delete group</button>
@@ -176,8 +190,8 @@
       {group.left
         ? 'Deleting removes the group and its messages from this PC.'
         : group.isAdmin
-          ? 'You created this group: leaving or deleting it ends it for everyone.'
-          : 'Leaving keeps the messages on this PC; deleting removes them too.'}
+          ? 'You created this group: leaving or deleting it ends it for everyone. Deleting the chat removes only its messages from this PC.'
+          : 'Leaving keeps the messages on this PC; deleting the group removes them too. Deleting the chat removes only the messages: you stay in the group.'}
     </p>
 
     {#snippet footer()}
@@ -234,5 +248,6 @@
   .admin { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent-text); }
   .you { background: var(--subtle-hover); color: var(--text-2); }
   .leave { display: inline-flex; align-items: center; gap: 6px; color: var(--critical); }
+  .leave:disabled { color: var(--text-3); cursor: default; }
   .foot { margin: 6px 2px 14px; }
 </style>

@@ -344,6 +344,7 @@ struct GroupInfoView: View {
     @State private var removing: GroupMember?
     @State private var confirmLeave = false
     @State private var confirmDelete = false
+    @State private var confirmDeleteChat = false
 
     private var group: GroupInfo? { model.groups[groupId] }
 
@@ -498,13 +499,26 @@ struct GroupInfoView: View {
         }
     }
 
+    private var hasMessages: Bool {
+        let key = Channel.group(groupId).key
+        return model.messages[key]?.isEmpty == false || model.hasEarlier[key] == true
+    }
+
     /// Red rows in a card of their own, as on Android.
     private func leaveOrDelete(_ g: GroupInfo) -> some View {
         InfoSection("", footer: g.left ? "Deleting removes the group and its messages from this Mac."
-                    : g.isAdmin ? "You created this group: leaving or deleting it ends it for everyone."
-                    : "Leaving keeps the messages on this Mac; deleting removes them too.") {
+                    : g.isAdmin ? "You created this group: leaving or deleting it ends it for everyone. Deleting the chat removes only its messages from this Mac."
+                    : "Leaving keeps the messages on this Mac; deleting the group removes them too. Deleting the chat removes only the messages: you stay in the group.") {
             if !g.left {
                 redRow("Leave group", symbol: "rectangle.portrait.and.arrow.right") { confirmLeave = true }
+                Divider().padding(.leading, 12)
+                redRow("Delete chat", symbol: "trash", enabled: hasMessages) { confirmDeleteChat = true }
+                    .alert("Delete this chat?", isPresented: $confirmDeleteChat) {
+                        Button("Delete", role: .destructive) { model.deleteChat(.group(groupId)) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("The group's messages are removed from this device only. You stay in the group.")
+                    }
                 Divider().padding(.leading, 12)
             }
             redRow("Delete group", symbol: "trash") { confirmDelete = true }
@@ -532,11 +546,12 @@ struct GroupInfoView: View {
     }
 
     /// Laid out like "Add members…": only the label takes the click.
-    private func redRow(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+    private func redRow(_ title: String, symbol: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         HStack {
             Button(role: .destructive, action: action) { Label(title, systemImage: symbol) }
                 .buttonStyle(.borderless)
-                .foregroundColor(.red)
+                .foregroundColor(enabled ? .red : .secondary)
+                .disabled(!enabled)
             Spacer()
         }
         .padding(.horizontal, 12)

@@ -12,7 +12,6 @@
   import { initials } from '../lib/meshLayout'
   import type { Fix, Message } from '../lib/types'
   import { EMERGENCY, groupIdOf } from '../lib/types'
-  import { player } from '../lib/voice.svelte'
   import Battery from './Battery.svelte'
   import CallNotice from './CallNotice.svelte'
   import Composer from './Composer.svelte'
@@ -57,26 +56,13 @@
     more = { x: r.right - 200, y: r.bottom + 4 }
   }
 
+  /** The Emergency Channel has no info page, so its "Delete chat" is here. People's and groups' are there. */
   function deleteChat() {
-    // A group this PC is no longer in goes altogether, not just its messages.
-    if (group?.left) {
-      const g = group
-      app.confirmation = {
-        message: `Delete ${g.name}? ${app.deleteGroupWarning(g)}`,
-        confirm: 'Delete',
-        run: () => {
-          player.stop()
-          app.deleteGroup(g.groupId)
-        },
-      }
-      return
+    app.confirmation = {
+      message: "Delete the Emergency Channel's messages? They're removed from this device only.",
+      confirm: 'Delete',
+      run: () => app.deleteChat(channelKey),
     }
-    const message = emergency
-      ? "Delete the Emergency Channel's messages? They're removed from this device only."
-      : groupId
-        ? `Delete the messages in ${name}? They're removed from this device only; you stay in the group.`
-        : `Delete your chat with ${name}? Its messages are removed from this device only.`
-    app.confirmation = { message, confirm: 'Delete', run: () => app.deleteChat(channelKey) }
   }
 
   // ---- Scrolling ----
@@ -269,13 +255,15 @@
         <Icon name="search" size={16} />
       </button>
     {/if}
-    <button class="subtle square" class:on={!!more} title="More" aria-label="More options" onclick={openMore}>
-      <Icon name="more" size={16} />
-    </button>
+    {#if emergency}
+      <button class="subtle square" class:on={!!more} title="More" aria-label="More options" onclick={openMore}>
+        <Icon name="more" size={16} />
+      </button>
+    {/if}
   </header>
   {#if more}
     <MenuFlyout x={more.x} y={more.y} onclose={() => (more = null)} items={[
-      { label: leftGroup ? 'Delete group' : 'Delete chat', icon: 'trash', danger: true, disabled: !leftGroup && messages.length === 0 && !app.hasEarlier[channelKey], action: deleteChat },
+      { label: 'Delete chat', icon: 'trash', danger: true, disabled: messages.length === 0 && !app.hasEarlier[channelKey], action: deleteChat },
     ]} />
   {/if}
 

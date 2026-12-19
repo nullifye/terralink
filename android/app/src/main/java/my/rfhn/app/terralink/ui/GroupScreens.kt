@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.ChatMessage
 import uniffi.terralink_core.GroupInfo
@@ -287,6 +288,10 @@ fun GroupInfoSheet(groupId: String, onDeleted: () -> Unit, onDismiss: () -> Unit
     var removing by remember { mutableStateOf<GroupMember?>(null) }
     var leaving by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    var deletingChat by remember { mutableStateOf(false) }
+    val messages by NodeRepository.messages.collectAsStateWithLifecycle()
+    val earlier by NodeRepository.hasEarlier.collectAsStateWithLifecycle()
+    val key = Channel.Group(groupId).key
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -343,11 +348,18 @@ fun GroupInfoSheet(groupId: String, onDeleted: () -> Unit, onDismiss: () -> Unit
             if (!g.left) SectionFooter("A green dot means the member is in range now.")
 
             Spacer(Modifier.height(28.dp))
+            val any = !messages[key].isNullOrEmpty() || earlier[key] == true
             GroupCard {
                 if (!g.left) {
                     ListRow(
                         Icons.AutoMirrored.Filled.ExitToApp, tl.red, "Leave group", titleColor = tl.red,
                         onClick = { leaving = true },
+                    )
+                    RowDivider()
+                    ListRow(
+                        Icons.Filled.Delete, if (any) tl.red else tl.secondary, "Delete chat",
+                        titleColor = if (any) tl.red else tl.secondary,
+                        onClick = if (any) ({ deletingChat = true }) else null,
                     )
                     RowDivider()
                 }
@@ -356,8 +368,8 @@ fun GroupInfoSheet(groupId: String, onDeleted: () -> Unit, onDismiss: () -> Unit
             SectionFooter(
                 when {
                     g.left -> "Deleting removes the group and its messages from this device."
-                    g.isAdmin -> "You created this group: leaving or deleting it ends it for everyone."
-                    else -> "Leaving keeps the messages on this device; deleting removes them too."
+                    g.isAdmin -> "You created this group: leaving or deleting it ends it for everyone. Deleting the chat removes only its messages from this device."
+                    else -> "Leaving keeps the messages on this device; deleting the group removes them too. Deleting the chat removes only the messages: you stay in the group."
                 },
             )
         }
@@ -379,6 +391,12 @@ fun GroupInfoSheet(groupId: String, onDeleted: () -> Unit, onDismiss: () -> Unit
                 },
             ),
         )
+    }
+    if (deletingChat) {
+        DeleteChatAlert(
+            "Delete this chat?", "The group's messages are removed from this device only. You stay in the group.",
+            onDismiss = { deletingChat = false },
+        ) { NodeRepository.deleteChat(Channel.Group(groupId)) }
     }
     if (deleting) DeleteGroupAlert(g, onDismiss = { deleting = false }) {
         onDismiss()

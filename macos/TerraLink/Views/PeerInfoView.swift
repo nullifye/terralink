@@ -12,6 +12,7 @@ struct PeerInfoView: View {
     @State private var details: PeerDetails?
     @State private var now = Date()
     @State private var confirmBlock = false
+    @State private var confirmDeleteChat = false
     @State private var pinging = false
     @State private var pingRows: [(String, String)] = []
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -230,11 +231,30 @@ struct PeerInfoView: View {
     }
 
     private var history: some View {
-        InfoSection("History") {
+        let any = details.map { $0.messagesSent + $0.messagesReceived + $0.calls > 0 } ?? false
+        return InfoSection("History", footer: "Deleting the chat removes its messages and calls from this device only.") {
             InfoRow("First contact", details?.firstContactEpoch.map(PeerTelemetry.dateTime) ?? "No messages yet")
             InfoRow("Messages", details.map { "\($0.messagesSent) sent · \($0.messagesReceived) received" } ?? "—")
             InfoRow("Calls", details.map { "\($0.calls)" } ?? "—")
             InfoRow("Encounters", details.map { $0.connectionCount == 0 ? "—" : "\($0.connectionCount)" } ?? "—")
+            HStack {
+                Button("Delete chat…", role: .destructive) { confirmDeleteChat = true }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(any ? .red : .secondary)
+                    .disabled(!any)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .alert("Delete this chat?", isPresented: $confirmDeleteChat) {
+                Button("Delete", role: .destructive) {
+                    model.deleteChat(.peer(peerId))
+                    reload()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("All messages and calls in this chat are removed from this device only.")
+            }
         }
     }
 

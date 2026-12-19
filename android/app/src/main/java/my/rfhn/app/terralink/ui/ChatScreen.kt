@@ -404,23 +404,11 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
             ),
         )
     }
-    // A group this device is no longer in goes altogether, not just its messages.
-    val goneGroup = group?.takeIf { it.left }
-    if (deletingChat && goneGroup != null) {
-        DeleteGroupAlert(goneGroup, onDismiss = { deletingChat = false }, onDeleted = onBack)
-    } else if (deletingChat) {
-        IosAlert(
-            title = "Delete this chat?",
-            message = "All its messages are removed from this device only.",
+    if (deletingChat) {
+        DeleteChatAlert(
+            "Delete the Emergency Channel history?", "Every broadcast is removed from this device only.",
             onDismiss = { deletingChat = false },
-            actions = listOf(
-                AlertAction("Cancel") { deletingChat = false },
-                AlertAction("Delete", bold = true, destructive = true) {
-                    deletingChat = false
-                    NodeRepository.deleteChat(channel)
-                },
-            ),
-        )
+        ) { NodeRepository.deleteChat(channel) }
     }
 
     Scaffold(
@@ -496,7 +484,8 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         // Calls and walkie-talkie live in the menu, offered while they can be placed.
                         val groupCalls = groupId != null && group != null && group.canCall && !groupLeft && call == null
                         val peerCalls = canCall && call == null
-                        Box {
+                        // Deleting a chat is on the person's or group's info page; the Emergency Channel has none.
+                        if (emergency || groupCalls || peerCalls) Box {
                             IconButton(onClick = { chatMenu = true }) { Icon(Icons.Filled.MoreVert, "More", tint = tl.accent) }
                             IosMenu(
                                 expanded = chatMenu,
@@ -518,7 +507,9 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                             NodeRepository.placeCall(peerId!!, CallMode.PUSH_TO_TALK)
                                         })
                                     }
-                                    add(IosMenuItem(if (goneGroup != null) "Delete group" else "Delete chat", icon = Icons.Filled.Delete, destructive = true) { deletingChat = true })
+                                    if (emergency) {
+                                        add(IosMenuItem("Delete chat", icon = Icons.Filled.Delete, destructive = true) { deletingChat = true })
+                                    }
                                 },
                             )
                         }

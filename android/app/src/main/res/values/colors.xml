@@ -1,4 +1,7 @@
 <resources>
     <color name="background">#FFF2F2F7</color>
     <color name="accent">#FF007AFF</color>
+    <!-- Dark enough for white words, in light and dark mode alike. -->
+    <color name="alert_sos">#FFD32F2F</color>
+    <color name="alert_ring">#FF0062CC</color>
 </resources>

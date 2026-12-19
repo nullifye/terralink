@@ -84,6 +84,16 @@
     else ringProblem = await alerts.ring(peerId)
   }
 
+  const anyHistory = $derived(!!details && details.messagesSent + details.messagesReceived + details.calls > 0)
+
+  function deleteChat() {
+    app.confirmation = {
+      message: `Delete your chat with ${app.peerName(peerId)}? Its messages and calls are removed from this device only.`,
+      confirm: 'Delete',
+      run: () => void app.deleteChat(peerId).then(reload),
+    }
+  }
+
   async function verify(v: boolean) {
     if (details && (await app.setVerified(peerId, v))) details.verified = v
   }
@@ -213,7 +223,11 @@
     <div class="row"><span>Messages</span><span class="v">{details ? `${details.messagesSent} sent · ${details.messagesReceived} received` : '—'}</span></div>
     <div class="row"><span>Calls</span><span class="v">{details ? details.calls : '—'}</span></div>
     <div class="row"><span>Encounters</span><span class="v">{details?.connectionCount ? details.connectionCount : '—'}</span></div>
+    <div class="row">
+      <button class="link delete" disabled={!anyHistory} onclick={deleteChat}><Icon name="trash" size={16} /> Delete chat</button>
+    </div>
   </div>
+  <p class="foot caption secondary">Deleting the chat removes its messages and calls from this device only.</p>
 
   {#snippet footer()}
     <button class="btn accent" onclick={() => (app.infoPeer = null)}>Done</button>
@@ -255,6 +269,8 @@
   .number { font-size: 17px; line-height: 24px; text-align: center; }
   .foot { margin: 6px 2px 0; }
   .ping { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .delete { display: inline-flex; align-items: center; gap: 6px; color: var(--critical); }
+  .delete:disabled { color: var(--text-3); cursor: default; }
   .spinner {
     width: 16px;
     height: 16px;
