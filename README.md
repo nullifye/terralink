@@ -21,7 +21,7 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 |---|---|
 | Identity | Ed25519 identity key + X25519 Noise static key in `identity.key` (0600). PeerID = BLAKE2s(ed25519 pub)[..16] |
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
-| Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
+| Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe, fewer repeats in crowds), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
 | Ring and SOS | End-to-end encrypted start, state and stop messages between trusted peers, routed like a ping and never queued; the siren and ring tone are generated in `alerts.rs`, so every app sounds the same |
 | Voice messages | Opus 16 kHz mono, 12 kbps, 20 ms frames, up to 60 s (about 90 KB), sent end-to-end encrypted in 16 KB parts that are put back together, acknowledged and retried like a text message |
@@ -624,6 +624,28 @@ Tap a chat header (or click it on the Mac or Windows) to open the peer info scre
   device from flooding the mesh.
   A sender's ID on the wire is not authenticated until the encrypted session, so the per-sender limits are keyed
   by the link it arrived on as well as the claimed sender.
+
+## In a crowd (from 1.2.0)
+
+Emergency broadcasts and group messages go to every device, so in a room full of people most copies would be repeats.
+From 1.2.0 devices share that work out. Nothing on screen changes.
+
+- **Fewer copies.** A device doesn't pass a message on to a neighbour that already got it from the same sender. Both of
+  them must have said recently that they are connected to each other. Two other devices still send that neighbour a
+  second and third copy, in case a link has just failed. When anything is unclear, the message goes to everyone, as before.
+- **Smaller routing updates.** Devices on 1.2.0 tell each other only what changed, and ask for the whole list when they
+  missed something. The whole list still goes out every 12th beat. Older devices get it every time.
+- **LoRa.** When several devices on one Wi-Fi have radios on the same LoRa mesh, one of them sends a broadcast over it.
+  The others wait 5 seconds each in turn, and send only if they didn't hear it on their radio.
+- A message never goes further than 5 hops from here, whatever its sender claims.
+
+| 20 devices, all connected (simulated on one computer) | 1.1.0 | 1.2.0 |
+|---|---|---|
+| Copies of one broadcast | 361 | about 57 |
+| Routing updates per beat, whole room, once settled | about 545 KB | about 97 KB |
+
+The full saving needs most devices on 1.2.0. With more than 64 devices in one place some can't be listed in an update, so
+more copies are sent. The numbers come from `core-rust/tests/crowd.rs`; real radio interference hasn't been measured.
 
 ## Measured (Dec 2026, this repo)
 

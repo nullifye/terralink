@@ -526,6 +526,8 @@ struct Radio {
     pump: Mutex<()>,
     /// Frames vanish without an error, like a path that just died.
     muted: std::sync::atomic::AtomicBool,
+    /// Links that lose everything, without either end noticing.
+    dead: Mutex<std::collections::HashSet<u32>>,
     /// Voice frames each node sent.
     voice_frames: Mutex<std::collections::HashMap<usize, usize>>,
     /// (node, link, realtime) as the core asked.
@@ -541,6 +543,7 @@ impl Radio {
             tx: Mutex::new(tx),
             pump: Mutex::new(()),
             muted: std::sync::atomic::AtomicBool::new(false),
+            dead: Mutex::default(),
             voice_frames: Mutex::default(),
             realtime: Mutex::default(),
         });
@@ -592,7 +595,7 @@ struct FakeBle {
 
 impl LinkDelegate for FakeBle {
     fn send_frame(&self, link_id: u32, data: Vec<u8>) -> bool {
-        if self.radio.muted.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.radio.muted.load(std::sync::atomic::Ordering::Relaxed) || self.radio.dead.lock().unwrap().contains(&link_id) {
             return true;
         }
         let to = self.radio.ends.lock().unwrap().get(&(self.me, link_id)).copied();
@@ -943,6 +946,8 @@ struct FakeMesh {
     drop_every: u32,
     aired: std::sync::atomic::AtomicU32,
     packets: std::sync::atomic::AtomicU32,
+    /// Radios that accept packets but put nothing on the air.
+    broken: Mutex<std::collections::HashSet<usize>>,
 }
 
 struct MeshPort {
@@ -957,6 +962,7 @@ impl FakeMesh {
             drop_every,
             aired: Default::default(),
             packets: Default::default(),
+            broken: Mutex::default(),
         })
     }
 
@@ -991,6 +997,9 @@ impl RadioDelegate for MeshPort {
         if let Some(p) = packet {
             self.mesh.packets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             node.radio_data(radio, fake_radio::queue_status(4));
+            if self.mesh.broken.lock().unwrap().contains(&self.me) {
+                return true;
+            }
             for (i, (other, oradio, onum)) in radios.iter().enumerate() {
                 if i == self.me || (p.to != BROADCAST && p.to != *onum) {
                     continue;
@@ -2111,4 +2120,99 @@ fn an_sos_alerts_trusted_people_late_comers_and_survives_a_restart() {
     a.stop();
     let (a, _) = start_in("SosAlpha", &dir, 0, "1.1.0");
     assert!(a.active_sos().is_none());
+}
+
+/// Five devices that all reach each other over Bluetooth links, on the current version.
+fn bluetooth_room() -> (Arc<Radio>, Vec<(Arc<Node>, Arc<Recorder>)>) {
+    let radio = Radio::new();
+    let room: Vec<(Arc<Node>, Arc<Recorder>)> = (0..5)
+        .map(|i| {
+            let name = format!("RoomBt{i}");
+            let (n, r) = start_in(&name, &temp_dir(&name), 0, "1.2.0");
+            (radio.add(n), r)
+        })
+        .collect();
+    for i in 0..5 {
+        for j in i + 1..5 {
+            radio.connect(i, j, (i * 10 + j) as u32);
+        }
+    }
+    wait_until("everyone connected", Duration::from_secs(15), || {
+        room.iter().all(|(n, _)| n.list_peers().iter().filter(|p| p.hop_count == 1).count() == 4)
+    });
+    thread::sleep(Duration::from_secs(5)); // everyone has everyone's list
+    (radio, room)
+}
+
+#[test]
+fn a_broadcast_gets_around_a_dead_link() {
+    let (radio, room) = bluetooth_room();
+    // Every device but the sender loses its link from the sender in turn; nobody knows yet.
+    for to in 1..5 {
+        *radio.dead.lock().unwrap() = [to as u32].into();
+        let id = room[0].0.send_broadcast_message(&format!("Around {to}")).unwrap();
+        wait_until("it arrives through another device", Duration::from_secs(3), || room[1..].iter().all(|(_, r)| r.got(&id)));
+    }
+}
+
+#[test]
+fn a_missed_routing_update_is_asked_for_again() {
+    let (radio, room) = bluetooth_room();
+    let (late, _) = start_in("RoomLate", &temp_dir("RoomLate"), 0, "1.2.0");
+    // Device 0 tells everyone about the late one while its links lose everything.
+    *radio.dead.lock().unwrap() = [1, 2, 3, 4].into();
+    late.register_external_peer("127.0.0.1", room[0].0.port()).unwrap();
+    wait_hops(&room[0].0, late.peer_id(), 1);
+    thread::sleep(Duration::from_millis(2500));
+    assert!(room[1..].iter().all(|(n, _)| hops_to(n, late.peer_id()).is_none()));
+    radio.dead.lock().unwrap().clear();
+    let t = Instant::now();
+    for (n, _) in &room[1..] {
+        wait_hops(n, late.peer_id(), 2);
+    }
+    assert!(t.elapsed() < Duration::from_secs(6), "at the next beat, not with the next whole list");
+}
+
+#[test]
+fn two_gateways_share_one_lora_mesh() {
+    let mesh = FakeMesh::new(0);
+    let names = ["GateSender", "GateOne", "GateTwo", "GateFar"];
+    let v: Vec<(Arc<Node>, Arc<Recorder>)> = names
+        .iter()
+        .map(|n| {
+            let (node, rec) = start_in(n, &temp_dir(n), 0, "1.2.0");
+            (Arc::new(node), rec)
+        })
+        .collect();
+    // The sender, One and Two on one Wi-Fi; One, Two and Far have radios on one mesh.
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        v[j].0.register_external_peer("127.0.0.1", v[i].0.port()).unwrap();
+    }
+    for (n, _) in &v[1..] {
+        mesh.attach(n, 1);
+    }
+    let far = v[3].0.peer_id();
+    wait_until("both gateways hear the far one", Duration::from_secs(20), || {
+        v[1..3].iter().all(|(n, _)| peer_kind(n, far) == Some((1, LinkKind::Lora)))
+    });
+    thread::sleep(Duration::from_secs(9)); // hellos and announces are through
+    let sent = || [1, 2].map(|i| v[i].0.lora_floods());
+    // Only one of them puts it on the air, whoever's turn it is.
+    let mut first = [0, 0];
+    for m in 0..3 {
+        let before = sent();
+        let id = v[0].0.send_broadcast_message(&format!("Over the hill {m}")).unwrap();
+        wait_until("the far one has it", Duration::from_secs(4), || v[3].1.got(&id));
+        thread::sleep(Duration::from_secs(6)); // past the second one's turn
+        let after = sent();
+        assert_eq!(after[0] + after[1], before[0] + before[1] + 1, "one gateway, not both: {before:?} to {after:?}");
+        first[usize::from(after[1] > before[1])] += 1;
+    }
+    println!("turns taken: {first:?}");
+    // Either radio can stop working: the other one steps in.
+    for broken in 0..2 {
+        *mesh.broken.lock().unwrap() = [broken].into();
+        let id = v[0].0.send_broadcast_message(&format!("Anyone there {broken}")).unwrap();
+        wait_until("it arrives anyway", Duration::from_secs(10), || v[3].1.got(&id));
+    }
 }

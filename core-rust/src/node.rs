@@ -23,16 +23,16 @@ use crate::{
     discovery::{self, now_epoch},
     lora::{self, Priority, RadioEvent},
     mesh::{
-        clean_avatar, clean_meta, clean_name, understands_groups, understands_v11, understands_v8, valid_peer_id, AlertOp,
+        clean_avatar, clean_meta, clean_name, understands_groups, understands_v11, understands_v12, understands_v8, valid_peer_id, AlertOp,
         BatchedChat, Body,
         BroadcastMsg, CallSignal, ClipPart, DeviceMeta, DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope,
         GroupMsg, Hello, MailInner, MailItem, MailOp, PeerStatus, RelayCall,
-        RelayedVoice, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
+        RelayedVoice, RoutesUpdate, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
         RELAY_HEADER, RELAY_MAGIC,
     },
     storage::{Arrival, MessageStore, OutboxItem},
     telemetry::safety_number,
-    transport::{self, LinkEvent, LinkManager, LinkTarget, MAX_BLE_LINKS},
+    transport::{self, LinkEvent, LinkManager, LinkTarget, TrafficCounters, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, LocalIdentity,
     LinkDelegate, LinkKind, MailboxUsage, MessageInfo, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics,
     PeerInfo, PingResult, PinnedSite, RadioDelegate, RadioStatus, SavedPeerRecord, SharedLocation, SoundMode, TerraLinkError,
@@ -73,6 +73,9 @@ const LORA_FIRST_ANNOUNCE: Duration = Duration::from_secs(10);
 /// Hello requests and hello replies, per LoRa node.
 const LORA_ASK_GAP: Duration = Duration::from_secs(60);
 const LORA_PACE: Duration = Duration::from_millis(250);
+/// When several devices can put one flood on a LoRa mesh: how long each waits for the one before.
+const LORA_TURN: Duration = Duration::from_secs(5);
+const MAX_LORA_HELD: usize = 16;
 const LORA_TIMERS: Duration = Duration::from_secs(1);
 /// How often a pinned site that isn't answering is dialled again.
 const PIN_REDIAL: Duration = Duration::from_secs(15);
@@ -467,6 +470,15 @@ struct LoraState {
     /// (radio, node) → when we last sent it ours.
     answered: HashMap<(u32, u32), Instant>,
     timers_at: Option<Instant>,
+    /// Floods waiting for their turn on a radio.
+    held: Vec<HeldFlood>,
+}
+
+struct HeldFlood {
+    id: Vec<u8>,
+    radio: u32,
+    due: Instant,
+    frame: transport::Frame,
 }
 
 struct Pin {
@@ -727,6 +739,21 @@ impl Node {
         if let Some(info) = info {
             self.inner.emit_peer(info);
         }
+    }
+
+    /// (copies of broadcasts and group messages, bytes of routing updates, dropped frames) sent
+    /// over Wi-Fi and Bluetooth so far. For tests and measurements; the apps don't see it.
+    #[doc(hidden)]
+    pub fn traffic(&self) -> (u64, u64, u64) {
+        let t = &self.inner.links.traffic;
+        let get = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        (get(&t.flood_copies), get(&t.announce_bytes), get(&t.dropped))
+    }
+
+    /// Broadcasts and group messages this device put on a LoRa mesh. For tests.
+    #[doc(hidden)]
+    pub fn lora_floods(&self) -> u64 {
+        self.inner.links.traffic.lora_floods.load(Ordering::Relaxed)
     }
 
     /// Battery level (0–100, 255 = none). Peers learn about it with the next beacon/announce;
@@ -2105,9 +2132,8 @@ impl Inner {
         let status = Some(self.status());
         loop {
             let env = self.new_envelope(None, 1, Body::Announce { peers: peers.clone(), status: status.clone() });
-            let Ok(body) = rmp_serde::to_vec(&Wire::Env(env.clone())) else { return };
+            let Ok(body) = rmp_serde::to_vec(&Wire::Env(env)) else { return };
             if lora::fits(&body) || peers.is_empty() {
-                self.mark_seen(&env.id);
                 self.links.radios.send(radio, lora::BROADCAST, &body, Priority::Low);
                 return;
             }
@@ -2152,19 +2178,26 @@ impl Inner {
     }
 
     fn send_announce_to(&self, neighbor: &str) {
-        let (peers, link) = match self.routes.lock() {
-            Ok(r) => (r.announce_for(neighbor), r.direct_link(neighbor)),
-            Err(_) => return,
-        };
-        // LoRa neighbours share one announce per radio (see `lora_timers`).
-        let Some(link) = link.filter(|l| l.radio().is_none()) else { return };
         let mut status = self.status();
-        if self.routes.lock().ok().and_then(|r| r.app_of(neighbor).map(understands_v8)).unwrap_or(false) {
-            status.avatar = self.avatar.load(Ordering::Relaxed);
-        }
-        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::Announce { peers, status: Some(status) });
-        self.mark_seen(&env.id);
+        let (body, link) = {
+            let Ok(mut r) = self.routes.lock() else { return };
+            // LoRa neighbours share one announce per radio (see `lora_timers`).
+            let Some(link) = r.direct_link(neighbor).filter(|l| l.radio().is_none()) else { return };
+            let app = r.app_of(neighbor).unwrap_or_default().to_string();
+            if understands_v8(&app) {
+                status.avatar = self.avatar.load(Ordering::Relaxed);
+            }
+            let body = if understands_v12(&app) {
+                let u = r.routes_for(neighbor, link, Instant::now());
+                Body::Routes { seq: u.seq, reset: u.reset, changed: u.changed, gone: u.gone, status: Some(status) }
+            } else {
+                Body::Announce { peers: r.announce_for(neighbor), status: Some(status) }
+            };
+            (body, link)
+        };
+        let env = self.new_envelope(Some(neighbor.to_string()), 1, body);
         if let Some(frame) = transport::encode_wire(&Wire::Env(env)) {
+            TrafficCounters::add(&self.links.traffic.announce_bytes, frame.len());
             self.links.send(link, frame, Priority::Low);
         }
     }
@@ -2193,14 +2226,17 @@ impl Inner {
 
     /// Sends an envelope towards its destination, or floods it. Floods go out once per LoRa
     /// radio (one broadcast reaches every TerraLink node on it), never back onto the radio
-    /// they came in on, and unicasts without a route don't flood onto LoRa at all.
+    /// they came in on, and unicasts without a route don't flood onto LoRa at all. A flood passed
+    /// on for neighbour `exclude` skips those who should have it from there already, and waits
+    /// its turn for LoRa when other devices put it on the same mesh.
     fn dispatch(&self, env: &Envelope, exclude: Option<&str>, from_radio: Option<u32>) {
         let Some(frame) = transport::encode_wire(&Wire::Env(env.clone())) else { return };
         let prio = match &env.body {
             Body::Broadcast(_) | Body::Group(_) => Priority::Mid,
-            Body::Announce { .. } => Priority::Low,
+            Body::Announce { .. } | Body::Routes { .. } | Body::RoutesAsk => Priority::Low,
             _ => Priority::High,
         };
+        let now = Instant::now();
         let targets = match self.routes.lock() {
             Ok(r) => match env.dst.as_deref() {
                 Some(d) => match r.next_hop(d) {
@@ -2208,16 +2244,21 @@ impl Inner {
                     _ => r.neighbors_except(exclude).into_iter().filter(|l| l.radio().is_none()).collect(),
                 },
                 // Older builds close a link on a body they don't know; LoRa casts are ignored.
-                None if matches!(env.body, Body::Group(_)) => r
-                    .neighbors()
-                    .into_iter()
-                    .filter(|(id, l)| {
-                        Some(id.as_str()) != exclude
-                            && (l.radio().is_some() || r.app_of(id).is_some_and(crate::mesh::understands_groups))
-                    })
-                    .map(|(_, l)| l)
-                    .collect(),
-                None => r.neighbors_except(exclude),
+                None => {
+                    let group = matches!(env.body, Body::Group(_));
+                    r.neighbors()
+                        .into_iter()
+                        .filter(|(id, l)| {
+                            if Some(id.as_str()) == exclude || *id == env.src {
+                                return false;
+                            }
+                            l.radio().is_some()
+                                || ((!group || r.app_of(id).is_some_and(understands_groups))
+                                    && !exclude.is_some_and(|from| r.flood_covered(&env.id, from, id, now)))
+                        })
+                        .map(|(_, l)| l)
+                        .collect()
+                }
             },
             Err(_) => return,
         };
@@ -2231,8 +2272,46 @@ impl Inner {
                 if Some(radio) == from_radio || !cast.insert(radio) {
                     continue;
                 }
+                let turn = match (exclude, self.routes.lock()) {
+                    (Some(_), Ok(r)) => r.lora_turn(&env.id, &env.src, radio, now),
+                    _ => 0,
+                };
+                if turn > 0 && self.hold_for_lora(env, radio, &frame, now + LORA_TURN * turn as u32) {
+                    continue;
+                }
+            }
+            if matches!(env.body, Body::Broadcast(_) | Body::Group(_)) {
+                let t = &self.links.traffic;
+                TrafficCounters::add(if link.radio().is_some() { &t.lora_floods } else { &t.flood_copies }, 1);
             }
             self.links.send(link, frame.clone(), prio);
+        }
+    }
+
+    /// Keeps a flood back from `radio` until `due`: another device puts it on the same mesh first.
+    /// False when too many wait already (it then goes out at once).
+    fn hold_for_lora(&self, env: &Envelope, radio: u32, frame: &transport::Frame, due: Instant) -> bool {
+        let Ok(mut l) = self.lora.lock() else { return false };
+        if l.held.len() >= MAX_LORA_HELD {
+            return false;
+        }
+        l.held.push(HeldFlood { id: env.id.clone(), radio, due, frame: frame.clone() });
+        true
+    }
+
+    /// Sends the floods whose turn came without hearing them on the radio.
+    fn send_held(&self, now: Instant) {
+        let due: Vec<HeldFlood> = match self.lora.lock() {
+            Ok(mut l) if l.held.iter().any(|h| h.due <= now) => {
+                let (due, wait) = std::mem::take(&mut l.held).into_iter().partition(|h| h.due <= now);
+                l.held = wait;
+                due
+            }
+            _ => return,
+        };
+        for h in due {
+            TrafficCounters::add(&self.links.traffic.lora_floods, 1);
+            self.links.send(LinkTarget::LoraCast(h.radio), h.frame, Priority::Mid);
         }
     }
 
@@ -2264,7 +2343,24 @@ impl Inner {
     }
 
     /// `handle_envelope` for an envelope that arrived on LoRa radio `radio` (with its signal).
-    fn handle_envelope_via(self: &Arc<Self>, env: Envelope, from: Option<String>, radio: Option<u32>, lora_rssi: Option<i16>) {
+    fn handle_envelope_via(self: &Arc<Self>, mut env: Envelope, from: Option<String>, radio: Option<u32>, lora_rssi: Option<i16>) {
+        // Routing updates are the neighbour's own, for us alone. They come every few seconds, so
+        // they stay out of the repeat memory.
+        if env.body.stays_on_link() {
+            if from.as_deref() == Some(env.src.as_str())
+                && env.dst.as_ref().is_none_or(|d| *d == self.id)
+                && !self.guard.is_blocked(&env.src)
+            {
+                self.deliver(env, &Arrival::default());
+            }
+            return;
+        }
+        // No message travels further than one sent here, whatever it claims.
+        env.ttl = env.ttl.min(DEFAULT_TTL);
+        // Someone else put this on the radio's mesh: no need to repeat it there.
+        if let (Some(radio), Ok(mut l)) = (radio, self.lora.lock()) {
+            l.held.retain(|h| h.radio != radio || h.id != env.id);
+        }
         if !self.mark_seen(&env.id) || env.src == self.id || !valid_peer_id(&env.src) {
             return;
         }
@@ -2357,14 +2453,44 @@ impl Inner {
                     Ok(mut r) => r.apply_announce(&src, &peers, status.as_ref(), Instant::now()),
                     Err(_) => return,
                 };
-                let any = !changed.is_empty();
-                for info in changed {
-                    self.emit_peer(info);
-                }
-                if any {
-                    self.outbox_kick.notify_one();
+                self.routes_changed(changed);
+            }
+            Body::Routes { seq, reset, changed, gone, status } => {
+                let update = RoutesUpdate { seq, reset, changed, gone };
+                let applied = match self.routes.lock() {
+                    Ok(mut r) => r.apply_routes(&src, &update, status.as_ref(), Instant::now()),
+                    Err(_) => return,
+                };
+                match applied {
+                    Some(changed) => self.routes_changed(changed),
+                    None => self.ask_routes(&src),
                 }
             }
+            Body::RoutesAsk => {
+                let now = self.routes.lock().map(|mut r| r.forget_sent(&src, Instant::now())).unwrap_or(false);
+                if now {
+                    self.send_announce_to(&src);
+                }
+            }
+        }
+    }
+
+    fn routes_changed(&self, changed: Vec<PeerInfo>) {
+        let any = !changed.is_empty();
+        for info in changed {
+            self.emit_peer(info);
+        }
+        if any {
+            self.outbox_kick.notify_one();
+        }
+    }
+
+    /// Asks a neighbour for its whole list after one of its updates went missing.
+    fn ask_routes(&self, neighbor: &str) {
+        let link = self.routes.lock().ok().and_then(|r| r.direct_link(neighbor)).filter(|l| l.radio().is_none());
+        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::RoutesAsk);
+        if let (Some(link), Some(frame)) = (link, transport::encode_wire(&Wire::Env(env))) {
+            self.links.send(link, frame, Priority::Low);
         }
     }
 
@@ -4793,7 +4919,7 @@ impl Inner {
                 .map(|(_, l)| l)
         });
         let mut out = buf.to_vec();
-        out[1] = rv.ttl - 1;
+        out[1] = rv.ttl.min(MAX_VOICE_HOPS) - 1;
         match hop {
             Some(LinkTarget::Tcp(a)) => {
                 if let Some(u) = self.udp.get() {
@@ -5021,6 +5147,7 @@ async fn radio_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<(u32, Rad
             _ = pace.tick() => {
                 let now = Instant::now();
                 inner.lora_timers(now);
+                inner.send_held(now);
                 inner.links.radios.pump(now);
             }
         }

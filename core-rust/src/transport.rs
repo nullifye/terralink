@@ -10,7 +10,10 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -112,6 +115,27 @@ pub struct LinkManager {
     pub radios: lora::Radios,
     /// Told how connections to neighbours fare (see `LinkEvent`).
     events: Arc<std::sync::OnceLock<LinkEventSink>>,
+    pub traffic: TrafficCounters,
+}
+
+/// What this node sent its neighbours since it started. For tests and
+/// measurements.
+#[derive(Default)]
+pub struct TrafficCounters {
+    /// Copies of broadcasts and group messages sent, its own and others'.
+    pub flood_copies: AtomicU64,
+    /// Broadcasts and group messages put on a LoRa mesh.
+    pub lora_floods: AtomicU64,
+    /// Bytes of routing updates sent.
+    pub announce_bytes: AtomicU64,
+    /// Frames dropped because a link's queue was full.
+    pub dropped: AtomicU64,
+}
+
+impl TrafficCounters {
+    pub fn add(counter: &AtomicU64, n: usize) {
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
 }
 
 /// What happened to an outbound TCP connection.
@@ -147,6 +171,7 @@ impl LinkManager {
             ble: Mutex::new(HashMap::new()),
             radios: lora::Radios::default(),
             events: Arc::new(std::sync::OnceLock::new()),
+            traffic: TrafficCounters::default(),
         }
     }
 
@@ -174,7 +199,11 @@ impl LinkManager {
         let mut frame = frame;
         if let Some(tx) = links.get(&addr) {
             match tx.try_send(frame) {
-                Ok(()) | Err(TrySendError::Full(_)) => return,
+                Ok(()) => return,
+                Err(TrySendError::Full(_)) => {
+                    TrafficCounters::add(&self.traffic.dropped, 1);
+                    return;
+                }
                 Err(TrySendError::Closed(f)) => {
                     links.remove(&addr);
                     frame = f;
@@ -208,7 +237,9 @@ impl LinkManager {
         let open = self.ble.lock().map(|b| b.contains_key(&id)).unwrap_or(false);
         if let (true, Some(d)) = (open, self.delegate()) {
             // A full platform queue drops the frame, as a full TCP queue does.
-            let _ = d.send_frame(id, frame.to_vec());
+            if !d.send_frame(id, frame.to_vec()) {
+                TrafficCounters::add(&self.traffic.dropped, 1);
+            }
         }
     }
 

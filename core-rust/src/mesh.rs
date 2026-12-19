@@ -330,6 +330,24 @@ pub enum Body {
     /// A group message, sealed with the group's key and flooded like a broadcast (0.7.0+;
     /// never sent to older neighbours, which would close the link).
     Group(GroupEnvelope),
+    /// `Announce` for 1.2.0+ neighbours: only what changed since the one before it. `reset`:
+    /// forget the earlier ones, `changed` is the whole list. Never sent to older neighbours.
+    Routes {
+        seq: u32,
+        reset: bool,
+        changed: Vec<AnnouncedPeer>,
+        gone: Vec<String>,
+        status: Option<PeerStatus>,
+    },
+    /// "I missed some of your `Routes`: send the whole list."
+    RoutesAsk,
+}
+
+impl Body {
+    /// Between two neighbours only: never relayed.
+    pub fn stays_on_link(&self) -> bool {
+        matches!(self, Body::Announce { .. } | Body::Routes { .. } | Body::RoutesAsk)
+    }
 }
 
 /// `Body::Group`: only members holding the key for `epoch` can open `sealed`.
@@ -596,6 +614,13 @@ const V1_1_0: (u32, u32, u32) = (1, 1, 0);
 
 pub fn understands_v11(app: &str) -> bool {
     app_at_least(app, V1_1_0)
+}
+
+/// From 1.2.0: routing updates with only the changes (`Body::Routes`, `Body::RoutesAsk`).
+const V1_2_0: (u32, u32, u32) = (1, 2, 0);
+
+pub fn understands_v12(app: &str) -> bool {
+    app_at_least(app, V1_2_0)
 }
 
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
@@ -894,7 +919,70 @@ fn ip_fresh_within(e: &PeerEntry, now: Instant, window: Duration) -> bool {
     e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= window)
 }
 
+/// A whole list goes out at least this often, even when every update arrived.
+const FULL_LIST_EVERY: u32 = 12;
+/// A whole list asked for sooner than this after the last one waits for the next beat.
+const FULL_LIST_GAP: Duration = Duration::from_secs(1);
+/// Devices that still pass a flood on to a neighbour that should already have it.
+const BACKUPS: usize = 2;
+
+/// Whom a neighbour reaches, as it last told us.
+struct HeardList {
+    peers: HashMap<String, AnnouncedPeer>,
+    at: Instant,
+    /// Number of its last `Body::Routes`; None after a plain `Body::Announce`.
+    seq: Option<u32>,
+}
+
+impl HeardList {
+    /// The neighbour reaches `id` itself, over Wi-Fi or Bluetooth.
+    fn direct(&self, id: &str) -> bool {
+        self.peers.get(id).is_some_and(is_fast_direct)
+    }
+}
+
+fn is_fast_direct(p: &AnnouncedPeer) -> bool {
+    p.hops <= 1 && !p.slow
+}
+
+/// What we last told a 1.2.0+ neighbour: each entry's hash, to send only the changes.
+struct SentList {
+    seq: u32,
+    entries: HashMap<String, u64>,
+    link: LinkTarget,
+    updates: u32,
+    full_at: Instant,
+}
+
+/// The next `Body::Routes` for a neighbour.
+#[derive(Debug, PartialEq)]
+pub struct RoutesUpdate {
+    pub seq: u32,
+    pub reset: bool,
+    pub changed: Vec<AnnouncedPeer>,
+    pub gone: Vec<String>,
+}
+
+fn wire_hash(p: &AnnouncedPeer) -> u64 {
+    fnv(&[&rmp_serde::to_vec(p).unwrap_or_default()])
+}
+
+/// A hash every device works out the same way (FNV-1a with a final mix), to share out work
+/// without talking about it.
+fn fnv(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in parts.iter().flat_map(|p| p.iter()) {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
 pub struct RoutingTable {
+    /// The last list from each direct neighbour.
+    heard: HashMap<String, HeardList>,
+    /// What each 1.2.0+ neighbour was last told.
+    sent: HashMap<String, SentList>,
     local_id: String,
     peers: HashMap<String, PeerEntry>,
     /// IP traffic older than this no longer counts as a working IP path.
@@ -906,6 +994,8 @@ pub struct RoutingTable {
 impl RoutingTable {
     pub fn new(local_id: &str) -> Self {
         Self {
+            heard: HashMap::new(),
+            sent: HashMap::new(),
             local_id: local_id.to_string(),
             peers: HashMap::new(),
             ip_window: Duration::from_secs(10),
@@ -1643,9 +1733,146 @@ impl RoutingTable {
         via_status: Option<&PeerStatus>,
         now: Instant,
     ) -> Vec<PeerInfo> {
-        if self.peers.get(via).and_then(|e| self.link_of(e, now)).is_none() {
+        if self.direct_link(via).is_none() {
             return Vec::new();
         }
+        let peers = list.iter().take(MAX_ANNOUNCED).filter_map(|p| self.checked(via, p)).collect();
+        self.heard.insert(via.to_string(), HeardList { peers, at: now, seq: None });
+        self.apply_list(via, list, via_status, now)
+    }
+
+    /// An announced peer fit to keep: bounded, and not ourselves or the announcer.
+    fn checked(&self, via: &str, p: &AnnouncedPeer) -> Option<(String, AnnouncedPeer)> {
+        if p.id == self.local_id || p.id == via || !valid_peer_id(&p.id) {
+            return None;
+        }
+        let kept = AnnouncedPeer {
+            id: p.id.clone(),
+            name: clean_name(&p.name),
+            hops: p.hops,
+            meta: p.meta.sanitized(),
+            status: p.status.sanitized(),
+            parent: if valid_peer_id(&p.parent) { p.parent.clone() } else { String::new() },
+            slow: p.slow,
+        };
+        Some((p.id.clone(), kept))
+    }
+
+    /// A `Body::Routes` from neighbour `via`, put together with the earlier ones. None when one
+    /// went missing: the caller asks for the whole list.
+    pub fn apply_routes(
+        &mut self,
+        via: &str,
+        update: &RoutesUpdate,
+        via_status: Option<&PeerStatus>,
+        now: Instant,
+    ) -> Option<Vec<PeerInfo>> {
+        if self.direct_link(via).is_none() {
+            return Some(Vec::new());
+        }
+        let mut peers = if update.reset {
+            HashMap::new()
+        } else {
+            let known = self.heard.get(via).and_then(|h| h.seq);
+            if known.map(|s| s.wrapping_add(1)) != Some(update.seq) {
+                return None;
+            }
+            self.heard.remove(via)?.peers
+        };
+        for id in &update.gone {
+            peers.remove(id);
+        }
+        for p in update.changed.iter().take(MAX_ANNOUNCED) {
+            if let Some((id, p)) = self.checked(via, p) {
+                if peers.len() < MAX_ANNOUNCED || peers.contains_key(&id) {
+                    peers.insert(id, p);
+                }
+            }
+        }
+        let list: Vec<AnnouncedPeer> = peers.values().cloned().collect();
+        self.heard.insert(via.to_string(), HeardList { peers, at: now, seq: Some(update.seq) });
+        Some(self.apply_list(via, &list, via_status, now))
+    }
+
+    /// What to tell 1.2.0+ neighbour `neighbor` on this beat: the changes, or the whole list on a
+    /// new link, after `forget_sent`, and every `FULL_LIST_EVERY` updates.
+    pub fn routes_for(&mut self, neighbor: &str, link: LinkTarget, now: Instant) -> RoutesUpdate {
+        let list = self.announce_for(neighbor);
+        let hashes: HashMap<String, u64> = list.iter().map(|p| (p.id.clone(), wire_hash(p))).collect();
+        let last = self.sent.remove(neighbor);
+        let seq = last.as_ref().map_or(1, |l| l.seq.wrapping_add(1));
+        let same = last.filter(|l| l.link == link && l.updates + 1 < FULL_LIST_EVERY);
+        let (update, updates, full_at) = match same {
+            Some(l) => {
+                let changed = list.into_iter().filter(|p| l.entries.get(&p.id) != hashes.get(&p.id)).collect();
+                let gone = l.entries.keys().filter(|id| !hashes.contains_key(*id)).cloned().collect();
+                (RoutesUpdate { seq, reset: false, changed, gone }, l.updates + 1, l.full_at)
+            }
+            None => (RoutesUpdate { seq, reset: true, changed: list, gone: Vec::new() }, 0, now),
+        };
+        self.sent.insert(neighbor.to_string(), SentList { seq, entries: hashes, link, updates, full_at });
+        update
+    }
+
+    /// `neighbor` needs the whole list next time. True when it may have it right away.
+    pub fn forget_sent(&mut self, neighbor: &str, now: Instant) -> bool {
+        match self.sent.get_mut(neighbor) {
+            Some(s) => {
+                s.updates = FULL_LIST_EVERY;
+                now.saturating_duration_since(s.full_at) >= FULL_LIST_GAP
+            }
+            None => true,
+        }
+    }
+
+    /// The list of direct neighbour `id`, while it is recent: two of its beats.
+    fn fresh_list(&self, id: &str, now: Instant) -> Option<&HeardList> {
+        let e = self.peers.get(id).filter(|e| e.via.is_none() && !self.on_lora(e, now))?;
+        let window = peer_beacon(e) * 2 + Duration::from_secs(1);
+        self.heard.get(id).filter(|h| now.saturating_duration_since(h.at) <= window)
+    }
+
+    /// Whether flood `msg` that came from neighbour `from` can skip neighbour `to`: both say they
+    /// reach each other directly, so `from` already sent it there, and `BACKUPS` other devices
+    /// that both of them reach are picked (by hash) to send it once more. Anything unclear: no.
+    pub fn flood_covered(&self, msg: &[u8], from: &str, to: &str, now: Instant) -> bool {
+        let (Some(f), Some(t)) = (self.fresh_list(from, now), self.fresh_list(to, now)) else { return false };
+        if !f.direct(to) || !t.direct(from) {
+            return false;
+        }
+        let turn = |id: &str| fnv(&[msg, id.as_bytes(), to.as_bytes()]);
+        let mine = turn(&self.local_id);
+        f.peers
+            .values()
+            .filter(|p| is_fast_direct(p) && p.id != to && t.direct(&p.id) && turn(&p.id) < mine)
+            .take(BACKUPS)
+            .count()
+            == BACKUPS
+    }
+
+    /// Our turn to put flood `msg` on `radio`'s LoRa mesh: 0 = now. The sender goes first when it
+    /// is on that mesh itself, then the devices that Wi-Fi or Bluetooth reach, by hash.
+    pub fn lora_turn(&self, msg: &[u8], src: &str, radio: u32, now: Instant) -> usize {
+        let turn = |id: &str| fnv(&[msg, id.as_bytes()]);
+        let mine = turn(&self.local_id);
+        self.peers
+            .iter()
+            .filter(|(id, e)| {
+                e.lora.is_some_and(|(r, _)| r == radio)
+                    && e.lora_alive(now)
+                    && !self.slow_entry(e, now)
+                    && (id.as_str() == src || turn(id) < mine)
+            })
+            .count()
+    }
+
+    fn apply_list(
+        &mut self,
+        via: &str,
+        list: &[AnnouncedPeer],
+        via_status: Option<&PeerStatus>,
+        now: Instant,
+    ) -> Vec<PeerInfo> {
         self.touch_direct(via, false, now);
         let via_lora = self.peers.get(via).is_some_and(|n| self.on_lora(n, now));
         let cost_of = |t: &Self, v: &str| t.peers.get(v).and_then(|n| t.link_of(n, now)).map_or(u8::MAX, |l| link_cost(&l));
@@ -1763,6 +1990,10 @@ impl RoutingTable {
             }
         });
         self.remove_orphans(&mut lost, now);
+        let peers = &self.peers;
+        let direct = |id: &String| peers.get(id).is_some_and(|e| e.via.is_none());
+        self.heard.retain(|id, _| direct(id));
+        self.sent.retain(|id, _| direct(id));
         lost
     }
 
@@ -1849,7 +2080,8 @@ impl RoutingTable {
                 slow: with_slow && self.slow_entry(e, now),
             })
             .collect();
-        v.sort_by_key(|p| p.hops);
+        // In a crowd too big for one list, each device always leaves out the same others.
+        v.sort_by_cached_key(|p| (p.hops, fnv(&[self.local_id.as_bytes(), p.id.as_bytes()])));
         v.truncate(MAX_ANNOUNCED);
         v
     }
@@ -2328,6 +2560,153 @@ mod tests {
         assert_eq!(i.0.unwrap().rssi_dbm, RSSI_UNKNOWN);
     }
 
+    /// A direct neighbour over Wi-Fi that beats every 5 s.
+    fn beating(t: &mut RoutingTable, id: &str, port: u16, now: Instant) {
+        let st = PeerStatus { beacon_secs: 5, ..Default::default() };
+        t.upsert_direct(id, "N", &DeviceMeta::default(), &st, addr(port), now);
+    }
+
+    /// `n` device ids.
+    fn crowd(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{:032x}", 0xabc0_0000_u64 + i as u64 * 7919)).collect()
+    }
+
+    /// Device `me` in a room where everyone reaches everyone.
+    fn in_room(ids: &[String], me: usize, now: Instant) -> RoutingTable {
+        let mut t = RoutingTable::new(&ids[me]);
+        let others = || ids.iter().enumerate().filter(|(i, _)| *i != me);
+        for (i, id) in others() {
+            beating(&mut t, id, 1000 + i as u16, now);
+        }
+        for (_, id) in others() {
+            let list: Vec<AnnouncedPeer> = others().filter(|(_, o)| *o != id).map(|(_, o)| ap(o, "P", 1)).collect();
+            t.apply_announce(id, &list, None, now);
+        }
+        t
+    }
+
+    #[test]
+    fn exactly_two_devices_back_up_each_neighbour() {
+        let now = Instant::now();
+        let ids = crowd(12);
+        let tables: Vec<RoutingTable> = (0..ids.len()).map(|i| in_room(&ids, i, now)).collect();
+        for msg in [[1u8; 16], [2; 16], [77; 16]] {
+            for to in 1..ids.len() {
+                let senders = (1..ids.len()).filter(|&r| r != to && !tables[r].flood_covered(&msg, &ids[0], &ids[to], now)).count();
+                assert_eq!(senders, BACKUPS, "device {to}");
+            }
+        }
+        // With nobody else to back it up, everyone still sends.
+        let three = in_room(&ids[..3], 1, now);
+        assert!(!three.flood_covered(&[1; 16], &ids[0], &ids[2], now));
+    }
+
+    #[test]
+    fn a_flood_is_skipped_only_when_both_ends_confirm() {
+        let now = Instant::now();
+        let ids = crowd(12);
+        let msg = [5u8; 16];
+        // A relay that isn't one of the two backups for device 1.
+        let me = (2..ids.len()).find(|&r| in_room(&ids, r, now).flood_covered(&msg, &ids[0], &ids[1], now)).unwrap();
+        let room = || in_room(&ids, me, now);
+        let without = |who: usize, out: usize| -> Vec<AnnouncedPeer> {
+            (0..ids.len()).filter(|i| ![who, out, me].contains(i)).map(|i| ap(&ids[i], "P", 1)).collect()
+        };
+        // The target doesn't list the sender: the sender's word alone isn't enough.
+        let mut t = room();
+        t.apply_announce(&ids[1], &without(1, 0), None, now);
+        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now));
+        // Nor is the target's.
+        let mut t = room();
+        t.apply_announce(&ids[0], &without(0, 1), None, now);
+        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now));
+        // Two hops apart, or over LoRa: not direct.
+        for p in [ap(&ids[1], "P", 2), AnnouncedPeer { slow: true, ..ap(&ids[1], "P", 1) }] {
+            let mut t = room();
+            let mut list = without(0, 1);
+            list.push(p);
+            t.apply_announce(&ids[0], &list, None, now);
+            assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now));
+        }
+        // Lists older than two beats don't count; an unknown sender never does.
+        let t = room();
+        assert!(t.flood_covered(&msg, &ids[0], &ids[1], now + Duration::from_secs(10)));
+        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now + Duration::from_secs(12)));
+        assert!(!t.flood_covered(&msg, &pid('f'), &ids[1], now));
+    }
+
+    #[test]
+    fn routing_updates_carry_only_changes() {
+        let (a, b, c, d) = (pid('a'), pid('b'), pid('c'), pid('d'));
+        let now = Instant::now();
+        let link = LinkTarget::Tcp(addr(2));
+        let mut from = RoutingTable::new(&b);
+        let mut to = RoutingTable::new(&a);
+        beating(&mut from, &a, 1, now);
+        beating(&mut from, &c, 3, now);
+        beating(&mut to, &b, 2, now);
+
+        let u = from.routes_for(&a, link, now);
+        assert!(u.reset && u.changed.len() == 1);
+        assert!(to.apply_routes(&b, &u, None, now).is_some());
+        assert_eq!(to.hops_of(&c), Some(2));
+        // Nothing new: an empty update, which still keeps the route alive.
+        let later = now + Duration::from_secs(14);
+        let u = from.routes_for(&a, link, later);
+        assert_eq!((u.reset, u.changed.len(), u.gone.len()), (false, 0, 0));
+        to.touch_direct(&b, true, later);
+        to.apply_routes(&b, &u, None, later).unwrap();
+        to.prune(now + Duration::from_secs(20), Duration::from_secs(15));
+        assert_eq!(to.hops_of(&c), Some(2));
+
+        // A lost update is noticed at the next one; the whole list then repairs it.
+        beating(&mut from, &d, 4, later);
+        let lost = from.routes_for(&a, link, later);
+        assert_eq!(lost.changed.len(), 1);
+        let next = from.routes_for(&a, link, later);
+        assert!(next.changed.is_empty());
+        assert!(to.apply_routes(&b, &next, None, later).is_none(), "asks");
+        assert_eq!(to.hops_of(&d), None);
+        assert!(from.forget_sent(&a, later));
+        let full = from.routes_for(&a, link, later);
+        assert!(full.reset && full.changed.len() == 2);
+        assert!(!from.forget_sent(&a, later), "not twice in a second");
+        to.apply_routes(&b, &full, None, later).unwrap();
+        assert_eq!(to.hops_of(&d), Some(2));
+
+        // One that left is named, and stops being refreshed.
+        from.peers.remove(&d);
+        from.sent.get_mut(&a).unwrap().updates = 0;
+        let u = from.routes_for(&a, link, later);
+        assert_eq!((u.reset, &u.gone), (false, &vec![d.clone()]));
+        to.apply_routes(&b, &u, None, later).unwrap();
+        assert!(!to.heard[&b].peers.contains_key(&d));
+        // A new link, or twelve updates, start over.
+        assert!(from.routes_for(&a, LinkTarget::Ble(1), later).reset);
+        let resets = (0..24).filter(|_| from.routes_for(&a, LinkTarget::Ble(1), later).reset).count();
+        assert_eq!(resets, 2);
+        // Lists go with their neighbour.
+        to.peers.remove(&b);
+        to.prune(later, Duration::from_secs(15));
+        assert!(to.heard.is_empty());
+    }
+
+    #[test]
+    fn a_neighbour_cannot_make_its_list_grow() {
+        let (a, b) = (pid('a'), pid('b'));
+        let now = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        beating(&mut t, &b, 2, now);
+        for (i, ids) in crowd(300).chunks(50).enumerate() {
+            let changed = ids.iter().map(|id| ap(id, &"x".repeat(5000), 1)).collect();
+            let u = RoutesUpdate { seq: i as u32, reset: i == 0, changed, gone: Vec::new() };
+            t.apply_routes(&b, &u, None, now).unwrap();
+        }
+        let kept = &t.heard[&b].peers;
+        assert_eq!(kept.len(), MAX_ANNOUNCED);
+        assert!(kept.values().all(|p| p.name.len() <= MAX_NAME_CHARS * 4));
+    }
+
     #[test]
     fn rtt_and_counts() {
         let (a, b, c) = (pid('a'), pid('b'), pid('c'));
@@ -2447,6 +2826,21 @@ mod tests {
         let new: Vec<AnnouncedPeer> = rmp_serde::from_slice(&rmp_serde::to_vec(&t.announce_for(&c)).unwrap()).unwrap();
         assert_eq!(new.iter().find(|p| p.id == e).unwrap().parent, d);
         assert!(new.iter().filter(|p| p.hops == 1).all(|p| p.parent.is_empty()));
+    }
+
+    #[test]
+    fn the_repeat_memory_stays_the_same_size() {
+        let id = |n: u32| {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&n.to_be_bytes());
+            b
+        };
+        let mut s = SeenCache::default();
+        for n in 0..10_000 {
+            assert!(s.insert(id(n)), "a new message");
+            assert!(!s.insert(id(n)), "its repeat");
+        }
+        assert_eq!((s.0.len(), s.0.cap().get()), (SEEN_CAPACITY, SEEN_CAPACITY));
     }
 
     #[test]
