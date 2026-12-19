@@ -739,7 +739,17 @@ pub fn clean_name(name: &str) -> String {
 // Duplicate suppression
 // ---------------------------------------------------------------------------
 
-pub struct SeenCache(LruCache<[u8; 16], ()>);
+/// Each id with the most hops left that a copy of it came with.
+pub struct SeenCache(LruCache<[u8; 16], u8>);
+
+/// What another copy of a flood is worth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visit {
+    New,
+    /// Known already, but this copy can travel further than the ones before it.
+    Further,
+    Repeat,
+}
 
 impl Default for SeenCache {
     fn default() -> Self {
@@ -748,9 +758,24 @@ impl Default for SeenCache {
 }
 
 impl SeenCache {
-    /// Returns true when `id` had not been seen before.
+    /// Returns true when `id` had not been seen before. Every later copy is a repeat.
     pub fn insert(&mut self, id: [u8; 16]) -> bool {
-        self.0.put(id, ()).is_none()
+        self.0.put(id, u8::MAX).is_none()
+    }
+
+    /// Notes a copy of `id` with `ttl` hops left.
+    pub fn visit(&mut self, id: [u8; 16], ttl: u8) -> Visit {
+        match self.0.get_mut(&id) {
+            None => {
+                self.0.put(id, ttl);
+                Visit::New
+            }
+            Some(best) if *best < ttl => {
+                *best = ttl;
+                Visit::Further
+            }
+            Some(_) => Visit::Repeat,
+        }
     }
 }
 
@@ -2852,6 +2877,17 @@ mod tests {
         assert!(s.insert([1; 16]));
         assert!(!s.insert([1; 16]));
         assert!(s.insert([2; 16]));
+    }
+
+    #[test]
+    fn a_copy_with_more_hops_left_is_not_a_repeat() {
+        let mut s = SeenCache::default();
+        let visits: Vec<Visit> = [2, 2, 1, 4, 3, 5, 5].iter().map(|&ttl| s.visit([1; 16], ttl)).collect();
+        use Visit::*;
+        assert_eq!(visits, [New, Repeat, Repeat, Further, Repeat, Further, Repeat]);
+        // Our own messages and refused ones stay repeats, however far a copy could go.
+        assert!(s.insert([2; 16]) && !s.insert([1; 16]));
+        assert_eq!((s.visit([1; 16], 5), s.visit([2; 16], 5)), (Repeat, Repeat));
     }
 
     #[test]

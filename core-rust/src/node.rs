@@ -28,7 +28,7 @@ use crate::{
         BatchedChat, Body,
         BroadcastMsg, CallSignal, ClipPart, DeviceMeta, DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope,
         GroupMsg, Hello, MailInner, MailItem, MailOp, PeerStatus, RelayCall,
-        RelayedVoice, RoutesUpdate, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
+        RelayedVoice, RoutesUpdate, RoutingTable, SecurePayload, SeenCache, Visit, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
         RELAY_HEADER, RELAY_MAGIC,
     },
     storage::{Arrival, CarriedRow, Deposit, MessageStore, OutboxItem},
@@ -2239,6 +2239,11 @@ impl Inner {
         self.seen.lock().map(|mut s| s.insert(key)).unwrap_or(false)
     }
 
+    fn visit(&self, id: &[u8], ttl: u8) -> Visit {
+        let Ok(key) = <[u8; 16]>::try_from(id) else { return Visit::Repeat };
+        self.seen.lock().map(|mut s| s.visit(key, ttl)).unwrap_or(Visit::Repeat)
+    }
+
     fn originate(&self, dst: Option<String>, body: Body) {
         let env = self.new_envelope(dst, DEFAULT_TTL, body);
         self.mark_seen(&env.id);
@@ -2383,7 +2388,13 @@ impl Inner {
         if let (Some(radio), Ok(mut l)) = (radio, self.lora.lock()) {
             l.held.retain(|h| h.radio != radio || h.id != env.id);
         }
-        if !self.mark_seen(&env.id) || env.src == self.id || !valid_peer_id(&env.src) {
+        // Only floods take every way there is; the rest follow one route.
+        let visit = self.visit(&env.id, if env.dst.is_none() { env.ttl } else { u8::MAX });
+        if visit == Visit::Repeat || env.src == self.id || !valid_peer_id(&env.src) {
+            return;
+        }
+        if visit == Visit::Further {
+            self.forward_further(env, from, radio);
             return;
         }
         let now = self.now_ms();
@@ -2393,23 +2404,20 @@ impl Inner {
         if let Body::Broadcast(b) = &env.body {
             // Only correctly signed broadcasts are delivered or relayed; replays under a new
             // envelope id are dropped by message id; floods are capped per source.
-            if env.dst.is_some()
-                || !verify_broadcast(&env.src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts)
-            {
-                return;
-            }
-            if let Ok(u) = Uuid::parse_str(&b.message_id) {
-                if !self.mark_seen(u.as_bytes()) {
-                    return;
-                }
-            }
-            if !self.guard.is_trusted(&env.src) && !self.guard.allow_broadcast(&key, now) {
+            let refused = env.dst.is_some()
+                || !signed_by(&env.src, b)
+                || Uuid::parse_str(&b.message_id).is_ok_and(|u| !self.mark_seen(u.as_bytes()))
+                || (!self.guard.is_trusted(&env.src) && !self.guard.allow_broadcast(&key, now));
+            if refused {
+                // A copy with more hops left doesn't get past this either.
+                self.mark_seen(&env.id);
                 return;
             }
         }
         // Group messages are floods too: relayed by everyone (on 0.7.0+), read only by members.
         if let Body::Group(_) = &env.body {
             if env.dst.is_some() || !self.guard.allow_group(&key, &env.src, now) {
+                self.mark_seen(&env.id);
                 return;
             }
         }
@@ -2438,6 +2446,25 @@ impl Inner {
                 self.forward(env, from, radio);
             }
         }
+    }
+
+    /// Passes on a flood this device has had already, from a copy that can travel further. The
+    /// first copy to come may have made a detour, and would run out of hops before the far end.
+    fn forward_further(&self, env: Envelope, from: Option<String>, radio: Option<u32>) {
+        let real = env.dst.is_none()
+            && match &env.body {
+                Body::Broadcast(b) => signed_by(&env.src, b),
+                Body::Group(_) => true,
+                _ => false,
+            };
+        if !real {
+            return;
+        }
+        // It takes the place of the earlier copy that still waits for its turn on LoRa.
+        if let Ok(mut l) = self.lora.lock() {
+            l.held.retain(|h| h.id != env.id);
+        }
+        self.forward(env, from, radio);
     }
 
     fn forward(&self, mut env: Envelope, from: Option<String>, from_radio: Option<u32>) {
@@ -5301,6 +5328,11 @@ enum GroupOutcome {
     Rubbish,
 }
 
+/// Whether `src` really signed this broadcast.
+fn signed_by(src: &str, b: &BroadcastMsg) -> bool {
+    verify_broadcast(src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts)
+}
+
 /// The id a broadcast or group message is carried under, the same on every device.
 fn carry_id(env: &Envelope) -> Option<carry::Id> {
     match &env.body {
@@ -6084,6 +6116,65 @@ mod tests {
         let (id, item) = brought(&who, "unasked", now);
         i.on_carry(carrier, CarryOp::Items { items: vec![item] });
         assert!(!shown("unasked") && i.store.carry_unknown(&[id]).len() == 1);
+    }
+
+    /// `who`'s broadcast as it comes over a link, with `ttl` hops left.
+    fn flood(who: &Identity, text: &str, ttl: u8) -> Envelope {
+        let (_, item) = brought(who, text, now_epoch());
+        let body = rmp_serde::from_slice(&item.body).unwrap();
+        Envelope { id: random_bytes::<16>().to_vec(), src: who.peer_id.clone(), dst: None, ttl, hops: 0, body }
+    }
+
+    #[test]
+    fn a_detour_that_comes_first_does_not_stop_a_message() {
+        // A line: the sender's side, then A, B and C.
+        let (a, b, c) = (node("DetourA"), node("DetourB"), node("DetourC"));
+        b.register_external_peer("127.0.0.1", a.port()).unwrap();
+        c.register_external_peer("127.0.0.1", b.port()).unwrap();
+        let near = |x: &Node, y: &Node| x.inner.routes.lock().unwrap().direct_link(y.peer_id()).is_some();
+        until("they meet", || near(&a, &b) && near(&b, &a) && near(&b, &c) && near(&c, &b));
+        let (who, relay) = (Identity::generate().unwrap(), Identity::generate().unwrap().peer_id);
+        let shown = |n: &Node| n.history(None, 50).iter().filter(|m| m.sender_id == who.peer_id).count();
+        let sent = |n: &Node| n.traffic().0;
+
+        // The copy that made a detour can go no further than B.
+        let late = flood(&who, "Fire", 2);
+        a.inner.handle_envelope(late.clone(), Some(relay.clone()));
+        until("B has it", || shown(&b) == 1);
+        assert_eq!((sent(&a), sent(&b)), (1, 0));
+        // The direct one goes on to C, and nobody sees the message twice.
+        a.inner.handle_envelope(Envelope { ttl: 5, ..late.clone() }, Some(relay.clone()));
+        until("B passes it on", || sent(&b) == 1);
+        until("C has it", || shown(&c) == 1);
+        // More copies change nothing, also when they claim more hops than there are.
+        for ttl in [1, 4, 5, 200] {
+            a.inner.handle_envelope(Envelope { ttl, ..late.clone() }, Some(relay.clone()));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!((sent(&a), sent(&b), sent(&c)), (2, 1, 0));
+        assert_eq!((shown(&a), shown(&b), shown(&c)), (1, 1, 1));
+
+        // What was refused stays refused: a replay under a new id, and one over the sender's limit.
+        let replay = Envelope { id: vec![7; 16], ..late };
+        let noisy = Identity::generate().unwrap();
+        for _ in 0..10 {
+            a.inner.handle_envelope(flood(&noisy, "Noise", 1), Some(relay.clone()));
+        }
+        let over = flood(&noisy, "Too many", 5);
+        for env in [replay, over] {
+            for ttl in [1, 3, 5] {
+                a.inner.handle_envelope(Envelope { ttl, ..env.clone() }, Some(relay.clone()));
+            }
+        }
+        // Nor can a copy change the words.
+        let mut changed = flood(&who, "Water", 2);
+        a.inner.handle_envelope(changed.clone(), Some(relay.clone()));
+        assert_eq!(sent(&a), 3);
+        if let Body::Broadcast(m) = &mut changed.body {
+            m.text = "Wine".into();
+        }
+        a.inner.handle_envelope(Envelope { ttl: 5, ..changed }, Some(relay));
+        assert_eq!(sent(&a), 3);
     }
 
     #[test]
