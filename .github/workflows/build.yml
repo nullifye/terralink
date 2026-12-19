@@ -46,8 +46,10 @@ jobs:
           key: core-${{ matrix.os }}
       - name: cargo test
         working-directory: core-rust
-        run: cargo test
+        # All suites, also after one fails, so one run shows everything that is wrong.
+        run: cargo test --no-fail-fast
       - name: cargo test (Quick Share)
+        if: ${{ !cancelled() }}
         working-directory: quickshare
         run: cargo test --locked --features mdns
 

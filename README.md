@@ -643,7 +643,7 @@ From 1.2.0 devices share that work out. Nothing on screen changes.
   them must have said recently that they are connected to each other. Two other devices still send that neighbour a
   second and third copy, in case a link has just failed. When anything is unclear, the message goes to everyone, as before.
 - **Detours don't cut a message short.** If the first copy made a detour and a later one can still travel further, the device
-  passes that one on too, without showing the message again.
+  passes that one on too, without showing the message again. It skips neighbours that got the better copy already.
 - **Smaller routing updates.** Devices on 1.2.0 tell each other only what changed, and ask for the whole list when they
   missed something. The whole list still goes out every 12th beat. Older devices get it every time.
 - **LoRa.** When several devices on one Wi-Fi have radios on the same LoRa mesh, one of them sends a broadcast over it.
@@ -656,8 +656,7 @@ From 1.2.0 devices share that work out. Nothing on screen changes.
 | Routing updates per beat, whole room, once settled | about 545 KB | about 97 KB |
 
 The full saving needs most devices on 1.2.0. With more than 64 devices in one place some can't be listed in an update, so
-more copies are sent. When some connections are much slower than others it is about 70 copies. The numbers come from
-`core-rust/tests/crowd.rs`; real radio interference hasn't been measured.
+more copies are sent. The numbers come from `core-rust/tests/crowd.rs`; real radio interference hasn't been measured.
 
 ## Carried messages (from 1.2.0)
 

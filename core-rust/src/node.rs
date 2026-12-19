@@ -2248,15 +2248,16 @@ impl Inner {
         let env = self.new_envelope(dst, DEFAULT_TTL, body);
         self.mark_seen(&env.id);
         self.keep_flood(&env);
-        self.dispatch(&env, None, None);
+        self.dispatch(&env, None, None, false);
     }
 
     /// Sends an envelope towards its destination, or floods it. Floods go out once per LoRa
     /// radio (one broadcast reaches every TerraLink node on it), never back onto the radio
     /// they came in on, and unicasts without a route don't flood onto LoRa at all. A flood passed
     /// on for neighbour `exclude` skips those who should have it from there already, and waits
-    /// its turn for LoRa when other devices put it on the same mesh.
-    fn dispatch(&self, env: &Envelope, exclude: Option<&str>, from_radio: Option<u32>) {
+    /// its turn for LoRa when other devices put it on the same mesh. With `again`, they all had it
+    /// before: whoever `exclude` sends it to itself needs no backup from here.
+    fn dispatch(&self, env: &Envelope, exclude: Option<&str>, from_radio: Option<u32>, again: bool) {
         let Some(frame) = transport::encode_wire(&Wire::Env(env.clone())) else { return };
         let prio = match &env.body {
             Body::Broadcast(_) | Body::Group(_) => Priority::Mid,
@@ -2281,7 +2282,9 @@ impl Inner {
                             }
                             l.radio().is_some()
                                 || ((!group || r.app_of(id).is_some_and(understands_groups))
-                                    && !exclude.is_some_and(|from| r.flood_covered(&env.id, from, id, now)))
+                                    && !exclude.is_some_and(|from| {
+                                        if again { r.sends_itself(from, id, now) } else { r.flood_covered(&env.id, from, id, now) }
+                                    }))
                         })
                         .map(|(_, l)| l)
                         .collect()
@@ -2431,7 +2434,7 @@ impl Inner {
             }
             Some(_) => {
                 if self.guard.allow_relay(&key, now) {
-                    self.forward(env, from, radio);
+                    self.forward(env, from, radio, false);
                 }
             }
             None => {
@@ -2443,7 +2446,7 @@ impl Inner {
                     }
                     self.keep_flood(&env);
                 }
-                self.forward(env, from, radio);
+                self.forward(env, from, radio, false);
             }
         }
     }
@@ -2464,16 +2467,16 @@ impl Inner {
         if let Ok(mut l) = self.lora.lock() {
             l.held.retain(|h| h.id != env.id);
         }
-        self.forward(env, from, radio);
+        self.forward(env, from, radio, true);
     }
 
-    fn forward(&self, mut env: Envelope, from: Option<String>, from_radio: Option<u32>) {
+    fn forward(&self, mut env: Envelope, from: Option<String>, from_radio: Option<u32>, again: bool) {
         if env.ttl <= 1 {
             return;
         }
         env.ttl -= 1;
         env.hops = env.hops.saturating_add(1);
-        self.dispatch(&env, from.as_deref(), from_radio);
+        self.dispatch(&env, from.as_deref(), from_radio, again);
     }
 
     fn deliver(self: &Arc<Self>, env: Envelope, arr: &Arrival) {
@@ -6175,6 +6178,22 @@ mod tests {
         }
         a.inner.handle_envelope(Envelope { ttl: 5, ..changed }, Some(relay));
         assert_eq!(sent(&a), 3);
+    }
+
+    #[test]
+    fn a_better_copy_is_not_sent_to_those_who_got_it_too() {
+        // Three devices in one room. R brings a copy that made a detour, then a direct one.
+        let (a, b, r) = (node("RoomA"), node("RoomB"), node("RoomR"));
+        b.register_external_peer("127.0.0.1", a.port()).unwrap();
+        r.register_external_peer("127.0.0.1", a.port()).unwrap();
+        r.register_external_peer("127.0.0.1", b.port()).unwrap();
+        let knows = || a.inner.routes.lock().unwrap().sends_itself(r.peer_id(), b.peer_id(), Instant::now());
+        until("A knows that R and B are connected", knows);
+        let late = flood(&Identity::generate().unwrap(), "Fire", 2);
+        a.inner.handle_envelope(late.clone(), Some(r.peer_id().into()));
+        assert_eq!(a.traffic().0, 1, "with nobody else to back it up, A sends it to B");
+        a.inner.handle_envelope(Envelope { ttl: 5, ..late }, Some(r.peer_id().into()));
+        assert_eq!(a.traffic().0, 1, "B has the direct one from R");
     }
 
     #[test]

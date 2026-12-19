@@ -1864,10 +1864,7 @@ impl RoutingTable {
     /// reach each other directly, so `from` already sent it there, and `BACKUPS` other devices
     /// that both of them reach are picked (by hash) to send it once more. Anything unclear: no.
     pub fn flood_covered(&self, msg: &[u8], from: &str, to: &str, now: Instant) -> bool {
-        let (Some(f), Some(t)) = (self.fresh_list(from, now), self.fresh_list(to, now)) else { return false };
-        if !f.direct(to) || !t.direct(from) {
-            return false;
-        }
+        let Some((f, t)) = self.linked(from, to, now) else { return false };
         let turn = |id: &str| fnv(&[msg, id.as_bytes(), to.as_bytes()]);
         let mine = turn(&self.local_id);
         f.peers
@@ -1876,6 +1873,18 @@ impl RoutingTable {
             .take(BACKUPS)
             .count()
             == BACKUPS
+    }
+
+    /// Whether neighbour `from` sends its floods to neighbour `to` itself: both say they reach each
+    /// other directly. Anything unclear: no.
+    pub fn sends_itself(&self, from: &str, to: &str, now: Instant) -> bool {
+        self.linked(from, to, now).is_some()
+    }
+
+    /// What two neighbours announced, when both say they reach each other directly.
+    fn linked(&self, a: &str, b: &str, now: Instant) -> Option<(&HeardList, &HeardList)> {
+        let (x, y) = (self.fresh_list(a, now)?, self.fresh_list(b, now)?);
+        (x.direct(b) && y.direct(a)).then_some((x, y))
     }
 
     /// Our turn to put flood `msg` on `radio`'s LoRa mesh: 0 = now. The sender goes first when it
@@ -2643,24 +2652,28 @@ mod tests {
         // The target doesn't list the sender: the sender's word alone isn't enough.
         let mut t = room();
         t.apply_announce(&ids[1], &without(1, 0), None, now);
-        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now));
+        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now) && !t.sends_itself(&ids[0], &ids[1], now));
         // Nor is the target's.
         let mut t = room();
         t.apply_announce(&ids[0], &without(0, 1), None, now);
-        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now));
+        assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now) && !t.sends_itself(&ids[0], &ids[1], now));
         // Two hops apart, or over LoRa: not direct.
         for p in [ap(&ids[1], "P", 2), AnnouncedPeer { slow: true, ..ap(&ids[1], "P", 1) }] {
             let mut t = room();
             let mut list = without(0, 1);
             list.push(p);
             t.apply_announce(&ids[0], &list, None, now);
-            assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now));
+            assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now) && !t.sends_itself(&ids[0], &ids[1], now));
         }
         // Lists older than two beats don't count; an unknown sender never does.
         let t = room();
         assert!(t.flood_covered(&msg, &ids[0], &ids[1], now + Duration::from_secs(10)));
         assert!(!t.flood_covered(&msg, &ids[0], &ids[1], now + Duration::from_secs(12)));
         assert!(!t.flood_covered(&msg, &pid('f'), &ids[1], now));
+        // A better copy of something everyone had needs no backups: in a room nobody sends it again.
+        for r in 2..ids.len() {
+            assert!(in_room(&ids, r, now).sends_itself(&ids[0], &ids[1], now), "device {r}");
+        }
     }
 
     #[test]
