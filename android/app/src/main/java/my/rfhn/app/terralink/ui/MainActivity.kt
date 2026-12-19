@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.AlertCenter
 import my.rfhn.app.terralink.core.BackgroundHealth
 import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
@@ -39,6 +41,7 @@ sealed interface Screen {
     data class Chat(val channel: Channel) : Screen
     data object Settings : Screen
     data object QuickShare : Screen
+    data object Sos : Screen
     data object Diagnostics : Screen
     /** What is ready and what's missing; `back` is where Done goes. */
     data class SetupCheck(val back: Screen) : Screen
@@ -80,7 +83,12 @@ class MainActivity : ComponentActivity() {
                         if (inCall) Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
                         else Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp)
                     )
-                    if (onboarded && !inCall && screen != Screen.QuickShare) {
+                    val alerts by AlertCenter.alerts.collectAsStateWithLifecycle()
+                    alerts.firstOrNull()?.let { a ->
+                        if (inCall) AlertBanner(a, Modifier.align(Alignment.TopCenter))
+                        else AlertScreen(a, more = alerts.size - 1) { screen = Screen.Chat(Channel.Peer(a.peerId)) }
+                    }
+                    if (onboarded && !inCall && alerts.isEmpty() && screen != Screen.QuickShare) {
                         QuickShareBanner(Modifier.align(Alignment.TopCenter)) { screen = Screen.QuickShare }
                     }
                 }
@@ -110,8 +118,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         NodeRepository.uiVisible = false
+        AlertCenter.uiHidden()
         QuickShareModel.setAppVisible(false)
         super.onStop()
+    }
+
+    /** Any volume key quiets a sounding alert, as it does a ringing phone. */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val volume = keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP
+        return (volume && AlertCenter.hush()) || super.onKeyDown(keyCode, event)
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -175,7 +190,12 @@ class MainActivity : ComponentActivity() {
                 onOpen = { screen = Screen.Chat(it) },
                 onSettings = { screen = Screen.Settings },
                 onQuickShare = { screen = Screen.QuickShare },
+                onSos = { screen = Screen.Sos },
             )
+            Screen.Sos -> {
+                BackHandler { screen = Screen.Radar }
+                SosScreen(onBack = { screen = Screen.Radar })
+            }
             // Has steps of its own to go back through.
             Screen.QuickShare -> QuickShareScreen(onBack = { screen = Screen.Radar })
             is Screen.Chat -> {

@@ -14,8 +14,10 @@ import androidx.core.app.Person
 import my.rfhn.app.terralink.R
 import my.rfhn.app.terralink.core.messagePreview
 import my.rfhn.app.terralink.ui.MainActivity
+import uniffi.terralink_core.AlertKind
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.ChatMessage
+import uniffi.terralink_core.LoudAlert
 
 object Notifications {
     const val CH_RADIO = "radio"
@@ -33,6 +35,10 @@ object Notifications {
     private const val ID_RADIO_OFF = 3
     const val ID_SHARE = 4
     private const val ID_SHARE_REQUEST = 5
+    /** Silent itself: AlertCenter makes the sound, which a channel can't at full volume. */
+    private const val CH_ALERTS = "alerts"
+    /** With an alarm sound, for when Android keeps the app from making one. */
+    private const val CH_ALERTS_SOUND = "alerts_sound"
     private const val CH_SHARE = "share"
     private const val CH_SHARE_REQUEST = "share_request"
     const val EXTRA_SHARE = "quick_share"
@@ -79,6 +85,22 @@ object Notifications {
                     vibrationPattern = VIBRATE_EMERGENCY
                     enableLights(true)
                     lightColor = Color.RED
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                },
+                NotificationChannel(CH_ALERTS, "Ring and SOS", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "When someone you trust rings this phone or needs help"
+                    setSound(null, null)
+                    enableLights(true)
+                    lightColor = Color.RED
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                },
+                NotificationChannel(CH_ALERTS_SOUND, "Ring and SOS (backup sound)", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Used when Android doesn't let TerraLink sound at full volume itself"
+                    setSound(
+                        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                        AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build(),
+                    )
                     lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 },
                 NotificationChannel(CH_SHARE, "Quick Share", NotificationManager.IMPORTANCE_LOW).apply {
@@ -168,6 +190,44 @@ object Notifications {
 
     fun cancelIncomingCall(ctx: Context) {
         ctx.getSystemService(NotificationManager::class.java).cancel(ID_INCOMING_CALL)
+    }
+
+    private fun alertId(a: LoudAlert) = 100_000 + ((a.peerId.hashCode() * 31 + a.id.toInt()) and 0xffff)
+
+    /** Opens the alert over the lock screen. Quiet ones (loud alerts are off) look like a message. */
+    fun showAlert(ctx: Context, a: LoudAlert, ownSound: Boolean) {
+        val sos = a.kind == AlertKind.SOS
+        val open = openApp(ctx, alertId(a))
+        val stop = PendingIntent.getService(
+            ctx, alertId(a),
+            Intent(ctx, TerraLinkService::class.java).setAction(TerraLinkService.ACTION_SILENCE)
+                .putExtra(TerraLinkService.EXTRA_PEER, a.peerId).putExtra(TerraLinkService.EXTRA_ALERT, a.id.toInt()),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val channel = when {
+            !a.loud -> if (sos) CH_EMERGENCY else CH_MESSAGES
+            ownSound -> CH_ALERTS_SOUND
+            else -> CH_ALERTS
+        }
+        val n = NotificationCompat.Builder(ctx, channel)
+            .setSmallIcon(R.drawable.ic_stat_radio)
+            .setContentTitle(if (sos) "SOS from ${a.name}" else "${a.name} is ringing this device")
+            .setContentText(if (sos) "They need help. Tap to see where they are." else "Tap to stop the sound.")
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+            .addAction(0, if (sos) "Silence" else "Stop", stop)
+            .apply { if (a.loud) setFullScreenIntent(open, true) }
+            .build()
+        if (ownSound && a.loud) n.flags = n.flags or Notification.FLAG_INSISTENT
+        post(ctx, alertId(a), n)
+    }
+
+    fun cancelAlert(ctx: Context, a: LoudAlert) {
+        ctx.getSystemService(NotificationManager::class.java).cancel(alertId(a))
     }
 
     /** `groupName` is set for a group message: the group is the title and the sender leads the text. */

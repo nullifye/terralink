@@ -63,6 +63,21 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: m.messageId, content: content, trigger: nil))
     }
 
+    func showAlert(_ a: LoudAlert) {
+        let content = UNMutableNotificationContent()
+        content.title = a.kind == .sos ? "SOS from \(a.name)" : "\(a.name) is ringing this device"
+        content.body = a.kind == .sos ? "They need help. Click to see where they are." : "So that you or this device can be found."
+        content.sound = .default
+        content.userInfo = [ID.channelKey: a.peerId]
+        center.add(UNNotificationRequest(identifier: Self.alertId(a), content: content, trigger: nil))
+    }
+
+    func clearAlert(_ a: LoudAlert) {
+        center.removeDeliveredNotifications(withIdentifiers: [Self.alertId(a)])
+    }
+
+    private static func alertId(_ a: LoudAlert) -> String { "alert-\(a.peerId)-\(a.id)" }
+
     /// Shows the floating incoming-call panel (system notifications cannot have red/green buttons).
     /// For a group call `name` is "<group> · <host>".
     func showIncomingCall(from name: String, mode: CallMode, group: Bool) {

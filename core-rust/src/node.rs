@@ -7,6 +7,7 @@
 //!   code may call back into the core from inside a callback.
 
 use crate::{
+    alerts::{ActiveSos, AlertKind, AlertPerson, AlertState, Alerts, LoudAlert, Out, Reach, SOS_TTL},
     antispam::{AntiSpamGuard, Verdict},
     audio::{
         mix_into, AudioPipeline, VoiceEncoder, BLE_BITRATE, BLE_SLOW_BITRATE, FRAME_SAMPLES, MAX_OPUS_BYTES, MAX_STREAMS,
@@ -22,7 +23,8 @@ use crate::{
     discovery::{self, now_epoch},
     lora::{self, Priority, RadioEvent},
     mesh::{
-        clean_avatar, clean_meta, clean_name, understands_groups, understands_v8, valid_peer_id, BatchedChat, Body,
+        clean_avatar, clean_meta, clean_name, understands_groups, understands_v11, understands_v8, valid_peer_id, AlertOp,
+        BatchedChat, Body,
         BroadcastMsg, CallSignal, ClipPart, DeviceMeta, DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope,
         GroupMsg, Hello, MailInner, MailItem, MailOp, PeerStatus, RelayCall,
         RelayedVoice, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
@@ -33,7 +35,8 @@ use crate::{
     transport::{self, LinkEvent, LinkManager, LinkTarget, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, LocalIdentity,
     LinkDelegate, LinkKind, MailboxUsage, MessageInfo, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics,
-    PeerInfo, PingResult, PinnedSite, RadioDelegate, RadioStatus, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
+    PeerInfo, PingResult, PinnedSite, RadioDelegate, RadioStatus, SavedPeerRecord, SharedLocation, SoundMode, TerraLinkError,
+    VoiceInfo,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -169,6 +172,13 @@ const MAX_RECEIPTS: u32 = 64;
 const SETTING_MAILBOX: &str = "mailbox";
 /// This device's profile icon (see `PeerStatus::avatar`).
 const SETTING_AVATAR: &str = "avatar";
+/// "0" when trusted people can't make this device sound.
+const SETTING_LOUD_ALERTS: &str = "loud_alerts";
+/// This device's active SOS ("id;started;latitude;longitude;accuracy"), empty when there is none.
+const SETTING_SOS: &str = "sos";
+const SOS_TEXT: &str = "SOS, I need help";
+const SAFE_TEXT: &str = "I'm safe now";
+const COMING_TEXT: &str = "I'm on my way";
 /// A message waits this long for its recipient before it goes to other devices' mailboxes.
 const MAIL_AFTER_SECS: u64 = 60;
 /// Mail is kept this long, and a message held in a mailbox stays "held" this long.
@@ -425,6 +435,10 @@ pub struct Inner {
     pings: Mutex<HashMap<u64, (String, oneshot::Sender<PongReply>)>>,
     /// When waiting mail was last offered to each recipient.
     mail_offered: Mutex<HashMap<String, Instant>>,
+    /// Ring and SOS, both ways. Never locked while `routes` is.
+    alerts: Mutex<Alerts>,
+    alert_kick: Notify,
+    loud_alerts: AtomicBool,
 }
 
 /// Input from the platform's radio driver, handled in order on the runtime.
@@ -525,6 +539,16 @@ impl Node {
         let (blocked, trusted) = store.load_blocked_and_trusted_sets();
         let trusted_only = store.get_setting(SETTING_TRUSTED_ONLY).as_deref() == Some("1");
         let read_receipts = store.get_setting(SETTING_READ_RECEIPTS).as_deref() != Some("0");
+        let loud_alerts = store.get_setting(SETTING_LOUD_ALERTS).as_deref() != Some("0");
+        let mut alerts = Alerts::default();
+        if let Some((id, epoch, location)) = store.get_setting(SETTING_SOS).as_deref().and_then(parse_sos) {
+            // Still going on when TerraLink last stopped.
+            let age = Duration::from_secs(now_epoch().saturating_sub(epoch));
+            match Instant::now().checked_sub(age) {
+                Some(started) if age < SOS_TTL => alerts.start_sos(started, epoch, id, location),
+                _ => store.set_setting(SETTING_SOS, ""),
+            }
+        }
         let mailbox_on = store.get_setting(SETTING_MAILBOX).as_deref() != Some("0");
         let avatar = clean_avatar(store.get_setting(SETTING_AVATAR).and_then(|v| v.parse().ok()).unwrap_or(0));
         let guard = AntiSpamGuard::new(blocked, trusted, trusted_only);
@@ -598,6 +622,9 @@ impl Node {
             clips_in: Mutex::new(HashMap::new()),
             pings: Mutex::new(HashMap::new()),
             mail_offered: Mutex::new(HashMap::new()),
+            alerts: Mutex::new(alerts),
+            alert_kick: Notify::new(),
+            loud_alerts: AtomicBool::new(loud_alerts),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -624,6 +651,7 @@ impl Node {
                                 tokio::spawn(discovery::run(task_inner.clone()));
                             }
                             tokio::spawn(maintenance_loop(task_inner.clone()));
+                            tokio::spawn(alerts_loop(task_inner.clone()));
                             tokio::spawn(radio_loop(task_inner.clone(), radio_rx));
                         }
                         _ => eprintln!("[terralink] failed to register sockets with the runtime"),
@@ -975,6 +1003,7 @@ impl Node {
         inner.store.set_peer_blocked(peer_id, blocked, now_epoch())?;
         inner.guard.set_blocked(peer_id, blocked);
         if blocked {
+            inner.drop_alerts_from(peer_id);
             // In a group call this device hosts, only that member's leg ends.
             let leg = inner.call.lock().ok().and_then(|c| {
                 c.as_ref().and_then(|s| {
@@ -1007,6 +1036,10 @@ impl Node {
         let was_blocked = inner.guard.is_blocked(peer_id);
         inner.store.set_peer_trusted(peer_id, trusted, now_epoch())?;
         inner.guard.set_trusted(peer_id, trusted);
+        if !trusted {
+            inner.drop_alerts_from(peer_id);
+        }
+        inner.alert_kick.notify_one();
         if trusted && was_blocked {
             inner.reveal_peer(peer_id);
         }
@@ -1220,6 +1253,126 @@ impl Node {
         });
         rx.recv_timeout(SLOW_SESSION_TIMEOUT + PING_TIMEOUT + Duration::from_secs(5))
             .unwrap_or(Err(TerraLinkError::NetworkFailure))
+    }
+
+    /// Makes a trusted person's device sound. It rings only if they trust this device too, which
+    /// isn't told: nothing comes back then.
+    pub fn ring_peer(&self, peer_id: &str) -> Result<(), TerraLinkError> {
+        let inner = &self.inner;
+        if inner.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        if !inner.guard.is_trusted(peer_id) {
+            return Err(TerraLinkError::InvalidInput);
+        }
+        match inner.reach(peer_id) {
+            Reach::Away => return Err(TerraLinkError::PeerNotFound),
+            Reach::Old => return Err(TerraLinkError::PeerNeedsAlerts),
+            _ => {}
+        }
+        if let Ok(mut a) = inner.alerts.lock() {
+            a.ring(Instant::now(), now_epoch(), random_id(), peer_id);
+        }
+        inner.handler.on_ring_state(peer_id.to_string(), AlertState::Waiting);
+        inner.alert_kick.notify_one();
+        Ok(())
+    }
+
+    pub fn stop_ring(&self, peer_id: &str) {
+        let out = self.inner.alerts.lock().map(|mut a| a.stop_ring(Instant::now(), peer_id)).unwrap_or_default();
+        self.inner.carry_out(out);
+        self.inner.alert_kick.notify_one();
+    }
+
+    pub fn ring_state(&self, peer_id: &str) -> Option<AlertState> {
+        self.inner.alerts.lock().ok()?.ring_state(peer_id)
+    }
+
+    pub fn send_sos(&self, location: Option<SharedLocation>) -> Result<(), TerraLinkError> {
+        let inner = &self.inner;
+        if inner.is_stopped() {
+            return Err(TerraLinkError::NotRunning);
+        }
+        let people = inner.guard.trusted_peers();
+        if people.is_empty() {
+            return Err(TerraLinkError::NoTrustedPeers);
+        }
+        let location = location.filter(|l| crate::location::valid(l.latitude, l.longitude));
+        {
+            let mut a = inner.alerts.lock().map_err(|_| TerraLinkError::StorageFailure)?;
+            if a.sos().is_some() {
+                return Ok(()); // already going on
+            }
+            a.start_sos(Instant::now(), now_epoch(), random_id(), location);
+        }
+        inner.save_sos();
+        // The message is queued like any other, so it also reaches people who are away.
+        inner.tell(&people, SOS_TEXT, location);
+        inner.alert_kick.notify_one();
+        inner.handler.on_sos_changed();
+        Ok(())
+    }
+
+    pub fn set_sos_location(&self, location: SharedLocation) {
+        let inner = &self.inner;
+        if !crate::location::valid(location.latitude, location.longitude) {
+            return;
+        }
+        if inner.alerts.lock().map(|mut a| a.set_sos_location(location)).unwrap_or(false) {
+            inner.save_sos();
+            inner.tell(&inner.guard.trusted_peers(), "My location", Some(location));
+            inner.alert_kick.notify_one();
+            inner.handler.on_sos_changed();
+        }
+    }
+
+    pub fn end_sos(&self) {
+        let inner = &self.inner;
+        if inner.alerts.lock().map(|mut a| a.end_sos(Instant::now())).unwrap_or(false) {
+            inner.save_sos();
+            inner.tell(&inner.guard.trusted_peers(), SAFE_TEXT, None);
+            inner.alert_kick.notify_one();
+            inner.handler.on_sos_changed();
+        }
+    }
+
+    pub fn active_sos(&self) -> Option<ActiveSos> {
+        let inner = &self.inner;
+        let ((_, started_epoch, location), states) = {
+            let a = inner.alerts.lock().ok()?;
+            (a.sos()?, a.sos_people())
+        };
+        let mut people: Vec<AlertPerson> = states
+            .into_iter()
+            .map(|(peer_id, state)| AlertPerson { name: inner.peer_name(&peer_id), peer_id, state })
+            .collect();
+        people.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.peer_id.cmp(&b.peer_id)));
+        Some(ActiveSos { started_epoch, location, people })
+    }
+
+    pub fn active_alerts(&self) -> Vec<LoudAlert> {
+        let mut v = self.inner.alerts.lock().map(|a| a.active_incoming()).unwrap_or_default();
+        for a in &mut v {
+            a.name = self.inner.peer_name(&a.peer_id);
+        }
+        v
+    }
+
+    pub fn answer_alert(&self, peer_id: &str, id: u32, state: AlertState) {
+        let out = self.inner.alerts.lock().map(|mut a| a.report(peer_id, id, state)).unwrap_or_default();
+        if state == AlertState::OnMyWay && !out.is_empty() {
+            let _ = self.inner.send_direct(peer_id, COMING_TEXT);
+        }
+        self.inner.carry_out(out);
+    }
+
+    pub fn set_loud_alerts(&self, enabled: bool) {
+        self.inner.loud_alerts.store(enabled, Ordering::Relaxed);
+        self.inner.store.set_setting(SETTING_LOUD_ALERTS, if enabled { "1" } else { "0" });
+    }
+
+    pub fn loud_alerts(&self) -> bool {
+        self.inner.loud_alerts.load(Ordering::Relaxed)
     }
 
     pub fn message_info(&self, message_id: &str) -> Option<MessageInfo> {
@@ -2478,6 +2631,7 @@ impl Inner {
                     self.spawn_secure(src, SecurePayload::Pong { nonce, hops });
                 }
             }
+            SecurePayload::Alert(op) => self.on_alert_op(&src, op),
             SecurePayload::Pong { nonce, hops: there } => {
                 let waiting = self.pings.lock().ok().and_then(|mut p| p.remove(&nonce));
                 if let Some((peer, tx)) = waiting {
@@ -3333,6 +3487,91 @@ impl Inner {
             }
             None => PingResult { rtt_ms: None, hops_there: 0, hops_back: 0, route: String::new(), signal: None },
         })
+    }
+
+    // ---------------------------------------------------------------------
+    // Ring and SOS (1.1.0)
+    // ---------------------------------------------------------------------
+
+    fn reach(&self, peer: &str) -> Reach {
+        let Ok(r) = self.routes.lock() else { return Reach::Away };
+        match r.app_of(peer) {
+            None => Reach::Away,
+            Some(app) if !understands_v11(app) => Reach::Old,
+            Some(_) if r.is_slow(peer) => Reach::Slow,
+            Some(_) => Reach::Good,
+        }
+    }
+
+    /// Only a trusted person's alerts count. Anyone else gets no reply, so they can't find out.
+    fn on_alert_op(self: &Arc<Self>, src: &str, op: AlertOp) {
+        if !self.guard.is_trusted(src) || self.guard.is_blocked(src) {
+            return;
+        }
+        let now = Instant::now();
+        let out = {
+            let Ok(mut a) = self.alerts.lock() else { return };
+            match op {
+                AlertOp::Start { id, kind, epoch, location } => {
+                    let location = location
+                        .filter(|(lat, lon, _)| crate::location::valid(*lat, *lon))
+                        .map(|(latitude, longitude, accuracy_m)| SharedLocation { latitude, longitude, accuracy_m });
+                    a.on_start(now, src, (id, kind, epoch.min(now_epoch()), location), self.loud_alerts.load(Ordering::Relaxed))
+                }
+                AlertOp::State { id, state } => a.on_state(now, src, id, state),
+                AlertOp::Stop { id } => a.on_stop(src, id),
+            }
+        };
+        self.carry_out(out);
+        self.alert_kick.notify_one();
+    }
+
+    fn drop_alerts_from(self: &Arc<Self>, peer: &str) {
+        let out = self.alerts.lock().map(|mut a| a.end_from(peer)).unwrap_or_default();
+        self.carry_out(out);
+    }
+
+    fn carry_out(self: &Arc<Self>, out: Vec<Out>) {
+        let mut sos = false;
+        for o in out {
+            match o {
+                Out::Send(peer, op) => self.spawn_secure(peer, SecurePayload::Alert(op)),
+                Out::Incoming(mut alert) => {
+                    alert.name = self.peer_name(&alert.peer_id);
+                    self.handler.on_alert(alert);
+                }
+                Out::State(peer, AlertKind::Ring, state) => self.handler.on_ring_state(peer, state),
+                Out::State(_, AlertKind::Sos, _) => sos = true,
+                Out::SosOver => {
+                    self.save_sos();
+                    sos = true;
+                }
+            }
+        }
+        if sos {
+            self.handler.on_sos_changed();
+        }
+    }
+
+    /// A direct message to each of them.
+    fn tell(self: &Arc<Self>, people: &[String], text: &str, location: Option<SharedLocation>) {
+        let text = location
+            .and_then(|l| {
+                crate::with_location(text.into(), l.latitude, l.longitude, l.accuracy_m.map(f64::from)).ok()
+            })
+            .unwrap_or_else(|| text.into());
+        for p in people {
+            let _ = self.send_direct(p, &text);
+        }
+    }
+
+    fn save_sos(&self) {
+        let sos = self.alerts.lock().ok().and_then(|a| a.sos());
+        let value = sos.map_or(String::new(), |(id, epoch, l)| {
+            let at = l.map(|l| format!("{};{};{}", l.latitude, l.longitude, l.accuracy_m.map_or(String::new(), |a| a.to_string())));
+            format!("{id};{epoch};{}", at.unwrap_or_default())
+        });
+        self.store.set_setting(SETTING_SOS, &value);
     }
 
     // ---------------------------------------------------------------------
@@ -4784,6 +5023,44 @@ async fn radio_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<(u32, Rad
                 inner.lora_timers(now);
                 inner.links.radios.pump(now);
             }
+        }
+    }
+}
+
+fn random_id() -> u32 {
+    u32::from_le_bytes(random_bytes::<4>())
+}
+
+/// The value of `SETTING_SOS`: id, when it began, where.
+fn parse_sos(value: &str) -> Option<(u32, u64, Option<SharedLocation>)> {
+    let mut f = value.split(';');
+    let (id, epoch) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+    let mut location = || {
+        let (latitude, longitude) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+        crate::location::valid(latitude, longitude)
+            .then(|| SharedLocation { latitude, longitude, accuracy_m: f.next().and_then(|a| a.parse().ok()) })
+    };
+    let location = location();
+    Some((id, epoch, location))
+}
+
+/// Repeats and ends alerts. Sleeps while there are none.
+async fn alerts_loop(inner: Arc<Inner>) {
+    loop {
+        let trusted = inner.guard.trusted_peers();
+        let (out, pause) = match inner.alerts.lock() {
+            Ok(mut a) => (a.tick(Instant::now(), &trusted, &|p| inner.reach(p)), a.pause()),
+            Err(_) => return,
+        };
+        inner.carry_out(out);
+        match pause {
+            Some(d) => {
+                tokio::select! {
+                    _ = sleep(d) => {}
+                    _ = inner.alert_kick.notified() => {}
+                }
+            }
+            None => inner.alert_kick.notified().await,
         }
     }
 }

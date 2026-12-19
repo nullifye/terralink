@@ -27,6 +27,10 @@ pub fn status() -> SetupStatus {
     }
 }
 
+pub fn location_allowed() -> bool {
+    imp::consent("location")
+}
+
 #[cfg(not(windows))]
 mod imp {
     pub fn firewall() -> String {

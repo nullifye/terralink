@@ -191,9 +191,73 @@ namespace terralink_core {
     void set_avatar(u16 avatar);
     u16 get_avatar();
 
+    // ---- Loud alerts (1.1.0) ------------------------------------------------
+    // Ring: a trusted person's device sounds at full volume. Progress comes through on_ring_state.
+    [Throws=TerraLinkError]
+    void ring_peer(string peer_id);
+    void stop_ring(string peer_id);
+    AlertState? ring_state(string peer_id);
+    // SOS: every trusted person's device, plus a message to each. Progress: on_sos_changed.
+    [Throws=TerraLinkError]
+    void send_sos(SharedLocation? location);
+    void set_sos_location(SharedLocation location); // found later: follows in a second message
+    void end_sos(); // "I'm safe"
+    ActiveSos? active_sos();
+    // From others, newest first; and what this device did with one, or the person here answered.
+    sequence<LoudAlert> active_alerts();
+    void answer_alert(string peer_id, u32 id, AlertState state);
+    // Whether trusted people can make this device sound (on by default).
+    void set_loud_alerts(boolean enabled);
+    boolean get_loud_alerts();
+    string alert_state_label(AlertKind kind, AlertState state);
+    // One cycle of the alert's sound as a WAV file, to play in a loop.
+    bytes alert_sound(AlertKind kind);
+
     // ---- Quick Share (see the QuickShare interface below) -------------------
     // The mDNS service type to announce and look for.
     string quick_share_service_type();
+};
+
+enum AlertKind {
+    "Ring",
+    "Sos",
+};
+
+enum AlertState {
+    "Waiting",
+    "Sounding",
+    "OnScreen",     // shown without the loud sound
+    "TotalSilence", // Android mutes every app
+    "Silenced",
+    "OnMyWay",
+    "Finished",     // sounded for its whole time
+    "NoAnswer",
+    "MessageOnly",  // an older TerraLink
+    "Stopped",
+};
+
+dictionary LoudAlert {
+    u32 id;
+    string peer_id;
+    string name;
+    AlertKind kind;
+    boolean loud;     // false = show it as an ordinary notification
+    u32 sound_secs;
+    u64 started_epoch;
+    SharedLocation? location;
+    boolean active;   // false = over: stop the sound and take it off the screen
+};
+
+dictionary AlertPerson {
+    string peer_id;
+    string name;
+    AlertState state;
+};
+
+dictionary ActiveSos {
+    u64 started_epoch;
+    SharedLocation? location;
+    sequence<AlertPerson> people;
 };
 
 dictionary NodeConfig {
@@ -548,6 +612,8 @@ enum TerraLinkError {
     "GroupNotFound",
     "GroupFull",
     "PeerNeedsUpdate",
+    "PeerNeedsAlerts",
+    "NoTrustedPeers",
 };
 
 // Implemented by the platform's Bluetooth link driver. All methods must only
@@ -580,6 +646,9 @@ callback interface NodeEventHandler {
     void on_call_participants(sequence<string> participants);
     void on_group_updated(GroupInfo group);
     void on_group_removed(string group_id);
+    void on_alert(LoudAlert alert);
+    void on_ring_state(string peer_id, AlertState state);
+    void on_sos_changed();
 };
 
 // ---- Quick Share ------------------------------------------------------------

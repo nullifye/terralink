@@ -244,6 +244,7 @@ fun TrustCard(peerId: String, trusted: Boolean, blocked: Boolean) {
     }
     SectionFooter(
         if (blocked) "Blocked: their messages, broadcasts and calls don't reach you. You still relay their traffic for others."
-        else "Trusted peers skip spam limits and can reach you in Trusted Peers Only mode.",
+        else "Trusted peers skip spam limits, can reach you in Trusted Peers Only mode, and can make this device " +
+            "sound with Ring and SOS.",
     )
 }

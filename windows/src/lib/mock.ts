@@ -1,7 +1,7 @@
 // A stand-in for the Rust shell when the UI runs in a browser: sample peers, messages and calls,
 // enough to preview every screen. Not part of the Windows app's behaviour.
 
-import type { CallMode, GroupInfo, KnownPeer, LoraState, MailboxUsage, Message, PeerInfo, PeerStatus, PinnedSite, Release } from './types'
+import type { ActiveSos, AlertState, CallMode, GroupInfo, KnownPeer, LoraState, MailboxUsage, Message, PeerInfo, PeerStatus, PinnedSite, Release, ShownAlerts } from './types'
 import { EMERGENCY } from './types'
 
 type Handler = (payload: any) => void
@@ -478,6 +478,41 @@ export function invoke(cmd: string, a: any): unknown {
     case 'lora_forget':
       setLora({ phase: 'none', name: '', detail: '', pinNeeded: false })
       return null
+    case 'loud_alerts':
+      return true
+    case 'set_loud_alerts':
+      return a.enabled
+    case 'shown_alerts':
+      return shown
+    case 'answer_alert':
+      shown = a.action === 'hush' ? { ...shown, sounding: null } : { alerts: shown.alerts.slice(1), sounding: null }
+      emit('alerts', shown)
+      return null
+    case 'location_allowed':
+      return !new URLSearchParams(location.search).has('nolocation')
+    case 'active_sos':
+      return sos
+    case 'send_sos':
+      sos = { startedEpoch: now(), location: null, people: peers.slice(0, 3).map((p, i) => ({ peerId: p.peerId, name: p.displayName, ...SOS_STATES[i] })) }
+      setTimeout(() => {
+        if (sos) emit('sos', (sos = { ...sos, people: sos.people.map((p, i) => (i === 0 ? { ...p, state: 'OnMyWay', label: 'On my way' } : p)) }))
+      }, 2500)
+      return false
+    case 'send_sos_location':
+      return new Promise((r) => setTimeout(() => {
+        if (sos) sos = { ...sos, location: { latitude: 3.06912, longitude: 101.52214, accuracyM: 18 } }
+        r(null)
+      }, 1200))
+    case 'end_sos':
+      sos = null
+      return null
+    case 'ring_peer':
+      emit('ring-state', { peerId: a.peerId, state: 'Waiting', label: 'Reaching their device…' })
+      setTimeout(() => emit('ring-state', { peerId: a.peerId, state: 'Sounding', label: 'Ringing' }), 800)
+      return null
+    case 'stop_ring':
+      emit('ring-state', { peerId: a.peerId, state: 'Stopped', label: 'Stopped' })
+      return null
     case 'bluetooth_state':
       return { available: true, on: true, scanning: true, advertising: true, listenOnly: false }
     case 'setup_status':
@@ -607,6 +642,27 @@ function quickShare(cmd: string, a: any): unknown {
       return false
     default:
       return null
+  }
+}
+
+let sos: ActiveSos | null = null
+const SOS_STATES: { state: AlertState; label: string }[] = [
+  { state: 'Sounding', label: 'Sounding' },
+  { state: 'TotalSilence', label: "Can't sound: Total silence is on" },
+  { state: 'Waiting', label: 'Waiting' },
+]
+let shown: ShownAlerts = { alerts: [], sounding: null }
+/** For previews: `?alert=ring` or `?alert=sos` from Aina. */
+{
+  const kind = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('alert') : null
+  if (kind) {
+    shown = {
+      alerts: [{
+        id: 7, peerId: aina.peerId, name: aina.displayName, kind: kind === 'sos' ? 'Sos' : 'Ring', loud: true, soundSecs: 60,
+        startedEpoch: now(), location: kind === 'sos' ? { latitude: 3.07381, longitude: 101.51833, accuracyM: 12 } : null, active: true,
+      }],
+      sounding: 7,
+    }
   }
 }
 

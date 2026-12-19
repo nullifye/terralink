@@ -53,6 +53,7 @@ func settingsMono(_ value: String) -> some View {
 
 struct GeneralSettings: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var center: AlertCenter
     @EnvironmentObject private var updater: Updater
 
     var body: some View {
@@ -98,6 +99,13 @@ struct GeneralSettings: View {
                         .disabled(!model.isRunning)
                 }
                 settingsNote("Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.")
+                settingsRow("Loud Alerts") {
+                    Toggle("Loud alerts from trusted people", isOn: Binding(get: { center.loud }, set: { center.setLoud($0) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(!model.isRunning)
+                }
+                settingsNote("Loud alerts from trusted people: Ring and SOS sound at full volume, even on silent. When off, they arrive as ordinary notifications.")
                 settingsRow("Mailbox") {
                     Toggle("Hold messages for others", isOn: Binding(
                         get: { model.mailbox?.enabled ?? true },

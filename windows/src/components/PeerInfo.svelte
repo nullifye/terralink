@@ -1,6 +1,7 @@
 <!-- Peer info (as the Mac's PeerInfoView): device, proximity, network, safety number, trust and history. -->
 <script lang="ts">
   import { call } from '../lib/api'
+  import { alerts } from '../lib/alerts.svelte'
   import { app } from '../lib/app.svelte'
   import { batteryColor, chunked, formatDateTime } from '../lib/format'
   import type { PeerDetails, PingResult } from '../lib/types'
@@ -73,6 +74,16 @@
     reload()
   }
 
+  // ---- Ring ----
+  const ring = $derived(alerts.rings[peerId])
+  let ringProblem = $state<string | null>(null)
+  const ringing = $derived(!ringProblem && (ring?.state === 'Waiting' || ring?.state === 'Sounding'))
+
+  async function toggleRing() {
+    if (ringing) await alerts.stopRing(peerId)
+    else ringProblem = await alerts.ring(peerId)
+  }
+
   async function verify(v: boolean) {
     if (details && (await app.setVerified(peerId, v))) details.verified = v
   }
@@ -141,6 +152,16 @@
       </div>
     </div>
     <p class="foot caption secondary">Sends an encrypted ping and times the answer.</p>
+    {#if app.knownPeer(peerId)?.isTrusted && !blocked}
+      <h3 class="caption body-strong">Ring</h3>
+      <div class="card group">
+        {#if ringProblem || ring}<div class="row"><span class="secondary">{ringProblem ?? ring.label}</span></div>{/if}
+        <div class="row">
+          <button class="btn" class:danger={ringing} onclick={toggleRing}>{ringing ? 'Stop ringing' : ring || ringProblem ? 'Ring again' : 'Ring'}</button>
+        </div>
+      </div>
+      <p class="foot caption secondary">Makes their device sound at full volume for up to a minute, even on silent, so that it or they can be found.</p>
+    {/if}
   {/if}
 
   <h3 class="caption body-strong">Security</h3>
@@ -183,7 +204,7 @@
   <p class="foot caption secondary">
     {blocked
       ? "Blocked: their messages, broadcasts and calls don't reach you. You still relay their traffic for others."
-      : 'Trusted peers skip spam limits and can reach you in Trusted Peers Only mode.'}
+      : 'Trusted peers skip spam limits, can reach you in Trusted Peers Only mode, and can make this device sound with Ring and SOS.'}
   </p>
 
   <h3 class="caption body-strong">History</h3>

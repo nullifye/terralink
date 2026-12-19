@@ -13,6 +13,7 @@ struct TerraLinkApp: App {
                 .environmentObject(model)
                 .environmentObject(updater)
                 .environmentObject(quickShare)
+                .environmentObject(model.alerts)
                 .frame(minWidth: 780, minHeight: 520)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.shutdown()
@@ -50,6 +51,7 @@ struct TerraLinkApp: App {
         Settings {
             SettingsView()
                 .environmentObject(model)
+                .environmentObject(model.alerts)
                 .environmentObject(updater)
         }
     }
@@ -76,7 +78,7 @@ struct RootView: View {
             DiagnosticsView().environmentObject(model)
         })
         .background(EmptyView().sheet(isPresented: $model.showSetupCheck) {
-            SetupCheckView().environmentObject(model)
+            SetupCheckView().environmentObject(model).environmentObject(model.alerts)
         })
         .sheet(isPresented: Binding(
             get: { model.call != nil },

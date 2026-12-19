@@ -66,7 +66,9 @@
   import tablet from '@fluentui/svg-icons/icons/tablet_20_regular.svg?raw'
   import laptop from '@fluentui/svg-icons/icons/laptop_20_regular.svg?raw'
   import question from '@fluentui/svg-icons/icons/question_circle_20_regular.svg?raw'
-  const icons = { send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave, play, pause, trash, more, mailbox, quickShare, up, down, back, tick, wifiOff, important, bigUp, bigDown, phone, tablet, laptop, question }
+  import bell from '@fluentui/svg-icons/icons/alert_24_filled.svg?raw'
+  import bellRing from '@fluentui/svg-icons/icons/alert_urgent_20_filled.svg?raw'
+  const icons = { bell, bellRing, send, search, call, callRegular, callEnd, warning, location, map, mic, micOff, shieldCheck, shield, add, settings, dismiss, copy, chat, person, clock, error, retry, edit, block, muted, moon, walkie, wifi, bluetooth, mesh, info, history, inbox, live, check, vibrate, batteryCharge, antenna, radar, battery0, battery3, battery5, battery8, battery10, people, peopleAdd, personAdd, personDelete, leave, play, pause, trash, more, mailbox, quickShare, up, down, back, tick, wifiOff, important, bigUp, bigDown, phone, tablet, laptop, question }
   export type IconName = keyof typeof icons
 </script>
 

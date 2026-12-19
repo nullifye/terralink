@@ -1,6 +1,7 @@
 package my.rfhn.app.terralink.ui
 
 import android.Manifest
+import android.app.NotificationManager
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Sensors
@@ -70,6 +72,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.ble.BleLinks
+import my.rfhn.app.terralink.core.AlertCenter
 import my.rfhn.app.terralink.core.BackgroundHealth
 import my.rfhn.app.terralink.core.BackgroundHealth.appDetails
 import my.rfhn.app.terralink.core.BackgroundHealth.openScreen
@@ -124,7 +127,7 @@ fun SetupCheckScreen(onDone: () -> Unit) {
         ask.launch(perms.toTypedArray())
     }
 
-    val items = remember(tick, conn) { checks(ctx, conn.address != null, ::request) }
+    val items = remember(tick, conn) { checks(ctx, conn.address != null, ::request) { tick++ } }
     val missing = items.count { it.state != Check.READY }
     val brand = remember { OemBrand.current() }
     var guide by remember { mutableStateOf(false) }
@@ -215,7 +218,7 @@ private fun CheckRow(item: Item) {
 private fun granted(ctx: Context, perm: String) =
     ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED
 
-private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> Unit): List<Item> = buildList {
+private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> Unit, recheck: () -> Unit): List<Item> = buildList {
     // Network: Wi-Fi, a hotspot or Wi-Fi Direct is fastest; Bluetooth carries messages and calls too.
     val wifiOn = runCatching { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled }
         .getOrDefault(false)
@@ -311,6 +314,30 @@ private fun checks(ctx: Context, onNetwork: Boolean, request: (List<String>) -> 
             } else {
                 openScreen(ctx, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
             }
+        },
+    )
+
+    // Only what Android tells: whether the owner stopped alarms in Do Not Disturb can't be read.
+    val loud = AlertCenter.loud.value
+    val silence = (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.currentInterruptionFilter ==
+        NotificationManager.INTERRUPTION_FILTER_NONE
+    add(
+        when {
+            !loud -> Item(
+                Icons.Filled.NotificationsActive, "Loud alerts", Check.OPTIONAL,
+                "Off: Ring and SOS from people you trust arrive as ordinary notifications.", "Turn On",
+            ) {
+                AlertCenter.setLoud(true)
+                recheck()
+            }
+            silence -> Item(
+                Icons.Filled.NotificationsActive, "Loud alerts", Check.OPTIONAL,
+                "Can't sound now: Total silence is on, and Android mutes every app in it.", "Open",
+            ) { openScreen(ctx, Intent(Settings.ACTION_SOUND_SETTINGS)) }
+            else -> Item(
+                Icons.Filled.NotificationsActive, "Loud alerts", Check.READY,
+                "People you trust can make this phone sound, even on silent. In Do Not Disturb, only if it lets alarms through.",
+            )
         },
     )
 

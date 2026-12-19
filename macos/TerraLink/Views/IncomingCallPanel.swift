@@ -1,21 +1,43 @@
 import AppKit
 import SwiftUI
 
-/// Floating incoming-call banner in the top-right corner, styled like Android's call notification:
-/// caller avatar, name, and round red Decline / green Answer buttons. macOS system notifications
-/// cannot show coloured buttons, so this is a borderless panel that floats over every Space
-/// (including full-screen apps) without stealing focus.
+/// A borderless panel in the top-right corner that floats over every Space (including full-screen
+/// apps) without stealing focus. macOS system notifications cannot show coloured buttons.
 @MainActor
-final class IncomingCallPanel {
+final class FloatingPanel {
     private var panel: NSPanel?
+    /// Room left above it, for another panel.
+    private let below: CGFloat
 
-    func show(name: String, mode: CallMode, group: Bool, onDecline: @escaping () -> Void, onAnswer: @escaping () -> Void) {
-        hide()
-        let size = NSSize(width: 380, height: 88)
-        let banner = IncomingCallBanner(name: name, mode: mode, group: group, onDecline: onDecline, onAnswer: onAnswer)
-        let host = FirstClickHostingView(rootView: banner)
+    init(below: CGFloat = 0) { self.below = below }
+
+    /// Shows `view`, or puts it in the place of what is showing. Without a height it is as tall as it needs.
+    func show<V: View>(_ view: V, width: CGFloat, height: CGFloat? = nil) {
+        let host = FirstClickHostingView(rootView: view)
+        let size = NSSize(width: width, height: height ?? host.fittingSize.height)
         host.frame = NSRect(origin: .zero, size: size)
+        let isNew = panel == nil
+        let panel = self.panel ?? make(size)
+        panel.contentView = host
+        let top = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+        panel.setContentSize(size)
+        if isNew {
+            if let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+                panel.setFrameOrigin(NSPoint(x: area.maxX - size.width - 12, y: area.maxY - size.height - 10 - below))
+            }
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                panel.animator().alphaValue = 1
+            }
+        } else {
+            panel.setFrameTopLeftPoint(top)  // where it was, also after being moved
+        }
+        self.panel = panel
+    }
 
+    private func make(_ size: NSSize) -> NSPanel {
         let panel = KeyablePanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -30,27 +52,27 @@ final class IncomingCallPanel {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
-        panel.contentView = host
-
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        if let area = screen?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: area.maxX - size.width - 12, y: area.maxY - size.height - 10))
-        }
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
-            panel.animator().alphaValue = 1
-        }
-        self.panel = panel
+        return panel
     }
 
     func hide() {
         panel?.orderOut(nil)
         panel = nil
     }
+}
 
-    var isVisible: Bool { panel != nil }
+/// The incoming-call banner, styled like Android's call notification: caller avatar, name, and round
+/// red Decline / green Answer buttons.
+@MainActor
+final class IncomingCallPanel {
+    private let panel = FloatingPanel()
+
+    func show(name: String, mode: CallMode, group: Bool, onDecline: @escaping () -> Void, onAnswer: @escaping () -> Void) {
+        panel.hide()
+        panel.show(IncomingCallBanner(name: name, mode: mode, group: group, onDecline: onDecline, onAnswer: onAnswer), width: 380, height: 88)
+    }
+
+    func hide() { panel.hide() }
 }
 
 /// Borderless panels refuse key status by default; allow it so buttons respond on the first click.

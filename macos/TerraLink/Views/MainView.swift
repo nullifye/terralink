@@ -4,6 +4,7 @@ import SwiftUI
 struct MainView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var quickShare: QuickShareModel
+    @EnvironmentObject private var alerts: AlertCenter
     @State private var showAddPeer = false
     @State private var showNewGroup = false
 
@@ -25,7 +26,13 @@ struct MainView: View {
         .overlay(alignment: .bottom) { ErrorBanner().padding(.bottom, bottomBarHeight) }
         .overlay(alignment: .top) { QuickShareBanner() }
         // A chat opened from elsewhere, such as a notification, replaces Quick Share.
-        .onChange(of: model.selection) { if $0 != nil { quickShare.open = false } }
+        .onChange(of: model.selection) {
+            if $0 != nil {
+                quickShare.open = false
+                alerts.open = false
+            }
+        }
+        .onChange(of: quickShare.open) { if $0 { alerts.open = false } }
     }
 
     /// On macOS 26+ the flexible spaces are the system's own (`ToolbarSpacer`), so the sidebar's
@@ -100,6 +107,8 @@ struct MainView: View {
     private var detail: some View {
         if quickShare.open {
             QuickShareView()
+        } else if alerts.open {
+            SosView()
         } else if let sel = model.selection {
             // One view per chat: each opens at its newest message, with its own draft.
             ChatView(channel: sel).id(sel.key)
@@ -204,16 +213,18 @@ struct ConnectivityBadge: View {
     }
 }
 
-/// A sidebar row: the mesh map (shown whenever no chat is open), Quick Share or a chat channel.
+/// A sidebar row: the mesh map (shown whenever no chat is open), Quick Share, SOS or a chat channel.
 enum SidebarItem: Hashable {
     case map
     case quickShare
+    case sos
     case channel(Channel)
 }
 
 struct RadarSidebar: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var quickShare: QuickShareModel
+    @EnvironmentObject private var alerts: AlertCenter
     @Binding var showAddPeer: Bool
     @Binding var showNewGroup: Bool
     @State private var showRename = false
@@ -222,9 +233,10 @@ struct RadarSidebar: View {
     /// The map is "no chat selected", so it needs no state of its own.
     private var selection: Binding<SidebarItem?> {
         Binding(
-            get: { quickShare.open ? .quickShare : model.selection.map(SidebarItem.channel) ?? .map },
+            get: { quickShare.open ? .quickShare : alerts.open ? .sos : model.selection.map(SidebarItem.channel) ?? .map },
             set: { item in
                 quickShare.open = item == .quickShare
+                alerts.open = item == .sos
                 if case .channel(let c) = item { model.selection = c } else { model.selection = nil }
             }
         )
@@ -244,6 +256,16 @@ struct RadarSidebar: View {
                 }
                 .padding(.vertical, 3)
                 .tag(SidebarItem.channel(.emergency))
+                HStack {
+                    SosMark(side: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("SOS").font(.headline)
+                        Text(alerts.sos != nil ? "Active: click to see who answered" : "Siren on the devices of people you trust")
+                            .font(.caption).foregroundColor(alerts.sos != nil ? .red : .secondary)
+                    }
+                }
+                .padding(.vertical, 3)
+                .tag(SidebarItem.sos)
                 HStack {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
                         .foregroundColor(selection.wrappedValue == .map ? .primary : .accentColor)

@@ -58,6 +58,13 @@ object LocationFix {
         return lastKnown(lm, RECENT_MS)
     }
 
+    /** A good fix from the last two minutes, without waiting for one. */
+    fun fresh(ctx: Context): Location? {
+        if (!allowed(ctx)) return null
+        val lm = manager(ctx) ?: return null
+        return lastKnown(lm, FRESH_MS)?.takeIf { it.hasAccuracy() && it.accuracy <= GOOD_ENOUGH_M }
+    }
+
     /** A current fix: a fresh, accurate last-known one, or a new one within a minute. */
     @SuppressLint("MissingPermission")
     suspend fun current(ctx: Context): Result {

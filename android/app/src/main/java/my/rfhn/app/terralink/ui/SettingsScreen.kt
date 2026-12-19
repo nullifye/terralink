@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Eco
 import androidx.compose.material.icons.filled.Insights
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,6 +43,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BeaconMode
+import my.rfhn.app.terralink.core.AlertCenter
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.PowerPolicy
 import androidx.compose.foundation.background
@@ -204,12 +206,31 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
                         colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
                     )
                 }
+                RowDivider()
+                val loud by AlertCenter.loud.collectAsStateWithLifecycle()
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconTile(Icons.Filled.NotificationsActive, tl.red)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Loud alerts from trusted people", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        Text("Ring and SOS sound even on silent", color = tl.secondary, fontSize = 13.sp)
+                    }
+                    Switch(
+                        checked = loud,
+                        onCheckedChange = { AlertCenter.setLoud(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = tl.green),
+                    )
+                }
             }
             SectionFooter(
                 "When on, only trusted peers can call you or send messages that alert you. Messages from others " +
                     "arrive silently as requests. Emergency broadcasts still reach you unless the sender is blocked. " +
                     "Long-press a nearby peer to trust or block it. With read receipts off, you don't send them, " +
-                    "and devices on TerraLink 0.5.2 or older never show them.",
+                    "and devices on TerraLink 0.5.2 or older never show them. With loud alerts off, Ring and SOS arrive as " +
+                    "ordinary notifications.",
             )
 
             MailboxSection()

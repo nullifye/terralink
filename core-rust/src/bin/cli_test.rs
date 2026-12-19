@@ -104,6 +104,15 @@ impl NodeEventHandler for CliHandler {
         println!("\n[group] left {}", short(&group_id));
         prompt();
     }
+    fn on_alert(&self, a: terralink_core::LoudAlert) {
+        println!("\n[alert] {:?} from {}: {}", a.kind, a.name, if a.active { "on" } else { "over" });
+        prompt();
+    }
+    fn on_ring_state(&self, peer_id: String, state: terralink_core::AlertState) {
+        println!("\n[ring] {}: {}", short(&peer_id), terralink_core::alert_state_label(terralink_core::AlertKind::Ring, state));
+        prompt();
+    }
+    fn on_sos_changed(&self) {}
     fn on_call_state_changed(&self, peer: String, state: CallState, mode: CallMode, group_id: Option<String>) {
         let group = group_id.map(|g| format!(" group {}", short(&g))).unwrap_or_default();
         println!("\n[CALL] {} -> {:?} ({:?}){group}", short(&peer), state, mode);

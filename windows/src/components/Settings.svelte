@@ -1,5 +1,6 @@
 <!-- Settings page, laid out like Windows Settings: a card per setting, the control on the right. -->
 <script lang="ts">
+  import { alerts } from '../lib/alerts.svelte'
   import { app, beaconLabel, type BeaconMode } from '../lib/app.svelte'
   import { call } from '../lib/api'
   import { releaseOf, statusText, updater } from '../lib/updater.svelte'
@@ -156,6 +157,12 @@
   {@render card('check', 'Read receipts',
     'Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.',
     receiptsControl)}
+  {#snippet loudControl()}
+    <ToggleSwitch checked={alerts.loud} disabled={!app.running} showState label="Loud alerts from trusted people" onchange={(v) => alerts.setLoud(v)} />
+  {/snippet}
+  {@render card('bellRing', 'Loud alerts from trusted people',
+    'Ring and SOS sound at full volume, even on silent. When off, they arrive as ordinary notifications.',
+    loudControl)}
 
   <div class="card group">
     <div class="setting flat">

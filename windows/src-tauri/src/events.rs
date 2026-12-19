@@ -5,7 +5,7 @@ use crate::AppState;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use terralink_core::{
-    split_location, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, NodeEventHandler, PeerInfo,
+    split_location, AlertKind, AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, LoudAlert, NodeEventHandler, PeerInfo,
     SharedLocation,
 };
 
@@ -54,6 +54,14 @@ struct PttEvent {
     talking: bool,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RingEvent {
+    peer_id: String,
+    state: AlertState,
+    label: String,
+}
+
 /// Who rings: the caller's name, or "group · host" for a group call.
 fn caller_label(peer_id: &str, group_id: Option<&str>) -> String {
     let group = group_id.and_then(|g| terralink_core::get_group(g.to_string()));
@@ -92,6 +100,7 @@ impl NodeEventHandler for Bridge {
     fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode, group_id: Option<String>) {
         let active = !matches!(state, CallState::Ended | CallState::Rejected);
         crate::voice::call_changed(&self.app, active, state == CallState::Connected);
+        crate::alert::call_changed(active, state == CallState::Connected);
         {
             let shared = self.app.state::<AppState>();
             let mut audio = shared.audio.lock().unwrap();
@@ -131,5 +140,18 @@ impl NodeEventHandler for Bridge {
 
     fn on_group_removed(&self, group_id: String) {
         let _ = self.app.emit("group-removed", group_id);
+    }
+
+    fn on_alert(&self, alert: LoudAlert) {
+        crate::alert::incoming(alert);
+    }
+
+    fn on_ring_state(&self, peer_id: String, state: AlertState) {
+        let label = terralink_core::alert_state_label(AlertKind::Ring, state);
+        let _ = self.app.emit("ring-state", RingEvent { peer_id, state, label });
+    }
+
+    fn on_sos_changed(&self) {
+        let _ = self.app.emit("sos", crate::alert::active_sos());
     }
 }

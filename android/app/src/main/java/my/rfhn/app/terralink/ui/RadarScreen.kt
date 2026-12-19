@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Sos
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
@@ -85,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BeaconMode
 import my.rfhn.app.terralink.core.Channel
+import my.rfhn.app.terralink.core.AlertCenter
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.PowerPolicy
 import my.rfhn.app.terralink.net.P2pRole
@@ -96,7 +98,7 @@ import uniffi.terralink_core.RouteKind
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit, onQuickShare: () -> Unit) {
+fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit, onQuickShare: () -> Unit, onSos: () -> Unit) {
     val peers by NodeRepository.peers.collectAsStateWithLifecycle()
     val unread by NodeRepository.unread.collectAsStateWithLifecycle()
     val conn by NodeRepository.connectivity.collectAsStateWithLifecycle()
@@ -159,6 +161,14 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit, onQuickShare:
                         UnreadBadge(unread[Channel.Emergency.key] ?: 0, tl.red)
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary)
                     }
+                    RowDivider()
+                    val sos by AlertCenter.sos.collectAsStateWithLifecycle()
+                    ListRow(
+                        icon = Icons.Filled.Sos, tint = tl.red,
+                        title = "SOS", titleColor = if (sos != null) tl.red else tl.text,
+                        subtitle = if (sos != null) "Active: tap to see who answered" else "Siren on the devices of people you trust",
+                        onClick = onSos,
+                    ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }
                     RowDivider()
                     val share by QuickShareModel.state.collectAsStateWithLifecycle()
                     ListRow(

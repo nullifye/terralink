@@ -17,8 +17,9 @@ object PowerPolicy {
 
     fun effectiveMode(chosen: BeaconMode, lowBattery: Boolean): BeaconMode = if (lowBattery) BeaconMode.ECO else chosen
 
-    /** Emergency mode and calls keep the processor awake; otherwise it wakes in bursts. */
-    fun keepAwake(effective: BeaconMode, inCall: Boolean): Boolean = inCall || effective == BeaconMode.EMERGENCY
+    /** Emergency mode, calls and an active SOS keep the processor awake; otherwise it wakes in bursts. */
+    fun keepAwake(effective: BeaconMode, inCall: Boolean, sos: Boolean = false): Boolean =
+        inCall || sos || effective == BeaconMode.EMERGENCY
 
     /** Whether the radio may start without the user opening the app. Never after they stopped it. */
     fun mayStart(cause: StartCause, wanted: Boolean, hasIdentity: Boolean, startAfterReboot: Boolean): Boolean =

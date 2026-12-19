@@ -1,9 +1,10 @@
-//! Windows toast notifications for messages, incoming calls and Quick Share. A portable exe has no Start menu
+//! Windows toast notifications for messages, incoming calls, Ring and SOS, and Quick Share. A portable exe has no Start menu
 //! shortcut, so TerraLink registers its app ID (name and icon) under HKCU at start; toasts then
 //! show as "TerraLink". Clicking a message opens its conversation; a call toast rings with the
 //! system call sound and has Answer and Decline.
 
 use tauri::AppHandle;
+use terralink_core::LoudAlert;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const APP_ID: &str = "my.rfhn.app.terralink";
@@ -17,6 +18,8 @@ mod imp {
     pub fn incoming_call(_app: &AppHandle, _name: &str, _ptt: bool) {}
     pub fn clear_call(_app: &AppHandle) {}
     pub fn clear(_app: &AppHandle, _key: &str) {}
+    pub fn alert(_app: &AppHandle, _alert: &LoudAlert) {}
+    pub fn clear_alert(_app: &AppHandle, _peer_id: &str, _id: u32) {}
     pub fn quick_share(_app: &AppHandle, _title: &str, _body: &str, _request: Option<u64>) {}
     pub fn clear_quick_share(_app: &AppHandle) {}
 }
@@ -24,6 +27,8 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::alert::Action;
+    use terralink_core::AlertKind;
     use std::sync::{Mutex, OnceLock};
     use tauri::Emitter;
     use windows::core::{Interface, HSTRING, IInspectable};
@@ -105,6 +110,22 @@ mod imp {
                 }
                 let _ = app.emit("call-action", action.to_string());
             }
+            Some(("alert", what)) => {
+                let mut parts = what.splitn(3, ':');
+                let (action, id, peer) = (parts.next(), parts.next().and_then(|i| i.parse().ok()), parts.next());
+                if let (Some(action), Some(id), Some(peer)) = (action, id, peer) {
+                    match action {
+                        "stop" => return crate::alert::act(peer, id, Action::Close),
+                        "silence" => crate::alert::act(peer, id, Action::Hush),
+                        "onmyway" => {
+                            crate::alert::act(peer, id, Action::OnMyWay);
+                            let _ = app.emit("open-channel", peer.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                crate::show_main(app);
+            }
             Some(("quickshare", what)) => match what.split_once(':').and_then(|(a, id)| Some((a, id.parse::<u64>().ok()?))) {
                 // Through the screen, which keeps track of the transfer. It needn't be showing.
                 Some((action, id)) => {
@@ -142,6 +163,37 @@ mod imp {
             k = kind.to_lowercase(),
         );
         let _ = show(&xml, "call", "calls");
+    }
+
+    /// A Ring or an SOS. The "alarm" scenario stays on screen until it is answered and passes Do Not
+    /// Disturb; the app makes the sound itself. With loud alerts off, it is like a message.
+    pub fn alert(_app: &AppHandle, a: &LoudAlert) {
+        let sos = a.kind == AlertKind::Sos;
+        let arg = |action: &str| escape(&format!("alert:{action}:{}:{}", a.id, a.peer_id));
+        let (title, body) = if sos {
+            (format!("SOS from {}", a.name), "They need help. Click to see where they are.")
+        } else {
+            (format!("{} is ringing this device", a.name), "So that you or this device can be found.")
+        };
+        let button = |label: &str, action: &str| {
+            format!(r#"<action content="{label}" arguments="{}" activationType="foreground"/>"#, arg(action))
+        };
+        let buttons = if sos { button("On my way", "onmyway") + &button("Silence", "silence") } else { button("Stop", "stop") };
+        let (scenario, sound) = if a.loud { (r#" scenario="alarm""#, r#"<audio silent="true"/>"#) } else { ("", "") };
+        let xml = format!(
+            r#"<toast launch="{open}"{scenario}><visual><binding template="ToastGeneric"><text>{t}</text><text>{body}</text></binding></visual><actions>{buttons}</actions>{sound}</toast>"#,
+            open = arg("open"),
+            t = escape(&title),
+        );
+        let _ = show(&xml, &alert_tag(&a.peer_id, a.id), "alerts");
+    }
+
+    fn alert_tag(peer_id: &str, id: u32) -> String {
+        tag(&format!("{id}x{peer_id}"))
+    }
+
+    pub fn clear_alert(_app: &AppHandle, peer_id: &str, id: u32) {
+        remove(&alert_tag(peer_id, id), "alerts");
     }
 
     fn remove(tag: &str, group: &str) {

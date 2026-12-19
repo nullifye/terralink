@@ -1,9 +1,10 @@
 // TerraLink for Windows: a Tauri shell around the shared Rust core. The core does the mesh,
 // crypto, storage and calls; this crate supplies the window, call audio and voice-message
 // recording, system status (network, battery, sound), notifications, location, the Bluetooth
-// beacon, LoRa radios, Quick Share and updates. It also runs on macOS for development, where the Windows-only services are stubs.
+// beacon, LoRa radios, Ring and SOS, Quick Share and updates. It also runs on macOS for development, where the Windows-only services are stubs.
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
+mod alert;
 mod audio;
 // The beacon codec is used only by the Windows beacon (and the tests) elsewhere.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -181,6 +182,17 @@ fn main() {
             commands::update_download,
             commands::update_cancel,
             commands::update_install,
+            alert::active_sos,
+            alert::send_sos,
+            alert::send_sos_location,
+            alert::end_sos,
+            alert::location_allowed,
+            alert::ring_peer,
+            alert::stop_ring,
+            alert::shown_alerts,
+            alert::answer_alert,
+            alert::loud_alerts,
+            alert::set_loud_alerts,
             quick_share::quick_share_default_name,
             quick_share::quick_share_receive,
             quick_share::quick_share_hide,
@@ -208,6 +220,7 @@ fn main() {
             app.manage(share);
             quick_share::add_to_send_menu();
             tray(app)?;
+            alert::start(app.handle().clone());
             system::start(app.handle().clone());
             Ok(())
         })
@@ -222,6 +235,7 @@ fn main() {
         .expect("TerraLink could not start");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
+            alert::stop();
             app.state::<AppState>().audio.lock().unwrap().stop();
             voice::cancel();
             app.state::<quick_share::QuickShare>().stop();

@@ -21,6 +21,7 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | E2EE | `Noise_XX_25519_ChaChaPoly_BLAKE2s` per peer; the handshake payload signs the Noise static key with the Ed25519 key, so a PeerID cannot be impersonated. 64-message replay window |
 | Mesh | MessagePack envelopes (128-bit id, TTL 5, LRU-1024 dedupe), distance-vector routing (“Direct / N Hops”; at equal hops a Wi-Fi neighbour beats a Bluetooth one), routed handshakes, encrypted delivery and read receipts, store-and-forward outbox with retry/back-off. Queued messages go out as one batch (up to 16 messages, 24 KB) and are resent at once when a peer is reached a new way |
 | Emergency channel | Ed25519-signed broadcast flooded through the mesh |
+| Ring and SOS | End-to-end encrypted start, state and stop messages between trusted peers, routed like a ping and never queued; the siren and ring tone are generated in `alerts.rs`, so every app sounds the same |
 | Voice messages | Opus 16 kHz mono, 12 kbps, 20 ms frames, up to 60 s (about 90 KB), sent end-to-end encrypted in 16 KB parts that are put back together, acknowledged and retried like a text message |
 | Mailbox | A message for someone who is away is sealed to their identity key (X25519 from their Ed25519 key, XChaCha20-Poly1305) and signed by the sender, then left with up to two reachable devices, which hand it over when the recipient comes back |
 | Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member leaves or is removed |
@@ -194,6 +195,7 @@ publishes the release, and the apps find it on their next check.
   - Mac: network, Bluetooth, microphone and notifications.
   - Windows: network, the Windows Firewall rule for TerraLink on Private networks, Bluetooth, microphone,
     notifications and location.
+  - All three say whether loud alerts (Ring and SOS) can sound on this device.
 - **Diagnostics** (Settings › Troubleshooting › Diagnostics on Android and Windows, *Help › Diagnostics…* or ⌥⌘D
   on the Mac)
   show each peer's route in words, when it was last heard, its signal and round trip, queued messages, link
@@ -303,6 +305,48 @@ publishes the release, and the apps find it on their next check.
 - The caller sees *Connecting…* until the other device rings, then *Ringing…* with a ringback tone (425 Hz, 1 s on,
   4 s off) until the call is answered, declined or cancelled. Devices before 0.5.2 don't report ringing; the caller
   then treats the invite reaching them as ringing.
+
+## Ring and SOS (from 1.1.0)
+
+Two buttons make other people's devices sound at full volume, even on silent, so that a person or a device can be
+found. They work only between people who trust each other, with the same screens and wording on Android, the Mac and
+Windows.
+
+**Ring** is on a trusted person's info screen, beside Ping. Their device sounds for up to 60 seconds and shows who is
+ringing it, with *Stop*. You see whether it is ringing, was stopped, can't sound or didn't answer, and can stop it
+yourself.
+
+**SOS** is on the main screen, under Emergency Broadcast. Hold the button for 3 seconds to send it.
+
+- The devices of everyone you trust sound a siren for up to 2 minutes and show your location and distance, with
+  *On my way*, *Call* and *Silence*.
+- The same people get the chat message "SOS, I need help" with your location. It goes out at once; a location that
+  isn't ready yet follows in a second message. Nothing is sent to the Emergency Channel.
+- It stays active until you choose *I'm safe*, or for 2 hours, also if TerraLink restarts. Trusted people who come into
+  range meanwhile are alerted too. Your screen shows how each person's device answered.
+
+**Who can sound your device:** only people you trust, and never someone you blocked. Trust isn't automatically mutual,
+so if they don't trust you, their device stays quiet and your app shows no answer, without saying why; an SOS message still
+reaches them as a normal message or request. *Loud alerts from trusted people* in Settings turns the sound off:
+Ring and SOS then arrive as ordinary notifications.
+
+| The device is on | Android | Mac and Windows |
+|---|---|---|
+| Silent or vibrate | Sounds, as an alarm | Sounds: unmutes and raises the volume |
+| Do Not Disturb | Sounds, unless its owner stopped alarms from sounding in it | Sounds |
+| "Total silence" | Shows on screen only, and the sender is told | Doesn't exist |
+| In a TerraLink call | Vibrates and shows on screen only | A short, quiet tone |
+| Headphones connected | Sounds from the phone's own speaker | Sounds at half volume |
+| Off, asleep, radio stopped or out of range | Can't sound | Can't sound |
+
+The previous volume comes back afterwards, and the next time TerraLink starts if it was closed while sounding.
+
+**Limits**
+- This doesn't replace the emergency services. It reaches only TerraLink devices on your mesh.
+- Both devices need 1.1.0 or later. People on older versions still get the SOS message, without the siren.
+- An alert is never kept for later or left in a mailbox, so a device can't start ringing hours afterwards. The chat
+  message is, as usual.
+- A phone maker's battery limits can pause TerraLink and with it the alert: see Setup Check.
 
 ## Bluetooth-only mode
 
@@ -540,6 +584,7 @@ Tap a chat header (or click it on the Mac or Windows) to open the peer info scre
   |---|---|
   | Direct messages per sender | burst of 10, then 1 every 2 s (a voice message counts once, when complete). A sender who empties the bucket is muted for 60 s, and dropped messages get no delivery receipt, so the sender's app retries later. |
   | Call invites per sender | 1 every 15 s. A redial right after a decline is declined automatically; an answered call resets this. |
+  | Ring and SOS per sender | 1 new alert of each kind every 15 s, and only from trusted peers |
   | Emergency broadcasts per sender | burst of 10, then 1 every 5 s (signature checked first) |
   | Group messages per sender | burst of 20, then 1/s |
   | Relayed voice per sender | burst of 120, then 60 packets/s |
@@ -549,7 +594,7 @@ Tap a chat header (or click it on the Mac or Windows) to open the peer info scre
   | Relayed envelopes per sender | burst of 60, then 10/s |
   | Frames per direct link | burst of 300, then 60/s |
 
-  Trusted peers are exempt from the per-sender limits. The relay and link limits apply to everyone, to stop one
+  Trusted peers are exempt from the per-sender limits, except for Ring and SOS. The relay and link limits apply to everyone, to stop one
   device from flooding the mesh.
   A sender's ID on the wire is not authenticated until the encrypted session, so the per-sender limits are keyed
   by the link it arrived on as well as the claimed sender.

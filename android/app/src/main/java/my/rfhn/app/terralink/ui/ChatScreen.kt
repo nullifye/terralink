@@ -1138,7 +1138,7 @@ private fun LocationChip(share: Share, onClear: () -> Unit) {
 
 /** A shared location in a message: coordinates, accuracy, how far from you, and ways to use it. */
 @Composable
-private fun LocationCard(loc: SharedLocation, label: String) {
+fun LocationCard(loc: SharedLocation, label: String) {
     val ctx = LocalContext.current
     // Only from a fix the phone already has (no prompt, no waiting).
     val fromYou = remember(loc) { LocationFix.recent(ctx)?.let { locationFromYou(it.latitude, it.longitude, loc) } }

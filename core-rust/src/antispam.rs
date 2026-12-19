@@ -150,6 +150,11 @@ impl AntiSpamGuard {
         self.trusted.read().map(|t| t.contains(peer)).unwrap_or(false)
     }
 
+    /// Everyone trusted (a blocked peer never is).
+    pub fn trusted_peers(&self) -> Vec<String> {
+        self.trusted.read().map(|t| t.iter().cloned().collect()).unwrap_or_default()
+    }
+
     pub fn trusted_only(&self) -> bool {
         self.trusted_only.load(Ordering::Relaxed)
     }

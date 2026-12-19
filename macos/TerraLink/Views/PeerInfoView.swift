@@ -4,8 +4,11 @@ import SwiftUI
 /// Peer info sheet opened from the chat header (same cards as the Android sheet).
 struct PeerInfoView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var center: AlertCenter
     @Environment(\.dismiss) private var dismiss
     let peerId: String
+    /// Why the last Ring didn't go out.
+    @State private var ringProblem: String?
     @State private var details: PeerDetails?
     @State private var now = Date()
     @State private var confirmBlock = false
@@ -110,6 +113,7 @@ struct PeerInfoView: View {
             InfoRow("Nearby since", PeerTelemetry.relativeTime(p.firstSeenEpoch, now: now))
         }
         pingSection
+        if let k = model.knownPeer(peerId), k.isTrusted, !k.isBlocked { ringSection }
     }
 
     /// Ping: a round trip through the mesh, with how it went there and back.
@@ -131,6 +135,31 @@ struct PeerInfoView: View {
                     .buttonStyle(.borderless)
                     .foregroundColor(.accentColor)
                 }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    /// Ring: makes a trusted person's device sound, and shows what became of it.
+    private var ringSection: some View {
+        let state = center.rings[peerId]
+        let ringing = ringProblem == nil && (state == .waiting || state == .sounding)
+        return InfoSection("Ring", footer: "Makes their device sound at full volume for up to a minute, even on silent, so that it or they can be found.") {
+            if let text = ringProblem ?? state.map({ alertStateLabel(kind: .ring, state: $0) }) {
+                Text(text).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                Divider().padding(.leading, 12)
+            }
+            HStack {
+                Button(ringing ? "Stop Ringing" : state == nil && ringProblem == nil ? "Ring" : "Ring Again") {
+                    if ringing { center.stopRinging(peerId) } else { ringProblem = center.ring(peerId) }
+                }
+                .buttonStyle(.borderless)
+                .foregroundColor(ringing ? .red : .accentColor)
                 Spacer()
             }
             .padding(.horizontal, 12)
@@ -177,7 +206,7 @@ struct PeerInfoView: View {
         let trusted = details?.trusted ?? model.knownPeer(peerId)?.isTrusted ?? false
         return InfoSection("Trust", footer: blocked
             ? "Blocked: their messages, broadcasts and calls don't reach you. You still relay their traffic for others."
-            : "Trusted peers skip spam limits and can reach you in Trusted Peers Only mode.") {
+            : "Trusted peers skip spam limits, can reach you in Trusted Peers Only mode, and can make this device sound with Ring and SOS.") {
             if !blocked {
                 Toggle(isOn: Binding(get: { trusted }, set: { model.setTrusted(peerId, $0); reload() })) {
                     Label("Trusted peer", systemImage: "checkmark.shield.fill")

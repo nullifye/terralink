@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import uniffi.terralink_core.AlertState
 import uniffi.terralink_core.CallMode
 import uniffi.terralink_core.CallOutcome
 import uniffi.terralink_core.CallState
@@ -30,6 +31,7 @@ import uniffi.terralink_core.ChatMessage
 import uniffi.terralink_core.DeliveryStatus
 import uniffi.terralink_core.GroupInfo
 import uniffi.terralink_core.LocalIdentity
+import uniffi.terralink_core.LoudAlert
 import uniffi.terralink_core.MailboxUsage
 import uniffi.terralink_core.MessageInfo
 import uniffi.terralink_core.NodeConfig
@@ -277,6 +279,7 @@ object NodeRepository {
         pendingAvatar?.let { uniffi.terralink_core.setAvatar(it) }
         pendingAvatar = null
         _avatar.value = uniffi.terralink_core.getAvatar()
+        AlertCenter.nodeStarted()
         refreshKnown()
         loadChannel(Channel.Emergency)
         refreshGroups()
@@ -304,6 +307,7 @@ object NodeRepository {
         callAudio.stop()
         VoicePlayer.stop()
         uniffi.terralink_core.stopNode()
+        AlertCenter.nodeStopped()
         _running.value = false
         _peers.value = emptyMap()
         _call.value = null
@@ -910,6 +914,7 @@ object NodeRepository {
                     }
                 }
                 CallState.CONNECTED -> {
+                    AlertCenter.callConnected()
                     ringer.stop()
                     ringback.stop()
                     _call.value = ActiveCall(peerId, state, mode, groupId)
@@ -967,6 +972,10 @@ object NodeRepository {
                 refreshUnread()
             }
         }
+
+        override fun onAlert(alert: LoudAlert) = AlertCenter.onAlert(alert)
+        override fun onRingState(peerId: String, state: AlertState) = AlertCenter.onRingState(peerId, state)
+        override fun onSosChanged() = AlertCenter.onSosChanged()
     }
 }
 
@@ -988,5 +997,7 @@ fun describe(e: Throwable): String = when (e) {
     is TerraLinkException.GroupNotFound -> "this group no longer exists here"
     is TerraLinkException.GroupFull -> "groups hold up to 32 people"
     is TerraLinkException.PeerNeedsUpdate -> "the other device needs a newer version of TerraLink"
+    is TerraLinkException.PeerNeedsAlerts -> "the other device needs TerraLink 1.1.0 or later"
+    is TerraLinkException.NoTrustedPeers -> "trust someone first"
     else -> e.message ?: e.javaClass.simpleName
 }

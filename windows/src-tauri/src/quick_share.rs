@@ -446,6 +446,11 @@ pub fn quick_share_open(place: String) -> bool {
     Path::new(&place).is_file() && crate::system::open(&place).is_ok()
 }
 
+/// Keeps the PC from going to sleep. Windows counts the requests, so each `true` needs its `false`.
+pub fn stay_awake(on: bool) {
+    imp::stay_awake(on);
+}
+
 /// Keeps the PC from going to sleep while it is visible or busy.
 #[tauri::command(async)]
 pub fn quick_share_awake(on: bool) {
@@ -556,7 +561,7 @@ mod imp {
         // One request for as long as the app runs. The handle as a number, to keep it in a static.
         static REQUEST: OnceLock<Option<usize>> = OnceLock::new();
         let request = REQUEST.get_or_init(|| {
-            let mut why: Vec<u16> = "Quick Share\0".encode_utf16().collect();
+            let mut why: Vec<u16> = "Quick Share or an active SOS\0".encode_utf16().collect();
             let reason = REASON_CONTEXT {
                 Version: 0, // POWER_REQUEST_CONTEXT_VERSION
                 Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,

@@ -1,6 +1,7 @@
 //! Multi-hop mesh: wire format, distance-vector routing table and duplicate cache.
 
 use crate::{
+    alerts::{AlertKind, AlertState},
     discovery::now_epoch,
     telemetry::{distance_bucket, rssi_to_meters, smooth_rssi, smooth_rtt, RSSI_UNKNOWN},
     transport::LinkTarget,
@@ -590,6 +591,13 @@ pub fn understands_v8(app: &str) -> bool {
     app_at_least(app, V0_8_0)
 }
 
+/// From 1.1.0: loud alerts (`SecurePayload::Alert`).
+const V1_1_0: (u32, u32, u32) = (1, 1, 0);
+
+pub fn understands_v11(app: &str) -> bool {
+    app_at_least(app, V1_1_0)
+}
+
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BatchedChat {
@@ -633,6 +641,23 @@ pub enum SecurePayload {
     /// Round-trip test (0.8.0+): answered with `Pong` carrying the hops the ping took.
     Ping { nonce: u64 },
     Pong { nonce: u64, hops: u8 },
+    /// Ring and SOS (1.1.0+; older builds drop unknown payloads).
+    Alert(AlertOp),
+}
+
+/// A loud alert, its answers and its end. `id` is the sender's own.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum AlertOp {
+    Start {
+        id: u32,
+        kind: AlertKind,
+        /// When it began, by the sender's clock.
+        epoch: u64,
+        /// Latitude, longitude, accuracy in metres.
+        location: Option<(f64, f64, Option<u32>)>,
+    },
+    State { id: u32, state: AlertState },
+    Stop { id: u32 },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

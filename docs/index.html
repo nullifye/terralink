@@ -191,6 +191,7 @@
     <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></g></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 3h3l2 5-2.5 1.5a11 11 0 0 0 7 7L16 14l5 2v3a2 2 0 0 1-2 2A17 17 0 0 1 3 5a2 2 0 0 1 2-2Z"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></g></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7 2.5 8h-17c0-1 2.5-2 2.5-8Z"/><path d="M10 21h4M2 8a9 9 0 0 1 2.5-5M22 8a9 9 0 0 0-2.5-5"/></g></symbol>
     <symbol id="i-radar" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"/></g></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></g></symbol>
     <symbol id="i-mesh" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.5 6h9M6.3 8.2l4.4 7.6M17.7 8.2l-4.4 7.6"/></g></symbol>
@@ -315,6 +316,11 @@
         <h3>Emergency broadcast</h3>
         <p>A pinned channel that reaches every device within 5 hops. Each broadcast is signed, so forged alerts are
           dropped instead of relayed.</p></div>
+      <div class="card"><div class="icon red"><svg><use href="#i-bell"/></svg></div>
+        <h3>SOS &amp; Ring</h3>
+        <p>Hold SOS for 3 seconds and the devices of everyone you trust sound a siren, even on silent, and get your
+          location. Ring does the same for one person, to find them or a lost device. Only people you trust can sound
+          yours, and you can switch it off.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-lock"/></svg></div>
         <h3>End-to-end encryption</h3>
         <p>Every conversation uses the Noise protocol (XX, ChaCha20-Poly1305), and calls get their own keys. Compare a
@@ -436,6 +442,9 @@
           <li><strong>Voice reaches up to 3 hops.</strong> Calls work over Wi-Fi and Bluetooth, directly or through
             up to 3 hops when every device on the way has TerraLink 0.7.0 or later. Over LoRa it's text only, up to
             5 hops, and voice messages wait for a Wi-Fi or Bluetooth route.</li>
+          <li><strong>SOS doesn't replace the emergency services.</strong> It reaches only TerraLink devices on your
+            mesh. A device that is off, asleep, out of range or on Android's "Total silence" can't sound, and both
+            sides need TerraLink 1.1.0 or later.</li>
           <li><strong>Group messages aren't confirmed.</strong> They have no delivery marks, so members out of range
             when a message is sent miss it.</li>
           <li><strong>Quick Share on a Mac needs a shared Wi-Fi.</strong> Mac apps can't send the Bluetooth signal it

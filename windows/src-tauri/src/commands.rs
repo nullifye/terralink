@@ -34,6 +34,8 @@ pub fn describe(e: TerraLinkError) -> String {
         TerraLinkError::GroupNotFound => "This group no longer exists here".into(),
         TerraLinkError::GroupFull => "Groups hold up to 32 people".into(),
         TerraLinkError::PeerNeedsUpdate => "the other device needs TerraLink 0.8.0 or later".into(),
+        TerraLinkError::PeerNeedsAlerts => "the other device needs TerraLink 1.1.0 or later".into(),
+        TerraLinkError::NoTrustedPeers => "trust someone first".into(),
     }
 }
 

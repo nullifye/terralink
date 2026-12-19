@@ -4,6 +4,8 @@
   import { onMount } from 'svelte'
   import { call, inTauri } from './lib/api'
   import { app } from './lib/app.svelte'
+  import { alerts } from './lib/alerts.svelte'
+  import AlertNotice from './components/AlertNotice.svelte'
   import AddPeer from './components/AddPeer.svelte'
   import BlockConfirm from './components/BlockConfirm.svelte'
   import Confirm from './components/Confirm.svelte'
@@ -27,6 +29,7 @@
   import { updater } from './lib/updater.svelte'
   import Settings from './components/Settings.svelte'
   import Sidebar from './components/Sidebar.svelte'
+  import Sos from './components/Sos.svelte'
 
   const params = new URLSearchParams(location.search)
 
@@ -86,6 +89,8 @@
         <MeshMap />
       {:else if app.view.kind === 'quickshare'}
         <QuickShare />
+      {:else if app.view.kind === 'sos'}
+        <Sos />
       {:else}
         {#key app.view.key}
           <Chat channelKey={app.view.key} />
@@ -113,6 +118,7 @@
   {/if}
   {#if app.lora.pinNeeded}<LoraPin />{/if}
   {#if app.call}<CallView call={app.call} />{/if}
+  {#if alerts.list.length}<AlertNotice />{/if}
 {/if}
 
 <style>

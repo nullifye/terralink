@@ -2,6 +2,7 @@
      (the Mac's SetupCheckView). Shown the first time the radio starts, and from Settings. -->
 <script lang="ts">
   import { call } from '../lib/api'
+  import { alerts } from '../lib/alerts.svelte'
   import { app } from '../lib/app.svelte'
   import type { SetupStatus } from '../lib/types'
   import Dialog from './Dialog.svelte'
@@ -16,7 +17,7 @@
     return () => clearInterval(t)
   })
 
-  type Row = { title: string; ready: boolean; optional: boolean; detail: string; fix?: [string, string] }
+  type Row = { title: string; ready: boolean; optional: boolean; detail: string; fix?: [string, string | (() => void)] }
 
   const rows = $derived.by((): Row[] => {
     if (!s) return []
@@ -81,8 +82,19 @@
         detail: s.location ? 'You can share your location in the Emergency Channel.' : 'Needed only to share your location: turn on "Let desktop apps access your location".',
         fix: ['Open location settings', 'ms-settings:privacy-location'],
       },
+      {
+        title: 'Loud alerts',
+        ready: alerts.loud,
+        optional: true,
+        detail: alerts.loud
+          ? 'People you trust can make this PC sound, even when it is muted. Not while it is asleep.'
+          : 'Off: Ring and SOS from people you trust arrive as ordinary notifications.',
+        fix: ['Turn on', () => alerts.setLoud(true)],
+      },
     ]
   })
+
+  const fix = (how: string | (() => void)) => (typeof how === 'string' ? call('open_url', { url: how }) : how())
 
   const allReady = $derived(rows.length > 0 && rows.every((r) => r.ready))
 </script>
@@ -102,7 +114,7 @@
           <div class="caption secondary">{r.detail}</div>
         </div>
         {#if !r.ready && r.fix}
-          <button class="btn" onclick={() => call('open_url', { url: r.fix![1] })}>{r.fix[0]}</button>
+          <button class="btn" onclick={() => fix(r.fix![1])}>{r.fix[0]}</button>
         {/if}
       </div>
     {/each}

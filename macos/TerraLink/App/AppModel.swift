@@ -84,6 +84,15 @@ final class CoreEventBridge: NodeEventHandler {
     func onGroupRemoved(groupId: String) {
         DispatchQueue.main.async { self.model?.groupRemoved(groupId) }
     }
+    func onAlert(alert: LoudAlert) {
+        DispatchQueue.main.async { self.model?.alerts.received(alert) }
+    }
+    func onRingState(peerId: String, state: AlertState) {
+        DispatchQueue.main.async { self.model?.alerts.ringChanged(peerId, state) }
+    }
+    func onSosChanged() {
+        DispatchQueue.main.async { self.model?.alerts.sosChanged() }
+    }
 }
 
 @MainActor
@@ -159,6 +168,8 @@ final class AppModel: ObservableObject {
     let player = VoicePlayer()
     /// The Meshtastic LoRa radio driver.
     let lora = LoraRadio()
+    /// Ring and SOS.
+    let alerts = AlertCenter()
 
     private var bridge: CoreEventBridge?
     private let audio = MacAudioEngine()
@@ -481,6 +492,8 @@ final class AppModel: ObservableObject {
             for p in listPeers() { peers[p.peerId] = p }
             trustedOnly = getTrustedOnlyMode()
             readReceipts = getReadReceipts()
+            alerts.model = self
+            alerts.nodeStarted()
             avatar = getAvatar()
             refreshMailbox()
             player.onError = { [weak self] in self?.lastError = $0 }
@@ -560,6 +573,7 @@ final class AppModel: ObservableObject {
         sound = nil
         audio.stop()
         player.stop()
+        alerts.nodeStopped()
         ble.stop()
         lora.stop()
         stopNode()
@@ -895,6 +909,10 @@ final class AppModel: ObservableObject {
         NSApp.isActive && NSApp.windows.contains { !($0 is NSPanel) && $0.isVisible && !$0.isMiniaturized }
     }
 
+    /// With loud alerts off here, a Ring or an SOS is an ordinary notification.
+    func notifyAlert(_ a: LoudAlert) { notifier.showAlert(a) }
+    func clearAlertNotification(_ a: LoudAlert) { notifier.clearAlert(a) }
+
     /// Called when the user switches away: keep an unanswered call reachable via the floating panel.
     func appResignedActive() {
         if let c = call, c.state == .ringingIncoming {
@@ -904,6 +922,7 @@ final class AppModel: ObservableObject {
 
     /// Called when the app comes to the front: the open conversation is now read.
     func appBecameActive() {
+        alerts.refreshPanel()
         // The in-app call sheet takes over from the floating panel once the window is up.
         if call?.state == .ringingIncoming && windowOnScreen() {
             notifier.cancelIncomingCall()
@@ -996,6 +1015,7 @@ final class AppModel: ObservableObject {
                 NSApp.requestUserAttention(.criticalRequest)
             }
         case .connected:
+            alerts.callConnected()
             notifier.stopRinging()
             ringback.stop()
             notifier.cancelIncomingCall()
@@ -1023,6 +1043,7 @@ final class AppModel: ObservableObject {
             talking = []
             callParticipants = []
             pttActive = false
+            alerts.refreshPanel()
         }
     }
 
@@ -1063,6 +1084,8 @@ func describe(_ error: Error) -> String {
         case .GroupNotFound: return "This group no longer exists here"
         case .GroupFull: return "Groups hold up to 32 people"
         case .PeerNeedsUpdate: return "the other device needs TerraLink 0.8.0 or later"
+        case .PeerNeedsAlerts: return "the other device needs TerraLink 1.1.0 or later"
+        case .NoTrustedPeers: return "trust someone first"
         }
     }
     return error.localizedDescription

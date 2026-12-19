@@ -8,6 +8,7 @@ import type {
 } from './types'
 import { EMERGENCY, groupIdOf, groupKey } from './types'
 import { previewText } from './format'
+import { alerts } from './alerts.svelte'
 import { updater } from './updater.svelte'
 
 export type BeaconMode = 'emergency' | 'eco'
@@ -23,8 +24,8 @@ export interface Confirmation {
   run: () => void
 }
 
-/** What the content pane shows: a conversation (Emergency, a peer or a group), the mesh map, Quick Share or Settings. */
-export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'quickshare' } | { kind: 'settings' }
+/** What the content pane shows: a conversation (Emergency, a peer or a group), the mesh map, Quick Share, SOS or Settings. */
+export type View = { kind: 'channel'; key: string } | { kind: 'map' } | { kind: 'quickshare' } | { kind: 'sos' } | { kind: 'settings' }
 
 const PAGE = 200
 
@@ -171,6 +172,7 @@ class App {
     await on('call-action', (a: string) => (a === 'answer' ? this.acceptIncoming() : a === 'decline' ? this.declineIncoming() : null))
     await on('bluetooth', (b: BluetoothState) => (this.bluetooth = b))
     await on('lora', (l: LoraState) => (this.lora = l))
+    await alerts.init()
     updater.init()
     // The open conversation is read once the window is back in front.
     window.addEventListener('focus', () => this.markSeenIfVisible())
@@ -191,6 +193,7 @@ class App {
       this.trustedOnly = await call<boolean>('trusted_only')
       this.readReceipts = await call<boolean>('read_receipts')
       this.avatar = await call<number>('avatar')
+      await alerts.started()
       await this.refreshMailbox()
       this.bluetooth = await call<BluetoothState>('bluetooth_state')
       this.lora = await call<LoraState>('lora_state')
@@ -352,6 +355,10 @@ class App {
 
   openMap() {
     this.view = { kind: 'map' }
+  }
+
+  openSos() {
+    this.view = { kind: 'sos' }
   }
 
   openQuickShare() {

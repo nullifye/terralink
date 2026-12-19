@@ -13,6 +13,16 @@ pub struct FixResult {
     pub accuracy: Option<f64>,
 }
 
+impl FixResult {
+    pub fn shared(&self) -> terralink_core::SharedLocation {
+        terralink_core::SharedLocation {
+            latitude: self.latitude,
+            longitude: self.longitude,
+            accuracy_m: self.accuracy.map(|a| a.round().clamp(0.0, 99_999.0) as u32),
+        }
+    }
+}
+
 /// The last fix, for "1.2 km NE of you" (used while it is under 10 minutes old).
 #[derive(Default)]
 pub struct Cache(Mutex<Option<(FixResult, Instant)>>);
@@ -23,8 +33,17 @@ impl Cache {
     }
 
     pub fn recent(&self) -> Option<FixResult> {
+        self.younger(600)
+    }
+
+    /// A good fix from the last two minutes.
+    pub fn fresh(&self) -> Option<FixResult> {
+        self.younger(120).filter(|f| f.accuracy.is_some_and(|a| a <= 100.0))
+    }
+
+    fn younger(&self, secs: u64) -> Option<FixResult> {
         let g = self.0.lock().unwrap();
-        g.as_ref().filter(|(_, at)| at.elapsed() <= Duration::from_secs(600)).map(|(f, _)| *f)
+        g.as_ref().filter(|(_, at)| at.elapsed() <= Duration::from_secs(secs)).map(|(f, _)| *f)
     }
 }
 

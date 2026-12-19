@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import my.rfhn.app.terralink.ble.BleBeacon
 import my.rfhn.app.terralink.ble.BleLinks
 import my.rfhn.app.terralink.core.BatteryMonitor
+import my.rfhn.app.terralink.core.AlertCenter
 import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.core.PowerPolicy
 import my.rfhn.app.terralink.core.ServiceLog
@@ -35,6 +36,9 @@ import uniffi.terralink_core.CallState
 class TerraLinkService : Service() {
     companion object {
         const val ACTION_DECLINE = "my.rfhn.app.terralink.DECLINE"
+        const val ACTION_SILENCE = "my.rfhn.app.terralink.SILENCE"
+        const val EXTRA_PEER = "peer"
+        const val EXTRA_ALERT = "alert"
         private const val EXTRA_CAUSE = "cause"
 
         /** Throws IllegalStateException when Android refuses a start from the background (12+). */
@@ -123,8 +127,8 @@ class TerraLinkService : Service() {
         val scope = NodeRepository.scope
         jobs += scope.launch { NodeRepository.longRange.collectLatest { ble?.setLongRange(it) } }
         jobs += scope.launch {
-            combine(NodeRepository.effectiveMode, NodeRepository.call) { mode, call ->
-                PowerPolicy.keepAwake(mode, inCall = call != null)
+            combine(NodeRepository.effectiveMode, NodeRepository.call, AlertCenter.sos) { mode, call, sos ->
+                PowerPolicy.keepAwake(mode, inCall = call != null, sos = sos != null)
             }.collectLatest { KeepAwake.hold(it) }
         }
         jobs += scope.launch {
@@ -157,6 +161,11 @@ class TerraLinkService : Service() {
             ServiceLog.add("started: ${(cause ?: StartCause.SYSTEM).label}, ${NodeRepository.effectiveMode.value.label}")
         }
         if (intent?.action == ACTION_DECLINE) NodeRepository.declineCall()
+        if (intent?.action == ACTION_SILENCE) {
+            val peer = intent.getStringExtra(EXTRA_PEER)
+            val id = intent.getIntExtra(EXTRA_ALERT, 0)
+            AlertCenter.alerts.value.firstOrNull { it.peerId == peer && it.id.toInt() == id }?.let(AlertCenter::silence)
+        }
         return START_STICKY
     }
 

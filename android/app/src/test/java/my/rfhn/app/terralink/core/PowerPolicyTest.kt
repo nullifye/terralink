@@ -33,6 +33,7 @@ class PowerPolicyTest {
     fun emergencyAndCallsStayAwake() {
         assertTrue(PowerPolicy.keepAwake(BeaconMode.EMERGENCY, inCall = false))
         assertTrue(PowerPolicy.keepAwake(BeaconMode.ECO, inCall = true))
+        assertTrue(PowerPolicy.keepAwake(BeaconMode.ECO, inCall = false, sos = true))
         assertFalse(PowerPolicy.keepAwake(BeaconMode.ECO, inCall = false))
     }
 

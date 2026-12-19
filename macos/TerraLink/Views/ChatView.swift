@@ -319,7 +319,7 @@ struct ChatView: View {
                 .buttonStyle(.plain)
                 .help("Peer info")
                 .sheet(isPresented: $showInfo) {
-                    PeerInfoView(peerId: id).environmentObject(model)
+                    PeerInfoView(peerId: id).environmentObject(model).environmentObject(model.alerts)
                 }
                 Spacer()
                 // Calls work up to 3 hops away; the core says when they can reach this peer.

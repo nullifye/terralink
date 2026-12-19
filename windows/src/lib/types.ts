@@ -330,6 +330,40 @@ export interface SetupStatus {
   notifications: boolean
 }
 
+// ---- Ring and SOS ----
+
+/** As the core names them. */
+export type AlertState =
+  | 'Waiting' | 'Sounding' | 'OnScreen' | 'TotalSilence' | 'Silenced' | 'OnMyWay' | 'Finished' | 'NoAnswer' | 'MessageOnly' | 'Stopped'
+
+/** From someone else. */
+export interface LoudAlert {
+  id: number
+  peerId: string
+  name: string
+  kind: 'Ring' | 'Sos'
+  loud: boolean
+  soundSecs: number
+  startedEpoch: number
+  location: SharedLocation | null
+  active: boolean
+}
+
+export interface ShownAlerts {
+  alerts: LoudAlert[]
+  sounding: number | null
+}
+
+/** `hush` stops the sound only; `close` also takes the alert off the screen. */
+export type AlertAction = 'hush' | 'close' | 'onMyWay'
+
+/** This PC's own SOS. */
+export interface ActiveSos {
+  startedEpoch: number
+  location: SharedLocation | null
+  people: { peerId: string; name: string; state: AlertState; label: string }[]
+}
+
 export interface Release {
   version: string
   notes: string

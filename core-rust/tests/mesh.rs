@@ -8,8 +8,8 @@ use std::{
 };
 use terralink_core::{
     meshtastic::{encode_from_radio as fake_radio, BROADCAST},
-    CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, GroupInfo, LinkDelegate, LinkKind, Node, NodeConfig,
-    NodeEventHandler, PeerInfo, RadioDelegate, SoundMode, TerraLinkError, FRAME_SAMPLES,
+    ActiveSos, AlertKind, AlertState, CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, GroupInfo, LinkDelegate, LinkKind, LoudAlert, Node,
+    NodeConfig, NodeEventHandler, PeerInfo, RadioDelegate, SharedLocation, SoundMode, TerraLinkError, FRAME_SAMPLES,
 };
 
 #[derive(Default)]
@@ -26,6 +26,8 @@ struct Recorder {
     participants: Mutex<Vec<Vec<String>>>,
     groups: Mutex<Vec<GroupInfo>>,
     groups_removed: Mutex<Vec<String>>,
+    alerts: Mutex<Vec<LoudAlert>>,
+    rings: Mutex<Vec<(String, AlertState)>>,
 }
 
 impl Recorder {
@@ -69,6 +71,13 @@ impl NodeEventHandler for Recorder {
     fn on_group_removed(&self, group_id: String) {
         self.groups_removed.lock().unwrap().push(group_id);
     }
+    fn on_alert(&self, alert: LoudAlert) {
+        self.alerts.lock().unwrap().push(alert);
+    }
+    fn on_ring_state(&self, peer_id: String, state: AlertState) {
+        self.rings.lock().unwrap().push((peer_id, state));
+    }
+    fn on_sos_changed(&self) {}
 }
 
 fn start(name: &str) -> (Node, Arc<Recorder>) {
@@ -2006,4 +2015,100 @@ fn a_mailbox_hands_messages_to_a_peer_who_was_away() {
     thread::sleep(Duration::from_secs(5));
     assert_eq!(status_of(&a, &cid, &later), Some(DeliveryStatus::Pending));
     assert_eq!(b.mailbox_usage().messages, 0);
+}
+
+fn last_alert(r: &Recorder) -> Option<LoudAlert> {
+    r.alerts.lock().unwrap().last().cloned()
+}
+
+fn sos_state(n: &Node, id: &str) -> Option<AlertState> {
+    n.active_sos().and_then(|s: ActiveSos| s.people.into_iter().find(|p| p.peer_id == id)).map(|p| p.state)
+}
+
+#[test]
+fn a_ring_needs_trust_on_both_sides_and_crosses_a_relay() {
+    let v = chain(&["RingAlpha", "RingBravo", "RingCharlie"], "1.1.0");
+    let ((a, ra), (b, _rb), (c, rc)) = (&v[0], &v[1], &v[2]);
+    wait_both(a, c, 2);
+    assert_eq!(a.ring_peer(c.peer_id()), Err(TerraLinkError::InvalidInput), "not someone A trusts");
+    trust(a, &[b, c]);
+
+    // C doesn't trust A: nothing happens there, and A isn't told why.
+    a.ring_peer(c.peer_id()).unwrap();
+    wait_until("no answer", Duration::from_secs(25), || a.ring_state(c.peer_id()) == Some(AlertState::NoAnswer));
+    assert!(rc.alerts.lock().unwrap().is_empty());
+
+    trust(c, &[a]);
+    thread::sleep(Duration::from_secs(5));
+    a.ring_peer(c.peer_id()).unwrap();
+    wait_until("C rings", Duration::from_secs(25), || last_alert(rc).is_some_and(|x| x.active));
+    let x = last_alert(rc).unwrap();
+    assert_eq!((x.kind, x.loud, x.name.as_str(), x.peer_id.as_str()), (AlertKind::Ring, true, "RingAlpha", a.peer_id()));
+    c.answer_alert(a.peer_id(), x.id, AlertState::Sounding);
+    wait_until("A hears so", Duration::from_secs(10), || a.ring_state(c.peer_id()) == Some(AlertState::Sounding));
+    a.stop_ring(c.peer_id());
+    wait_until("it stops at C", Duration::from_secs(10), || last_alert(rc).is_some_and(|x| !x.active));
+    assert_eq!(rc.alerts.lock().unwrap().iter().filter(|x| x.active).count(), 1, "rang once");
+    assert!(c.active_alerts().is_empty());
+    assert_eq!(ra.rings.lock().unwrap().last().map(|r| r.1), Some(AlertState::Stopped));
+}
+
+#[test]
+fn an_sos_alerts_trusted_people_late_comers_and_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("tl-test-sos-{}", uuid_like())).to_string_lossy().to_string();
+    let tmp = |n: &str| std::env::temp_dir().join(format!("tl-test-{n}-{}", uuid_like())).to_string_lossy().to_string();
+    let (a, _) = start_in("SosAlpha", &dir, 0, "1.1.0");
+    let (b, rb) = start_in("SosBravo", &tmp("sb"), 0, "1.1.0");
+    let (old, rold) = start_in("SosOld", &tmp("so"), 0, "1.0.0");
+    let (late, rlate) = start_in("SosLate", &tmp("sl"), 0, "1.1.0");
+    let (stranger, rs) = start_in("SosStranger", &tmp("ss"), 0, "1.1.0");
+    assert_eq!(a.send_sos(None), Err(TerraLinkError::NoTrustedPeers));
+    for n in [&b, &old, &late] {
+        a.set_peer_trusted(n.peer_id(), true).unwrap();
+        n.set_peer_trusted(a.peer_id(), true).unwrap();
+    }
+    b.set_loud_alerts(false);
+    for n in [&b, &old, &stranger] {
+        n.register_external_peer("127.0.0.1", a.port()).unwrap();
+        wait_both(&a, n, 1);
+    }
+
+    a.send_sos(None).unwrap();
+    wait_until("B is alerted", Duration::from_secs(15), || last_alert(&rb).is_some());
+    let x = last_alert(&rb).unwrap();
+    assert_eq!((x.kind, x.active, x.loud, x.location), (AlertKind::Sos, true, false, None), "loud alerts are off there");
+    let texts = |r: &Recorder| r.messages.lock().unwrap().iter().map(|m| m.text.clone()).collect::<Vec<_>>();
+    wait_until("both get the message", Duration::from_secs(15), || {
+        texts(&rb).contains(&"SOS, I need help".into()) && texts(&rold).contains(&"SOS, I need help".into())
+    });
+    wait_until("the old one is marked", Duration::from_secs(10), || sos_state(&a, old.peer_id()) == Some(AlertState::MessageOnly));
+    assert!(rold.alerts.lock().unwrap().is_empty());
+
+    // The location turns up later, and B answers.
+    let here = SharedLocation { latitude: 3.07, longitude: 101.5, accuracy_m: Some(12) };
+    a.set_sos_location(here);
+    wait_until("B sees where", Duration::from_secs(15), || last_alert(&rb).is_some_and(|x| x.location == Some(here)));
+    b.answer_alert(a.peer_id(), x.id, AlertState::OnMyWay);
+    wait_until("A hears B is coming", Duration::from_secs(10), || sos_state(&a, b.peer_id()) == Some(AlertState::OnMyWay));
+    assert_eq!(sos_state(&a, late.peer_id()), Some(AlertState::Waiting));
+
+    // A restarts; then the last one comes into range.
+    a.stop();
+    drop(a);
+    let (a, ra) = start_in("SosAlpha", &dir, 0, "1.1.0");
+    assert_eq!(a.active_sos().map(|s| s.location), Some(Some(here)));
+    late.register_external_peer("127.0.0.1", a.port()).unwrap();
+    wait_until("the late one is alerted", Duration::from_secs(25), || last_alert(&rlate).is_some_and(|x| x.location == Some(here)));
+    let y = last_alert(&rlate).unwrap();
+    assert_eq!(y.id, x.id, "the same SOS");
+
+    a.end_sos();
+    assert!(a.active_sos().is_none());
+    wait_until("it ends there", Duration::from_secs(15), || last_alert(&rlate).is_some_and(|x| !x.active));
+    wait_until("and says so", Duration::from_secs(15), || texts(&rlate).contains(&"I'm safe now".into()));
+    assert!(rs.alerts.lock().unwrap().is_empty() && texts(&rs).is_empty(), "strangers see nothing");
+    assert!(!texts(&ra).is_empty());
+    a.stop();
+    let (a, _) = start_in("SosAlpha", &dir, 0, "1.1.0");
+    assert!(a.active_sos().is_none());
 }

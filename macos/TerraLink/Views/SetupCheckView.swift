@@ -9,6 +9,7 @@ import UserNotifications
 /// Shown the first time the radio starts, and from Help › Setup Check….
 struct SetupCheckView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var center: AlertCenter
     @Environment(\.dismiss) private var dismiss
     @State private var notifications: UNAuthorizationStatus = .notDetermined
     @State private var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
@@ -56,6 +57,14 @@ struct SetupCheckView: View {
                     detail: notificationsReady ? "Messages and calls alert you when TerraLink is in the background."
                         : "Without them you miss messages and calls while TerraLink is in the background.",
                     fix: notificationsReady ? nil : ("Allow Notifications", allowNotifications)
+                )
+                Divider()
+                CheckRow(
+                    state: center.loud ? .ready : .missing(optional: true),
+                    title: "Loud alerts",
+                    detail: center.loud ? "People you trust can make this Mac sound, even when it is muted. Not while it is asleep."
+                        : "Off: Ring and SOS from people you trust arrive as ordinary notifications.",
+                    fix: center.loud ? nil : ("Turn On", { center.setLoud(true) })
                 )
             }
             .background(Color.secondary.opacity(0.08))

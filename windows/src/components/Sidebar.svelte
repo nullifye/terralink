@@ -10,6 +10,7 @@
   import PeerRow from './PeerRow.svelte'
   import ProfileAvatar from './ProfileAvatar.svelte'
   import { previewText } from '../lib/format'
+  import { alerts } from '../lib/alerts.svelte'
   import { quickShare } from '../lib/quickshare.svelte'
   import { updater } from '../lib/updater.svelte'
 
@@ -104,6 +105,14 @@
         <div class="caption secondary">All reachable nodes</div>
       </div>
       {#if app.unread[EMERGENCY]}<span class="info-badge critical">{app.unread[EMERGENCY]}</span>{/if}
+    </div>
+    <div class="item" class:selected={app.view.kind === 'sos'} role="button" tabindex="0"
+      onclick={() => app.openSos()} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), app.openSos())}>
+      <div class="row-icon"><span class="sos">SOS</span></div>
+      <div class="text">
+        <div class="body-strong">SOS</div>
+        <div class="caption" style="color:{alerts.sos ? 'var(--critical)' : 'var(--text-2)'}">{alerts.sos ? 'Active: click to see who answered' : 'Siren on the devices of people you trust'}</div>
+      </div>
     </div>
     <div class="item" class:selected={app.view.kind === 'map'} role="button" tabindex="0"
       onclick={() => app.openMap()} onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), app.openMap())}>
@@ -322,6 +331,7 @@
     background: var(--accent);
     transform: translateY(-50%);
   }
+  .sos { display: grid; place-items: center; flex: none; width: 22px; height: 22px; border-radius: 11px; background: #c42b1c; color: #fff; font: 700 8px/1 var(--font); }
   .row-icon { width: 20px; display: flex; justify-content: center; }
   .with-action {
     display: flex;

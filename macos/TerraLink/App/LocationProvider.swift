@@ -16,6 +16,19 @@ final class LocationProvider: NSObject, CLLocationManagerDelegate {
     private var timeout: Task<Void, Never>?
     private var lastFix: CLLocation?
 
+    enum Access { case allowed, ask, denied }
+    var onAccessChange: (() -> Void)?
+
+    var access: Access {
+        switch manager.authorizationStatus {
+        case .notDetermined: return .ask
+        case .denied, .restricted: return .denied
+        default: return .allowed
+        }
+    }
+
+    func ask() { manager.requestWhenInUseAuthorization() }
+
     override private init() {
         super.init()
         manager.delegate = self
@@ -28,19 +41,20 @@ final class LocationProvider: NSObject, CLLocationManagerDelegate {
         return l
     }
 
-    private var authorized: Bool {
-        switch manager.authorizationStatus {
-        case .notDetermined, .denied, .restricted: return false
-        default: return true
-        }
-    }
+    private var authorized: Bool { access == .allowed }
 
     private var authorizedCached: CLLocation? { authorized ? manager.location : nil }
 
+    /// A good fix from the last two minutes, without waiting for one.
+    var fresh: CLLocation? {
+        guard let l = authorizedCached, -l.timestamp.timeIntervalSinceNow <= 120,
+              l.horizontalAccuracy >= 0, l.horizontalAccuracy <= 100 else { return nil }
+        return l
+    }
+
     /// A current fix: a fresh, accurate cached one, or a new one within 30 seconds.
     func current() async throws -> CLLocation {
-        if let l = authorizedCached, -l.timestamp.timeIntervalSinceNow <= 120,
-           l.horizontalAccuracy >= 0, l.horizontalAccuracy <= 100 {
+        if let l = fresh {
             lastFix = l
             return l
         }
@@ -78,6 +92,7 @@ final class LocationProvider: NSObject, CLLocationManagerDelegate {
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         Task { @MainActor in
+            self.onAccessChange?()
             if self.waiting != nil && manager.authorizationStatus != .notDetermined { self.proceed() }
         }
     }

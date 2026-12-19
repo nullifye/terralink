@@ -43,11 +43,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.AlertCenter
 import my.rfhn.app.terralink.core.NodeRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import uniffi.terralink_core.AlertKind
+import uniffi.terralink_core.AlertState
 import uniffi.terralink_core.PeerDetails
+import uniffi.terralink_core.alertStateLabel
 import kotlin.math.roundToInt
 
 /** iOS-style "contact info" sheet opened from the chat header. */
@@ -152,6 +156,7 @@ fun PeerInfoSheet(peerId: String, onDismiss: () -> Unit) {
                 }
 
                 PingSection(peerId)
+                if (k?.isTrusted == true && !k.isBlocked) RingSection(peerId)
             }
 
             SectionHeader("Security")
@@ -273,4 +278,28 @@ private fun PingSection(peerId: String) {
         }
     }
     SectionFooter("Sends an encrypted ping and times the answer.")
+}
+
+/** "Ring": makes a trusted person's device sound, and shows what became of it. */
+@Composable
+private fun RingSection(peerId: String) {
+    val rings by AlertCenter.rings.collectAsStateWithLifecycle()
+    val state = rings[peerId]
+    var problem by remember(peerId) { mutableStateOf<String?>(null) }
+    val ringing = problem == null && (state == AlertState.WAITING || state == AlertState.SOUNDING)
+    SectionHeader("Ring")
+    GroupCard {
+        (problem ?: state?.let { alertStateLabel(AlertKind.RING, it) })?.let {
+            Text(it, color = tl.secondary, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+            RowDivider(16.dp)
+        }
+        Text(
+            if (ringing) "Stop ringing" else if (state == null && problem == null) "Ring" else "Ring again",
+            color = if (ringing) tl.red else tl.accent, fontSize = 15.sp,
+            modifier = Modifier.fillMaxWidth()
+                .clickable { if (ringing) AlertCenter.stopRing(peerId) else problem = AlertCenter.ring(peerId) }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        )
+    }
+    SectionFooter("Makes their device sound at full volume for up to a minute, even on silent, so that it or they can be found.")
 }

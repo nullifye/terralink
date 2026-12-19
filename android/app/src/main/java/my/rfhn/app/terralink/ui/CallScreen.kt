@@ -238,7 +238,7 @@ private fun Stat(label: String, value: String) {
 }
 
 @Composable
-private fun RoundAction(icon: ImageVector, label: String, color: Color, onClick: () -> Unit) {
+fun RoundAction(icon: ImageVector, label: String, color: Color, onClick: () -> Unit) {
     LabeledColumn(label) {
         FilledIconButton(
             onClick = onClick,

@@ -1,5 +1,6 @@
 //! TerraLink core engine (shared by the Android and macOS apps through UniFFI).
 
+mod alerts;
 mod antispam;
 mod audio;
 mod clip;
@@ -18,6 +19,7 @@ mod storage;
 mod telemetry;
 mod transport;
 
+pub use alerts::{alert_sound, alert_state_label, ActiveSos, AlertKind, AlertPerson, AlertState, LoudAlert};
 pub use audio::{AudioPipeline, FRAME_SAMPLES, SAMPLE_RATE};
 pub use labels::{BatteryLevel, PeerStatus, RouteKind};
 pub use location::{location_from_you, location_preview, split_location, with_location, LocatedText, SharedLocation};
@@ -68,6 +70,10 @@ pub enum TerraLinkError {
     GroupFull,
     #[error("The other device needs TerraLink 0.8.0 or later")]
     PeerNeedsUpdate,
+    #[error("The other device needs TerraLink 1.1.0 or later")]
+    PeerNeedsAlerts,
+    #[error("Trust someone first")]
+    NoTrustedPeers,
 }
 
 #[derive(Clone, Debug)]
@@ -485,6 +491,12 @@ pub trait NodeEventHandler: Send + Sync {
     fn on_group_updated(&self, group: GroupInfo);
     /// This device left a group or was removed from it.
     fn on_group_removed(&self, group_id: String);
+    /// A trusted person rings this device or needs help; also when that changed or ended.
+    fn on_alert(&self, alert: LoudAlert);
+    /// The device this one is ringing answered, or didn't.
+    fn on_ring_state(&self, peer_id: String, state: AlertState);
+    /// Something about this device's own SOS changed: read it again with `active_sos`.
+    fn on_sos_changed(&self);
 }
 
 /// Moves bytes over the platform's Bluetooth links. Called on the core's network thread or the
@@ -971,6 +983,66 @@ pub fn delete_emergency_history() {
 
 pub fn ping_peer(peer_id: String) -> Result<PingResult, TerraLinkError> {
     node()?.ping_peer(&peer_id)
+}
+
+/// Makes a trusted person's device sound at full volume, so that it can be found.
+pub fn ring_peer(peer_id: String) -> Result<(), TerraLinkError> {
+    node()?.ring_peer(&peer_id)
+}
+
+pub fn stop_ring(peer_id: String) {
+    if let Ok(n) = node() {
+        n.stop_ring(&peer_id);
+    }
+}
+
+pub fn ring_state(peer_id: String) -> Option<AlertState> {
+    node().ok()?.ring_state(&peer_id)
+}
+
+/// Alerts every trusted person, and sends each the message (with the location, when known).
+pub fn send_sos(location: Option<SharedLocation>) -> Result<(), TerraLinkError> {
+    node()?.send_sos(location)
+}
+
+/// A location found after the SOS went out: follows in a second message.
+pub fn set_sos_location(location: SharedLocation) {
+    if let Ok(n) = node() {
+        n.set_sos_location(location);
+    }
+}
+
+/// "I'm safe": stops the sirens and says so.
+pub fn end_sos() {
+    if let Ok(n) = node() {
+        n.end_sos();
+    }
+}
+
+pub fn active_sos() -> Option<ActiveSos> {
+    node().ok()?.active_sos()
+}
+
+/// Alerts from others that are still going on, newest first.
+pub fn active_alerts() -> Vec<LoudAlert> {
+    node().map(|n| n.active_alerts()).unwrap_or_default()
+}
+
+/// What this device did with an alert, or what the person here answered.
+pub fn answer_alert(peer_id: String, id: u32, state: AlertState) {
+    if let Ok(n) = node() {
+        n.answer_alert(&peer_id, id, state);
+    }
+}
+
+pub fn set_loud_alerts(enabled: bool) {
+    if let Ok(n) = node() {
+        n.set_loud_alerts(enabled);
+    }
+}
+
+pub fn get_loud_alerts() -> bool {
+    node().map(|n| n.loud_alerts()).unwrap_or(true)
 }
 
 pub fn get_message_info(message_id: String) -> Option<MessageInfo> {

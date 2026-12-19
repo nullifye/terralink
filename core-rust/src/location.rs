@@ -33,7 +33,7 @@ pub struct LocatedText {
     pub location: Option<SharedLocation>,
 }
 
-fn valid(lat: f64, lon: f64) -> bool {
+pub(crate) fn valid(lat: f64, lon: f64) -> bool {
     lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
 }
 
