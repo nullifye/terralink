@@ -107,7 +107,7 @@ class TerraLinkService : Service() {
             this,
             onAddress = { ip, port -> NodeRepository.addPeer(ip, port.toUShort()) },
             onRssi = { prefix, rssi -> NodeRepository.updateRssi(prefix, rssi) },
-            onLinkCandidate = { prefix, device, psm, bothIp, coded -> links?.onSighting(prefix, device, psm, bothIp, coded) },
+            onLinkCandidate = { prefix, device, ad, bothIp, coded -> links?.onSighting(prefix, device, ad.psm, bothIp, coded, ad.pcLinks) },
             onBluetoothState = { on ->
                 if (on) links?.start() else links?.stop()
                 NodeRepository.refreshConnectivity()

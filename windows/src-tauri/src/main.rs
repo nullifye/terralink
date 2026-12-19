@@ -9,6 +9,8 @@ mod audio;
 // The beacon codec is used only by the Windows beacon (and the tests) elsewhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ble;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ble_links;
 mod commands;
 mod events;
 mod location;

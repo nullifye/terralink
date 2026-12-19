@@ -15,6 +15,7 @@ mod mesh;
 #[doc(hidden)]
 pub mod meshtastic;
 mod node;
+mod packets;
 mod quick_share;
 mod storage;
 mod telemetry;
@@ -25,6 +26,7 @@ pub use audio::{AudioPipeline, FRAME_SAMPLES, SAMPLE_RATE};
 pub use labels::{BatteryLevel, PeerStatus, RouteKind};
 pub use location::{location_from_you, location_preview, split_location, with_location, LocatedText, SharedLocation};
 pub use node::Node;
+pub use packets::{link_answer_uuid, link_write_uuid, LinkPacket, LinkPackets};
 pub use quick_share::{
     quick_share_describe, quick_share_max_text, quick_share_service_type, QuickShare, QuickShareAnnouncement, QuickShareBleAdvert, QuickShareBleDevice, QuickShareBluetooth, QuickShareInbox, QuickShareNetwork, QuickShareDevice, QuickShareError, QuickShareEvent,
     QuickShareEvents, QuickShareFile, QuickShareKind, QuickShareOpenFile, QuickShareSlot, QuickShareStorage, QuickShareText,

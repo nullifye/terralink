@@ -20,6 +20,9 @@ namespace terralink_core {
     // ---- Bluetooth links (BLE L2CAP, run by the platform) ------------------
     // The platform moves raw stream bytes; the core frames, identifies and routes.
     void set_link_delegate(LinkDelegate delegate);
+    // The characteristics of a Bluetooth link to a PC (see LinkPackets).
+    string link_write_uuid();
+    string link_answer_uuid();
     // Link ids must not be reused while the app runs. The core sends its hello at once.
     void link_opened(u32 link_id, boolean outgoing);
     void link_data(u32 link_id, bytes data);
@@ -629,6 +632,24 @@ callback interface LinkDelegate {
     boolean send_voice(u32 link_id, bytes data);
     void link_realtime(u32 link_id, boolean realtime);
     void close_link(u32 link_id);
+};
+
+// The packets of one Bluetooth link to or from a PC, which go through two GATT characteristics
+// because Windows gives apps no L2CAP channels. A new link needs a new one.
+interface LinkPackets {
+    constructor();
+    bytes opening(u32 max_packet); // first packet, from the device that connected
+    bytes closing();
+    sequence<bytes> cut(bytes data, u32 max_packet); // to send in this order
+    LinkPacket read(bytes packet);
+};
+
+[Enum]
+interface LinkPacket {
+    Open(u32 max_packet);
+    Data(bytes bytes);
+    Close();
+    Broken(); // one went missing: close the link
 };
 
 // Implemented by the platform's LoRa radio driver: queues one ToRadio value for

@@ -41,6 +41,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Calls ride the same links: voice frames have their own short queue, written ahead of other
  * frames, and a link carrying a call asks for a fast connection interval.
+ *
+ * Windows opens no L2CAP channels, so links to PCs go through GATT instead: see [PcLink].
  */
 @RequiresApi(Build.VERSION_CODES.Q)
 class BleLinks(
@@ -97,7 +99,32 @@ class BleLinks(
     @Volatile private var running = false
     @Volatile var ownPrefix: String = ""
 
-    private inner class Link(val id: Int, val socket: BluetoothSocket, val le: LeConnection?) {
+    /** What carries a link's bytes. Reading and writing block. */
+    interface Pipe {
+        /** Frames are put together up to this size before writing (0 = each on its own). */
+        val room: Int
+        /** Null when the link has ended. */
+        fun read(): ByteArray?
+        /** Throws an IOException when the link has ended. */
+        fun write(data: ByteArray)
+        fun close()
+    }
+
+    private class Channel(val socket: BluetoothSocket) : Pipe {
+        private val buf = ByteArray(READ_BUFFER)
+        override val room get() = 0
+        override fun read(): ByteArray? {
+            val n = socket.inputStream.read(buf)
+            return if (n < 0) null else buf.copyOf(n)
+        }
+        override fun write(data: ByteArray) {
+            socket.outputStream.write(data)
+            socket.outputStream.flush()
+        }
+        override fun close() = socket.close()
+    }
+
+    private inner class Link(val id: Int, val pipe: Pipe, val le: LeConnection?) {
         val closed = AtomicBoolean(false)
         private var reading: ScheduledFuture<*>? = null
 
@@ -135,17 +162,14 @@ class BleLinks(
 
         fun startReader() {
             Thread({
-                val buf = ByteArray(READ_BUFFER)
                 var prio = false
                 try {
-                    val input = socket.inputStream
                     while (!closed.get()) {
-                        val n = input.read(buf)
-                        if (n < 0) break
+                        val data = pipe.read() ?: break
                         prio = applyPriority(prio)
-                        if (n > 0) {
+                        if (data.isNotEmpty()) {
                             KeepAwake.burst() // time to answer before the phone sleeps again
-                            uniffi.terralink_core.linkData(id.toUInt(), buf.copyOf(n))
+                            uniffi.terralink_core.linkData(id.toUInt(), data)
                         }
                     }
                 } catch (_: IOException) {
@@ -159,21 +183,27 @@ class BleLinks(
             Thread({
                 var prio = false
                 try {
-                    val out = socket.outputStream
                     while (true) {
                         val data = synchronized(lock) {
                             while (!closed.get() && voice.isEmpty() && frames.isEmpty()) lock.wait()
-                            if (closed.get()) null else voice.removeFirstOrNull() ?: frames.removeFirst()
+                            if (closed.get()) null else nextFrames()
                         } ?: break
                         prio = applyPriority(prio)
-                        out.write(data)
-                        out.flush()
+                        pipe.write(data)
                     }
                 } catch (_: IOException) {
                     close(notifyCore = true)
                 } catch (_: InterruptedException) {
                 }
             }, "tl-ble-w$id").apply { isDaemon = true }.start()
+        }
+
+        /** What to write next, with the lock held: voice first, and as many whole frames as fit. */
+        private fun nextFrames(): ByteArray {
+            val from = if (voice.isEmpty()) frames else voice
+            var out = from.removeFirst()
+            while (from.isNotEmpty() && out.size + from.first().size <= pipe.room) out += from.removeFirst()
+            return out
         }
 
         fun send(data: ByteArray): Boolean = synchronized(lock) {
@@ -202,7 +232,7 @@ class BleLinks(
                 frames.clear()
                 lock.notifyAll()
             }
-            runCatching { socket.close() }
+            runCatching { pipe.close() }
             closeGatt(le?.gatt)
             closeGatt(priorityLe?.gatt)
             priorityLe = null
@@ -231,6 +261,11 @@ class BleLinks(
     override fun linkRealtime(linkId: UInt, realtime: Boolean) {
         val link = links[linkId.toInt()] ?: return
         link.realtime = realtime
+        val pipe = link.pipe
+        if (pipe is PcLink) {
+            pipe.setFast(realtime)
+            return
+        }
         val own = link.le
         if (own != null) {
             runCatching {
@@ -250,10 +285,10 @@ class BleLinks(
             closeGatt(le?.gatt)
             return
         }
-        if (link.priorityLe != null) return
+        if (link.priorityLe != null || pipe !is Channel) return
         val le = LeConnection("link $linkId", onCoded = false, linkId = linkId.toInt(), highPriority = true)
         val gatt = runCatching {
-            link.socket.remoteDevice.connectGatt(context, false, le, BluetoothDevice.TRANSPORT_LE)
+            pipe.socket.remoteDevice.connectGatt(context, false, le, BluetoothDevice.TRANSPORT_LE)
         }.getOrNull() ?: return
         le.gatt = gatt
         if (link.closed.get() || !link.realtime) {
@@ -293,7 +328,7 @@ class BleLinks(
                     break
                 }
                 Log.i(TAG, "incoming Bluetooth link open")
-                register(socket, outgoing = false, le = null)
+                register(Channel(socket), outgoing = false, le = null)
             }
         }, "tl-ble-accept").apply { isDaemon = true }.start()
     }
@@ -316,9 +351,9 @@ class BleLinks(
         tuner.shutdownNow()
     }
 
-    private fun register(socket: BluetoothSocket, outgoing: Boolean, le: LeConnection?) {
+    private fun register(pipe: Pipe, outgoing: Boolean, le: LeConnection?) {
         val id = nextId.getAndIncrement()
-        val link = Link(id, socket, le)
+        val link = Link(id, pipe, le)
         links[id] = link
         // The core must know the link before any bytes arrive from it.
         uniffi.terralink_core.linkOpened(id.toUInt(), outgoing)
@@ -332,15 +367,21 @@ class BleLinks(
 
     // ------------------------------------------------------------ client
 
-    /** A TerraLink advert with a PSM was seen: connect if the core wants a link to that peer. */
+    /**
+     * A TerraLink advert with a PSM, or of a PC that takes links, was seen: connect if the core
+     * wants a link to that peer.
+     */
     @SuppressLint("MissingPermission")
-    fun onSighting(prefix: String, device: BluetoothDevice, psm: Int, bothHaveIp: Boolean, coded: Boolean = false) {
-        if (psm <= 0 || !running || prefix in dialing) return
+    fun onSighting(
+        prefix: String, device: BluetoothDevice, psm: Int, bothHaveIp: Boolean, coded: Boolean = false, pc: Boolean = false,
+    ) {
+        if ((psm <= 0 && !pc) || !running || prefix in dialing) return
         if (coded) longRangePeers.add(prefix)
         val now = System.currentTimeMillis()
         val s = sightings.getOrPut(prefix) { longArrayOf(now, 0L) }
         if (now - s[1] < RETRY_MS) return
-        if (ownPrefix > prefix && now - s[0] < DEFER_MS) return
+        // A PC never dials: no need to let it go first.
+        if (!pc && ownPrefix > prefix && now - s[0] < DEFER_MS) return
         if (bothHaveIp && now - s[0] < IP_GRACE_MS) return
         if (!uniffi.terralink_core.linkWanted(prefix)) {
             // Reachable already: count the peer as new when it is next wanted.
@@ -353,6 +394,12 @@ class BleLinks(
             dialer.execute {
                 var le: LeConnection? = null
                 try {
+                    if (pc) {
+                        Log.i(TAG, "dialing the PC $prefix")
+                        val link = PcLink.open(context, device) ?: throw IOException("no link service")
+                        if (running) register(link, outgoing = true, le = null) else link.close()
+                        return@execute
+                    }
                     Log.i(TAG, "dialing $prefix on PSM $psm${if (coded) " over Long Range" else ""}")
                     // Peers with Long Range get an LE connection we can switch PHY on.
                     if (coded || prefix in longRangePeers) {
@@ -366,7 +413,7 @@ class BleLinks(
                         socket.close()
                         closeGatt(le?.gatt)
                     } else {
-                        register(socket, outgoing = true, le = le)
+                        register(Channel(socket), outgoing = true, le = le)
                     }
                     le = null
                 } catch (e: IOException) {

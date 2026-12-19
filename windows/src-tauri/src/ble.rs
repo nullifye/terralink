@@ -1,12 +1,12 @@
 //! Bluetooth LE beacon: the same out-of-band IP/port exchange as the Mac and Android apps, plus
 //! signal strength for peers' distance labels.
 //!
-//! Payload (13 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2].
+//! Payload (14 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2][flags].
+//! Phones and Macs leave the flags off. Flag 1: a PC that takes Bluetooth links (`ble_links.rs`).
 //! Android advertises it as Service Data on the 16-bit UUID 0x4460; the Mac as the Local Name
 //! "T" + base64url(payload). This app reads both.
 //!
-//! Windows has no public API for BLE L2CAP channels, so the PSM is always 0 ("no Bluetooth
-//! links"), and there is nothing to advertise without an IP address. Windows also refuses
+//! Windows has no public API for BLE L2CAP channels, so the PSM is always 0. Windows also refuses
 //! service UUIDs and service data in a plain advertisement; a GATT service provider for 0x4460
 //! may advertise both (Windows 10 2004 and later, on adapters that support the peripheral
 //! role). Where it can't, the beacon only listens.
@@ -14,6 +14,8 @@
 use serde::Serialize;
 
 pub const VERSION: u8 = 1;
+/// The flag of a PC that takes Bluetooth links.
+const LINKS: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advert {
@@ -21,6 +23,7 @@ pub struct Advert {
     pub port: u16,
     pub prefix: [u8; 4],
     pub psm: u16,
+    pub links: bool,
 }
 
 /// What the setup check and settings show about Bluetooth.
@@ -52,17 +55,22 @@ pub fn hex(prefix: &[u8; 4]) -> String {
     prefix.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// None when there is nothing to advertise (no IPv4 address; Windows has no link channel).
-pub fn encode(ip: Option<&str>, port: u16, peer_id: &str) -> Option<Vec<u8>> {
-    let parts: Vec<u8> = ip?.split('.').filter_map(|p| p.parse().ok()).collect();
-    if parts.len() != 4 || port == 0 {
+/// `links`: this PC takes Bluetooth links. None when there is nothing to advertise: no IPv4 address
+/// and no links.
+pub fn encode(ip: Option<&str>, port: u16, peer_id: &str, links: bool) -> Option<Vec<u8>> {
+    let parts: Vec<u8> = ip.unwrap_or_default().split('.').filter_map(|p| p.parse().ok()).collect();
+    let has_ip = parts.len() == 4 && port > 0;
+    if !has_ip && !links {
         return None;
     }
     let mut d = vec![VERSION];
-    d.extend_from_slice(&parts);
-    d.extend_from_slice(&port.to_be_bytes());
+    d.extend_from_slice(if has_ip { &parts } else { &[0; 4] });
+    d.extend_from_slice(&if has_ip { port } else { 0 }.to_be_bytes());
     d.extend_from_slice(&id_prefix(peer_id));
     d.extend_from_slice(&0u16.to_be_bytes());
+    if links {
+        d.push(LINKS);
+    }
     Some(d)
 }
 
@@ -73,7 +81,8 @@ pub fn decode(b: &[u8]) -> Option<Advert> {
     let port = u16::from_be_bytes([b[5], b[6]]);
     let has_ip = port > 0 && b[1] != 0;
     let psm = if b.len() >= 13 { u16::from_be_bytes([b[11], b[12]]) } else { 0 };
-    if !has_ip && psm == 0 {
+    let links = b.get(13).is_some_and(|f| f & LINKS != 0);
+    if !has_ip && psm == 0 && !links {
         return None;
     }
     Some(Advert {
@@ -81,6 +90,7 @@ pub fn decode(b: &[u8]) -> Option<Advert> {
         port: if has_ip { port } else { 0 },
         prefix: [b[7], b[8], b[9], b[10]],
         psm,
+        links,
     })
 }
 
@@ -144,7 +154,8 @@ mod imp {
         BluetoothLEAdvertisementWatcherStoppedEventArgs, BluetoothLEScanningMode,
     };
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
-        GattServiceProvider, GattServiceProviderAdvertisingParameters,
+        GattLocalCharacteristic, GattServiceProvider, GattServiceProviderAdvertisementStatusChangedEventArgs,
+        GattServiceProviderAdvertisingParameters,
     };
     use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError};
     use windows::Devices::Radios::{Radio, RadioState};
@@ -162,11 +173,14 @@ mod imp {
         app: AppHandle,
         radio: Option<Radio>,
         watcher: Option<BluetoothLEAdvertisementWatcher>,
+        /// The service. It stays while nothing is advertised, as links run on it.
         provider: Option<GattServiceProvider>,
+        /// What links go through. Empty: this PC can't take any.
+        characteristics: Vec<GattLocalCharacteristic>,
         /// The payload on air (None = not advertising).
         advertised: Option<Vec<u8>>,
-        /// The payload we want on air, kept while the radio is off.
-        wanted: Option<Vec<u8>>,
+        /// This PC's (address, port, PeerID), kept while the radio is off. None: the node is stopped.
+        wanted: Option<(Option<String>, u16, String)>,
         own_prefix: [u8; 4],
         last_rssi: HashMap<[u8; 4], Instant>,
         last_address: HashMap<String, Instant>,
@@ -200,7 +214,8 @@ mod imp {
             b.quiet[1] = change(b.quiet[1]);
         }
         if b.quiet[0] > 0 {
-            if let Some(p) = b.provider.take() {
+            // Open links go on.
+            if let Some(p) = &b.provider {
                 let _ = p.StopAdvertising();
             }
             b.advertised = None;
@@ -218,6 +233,8 @@ mod imp {
 
     static BEACON: Mutex<Option<Beacon>> = Mutex::new(None);
     static STARTED: OnceLock<()> = OnceLock::new();
+    /// The address `update` was last given.
+    static ADDRESS: Mutex<Option<String>> = Mutex::new(None);
 
     fn emit_state(b: &Beacon) {
         let _ = b.app.emit("bluetooth", b.state.clone());
@@ -232,6 +249,7 @@ mod imp {
         if STARTED.set(()).is_err() {
             return;
         }
+        crate::ble_links::start();
         let app = app.clone();
         std::thread::Builder::new()
             .name("terralink-ble".into())
@@ -242,6 +260,7 @@ mod imp {
                     radio: None,
                     watcher: None,
                     provider: None,
+                    characteristics: Vec::new(),
                     advertised: None,
                     wanted: None,
                     own_prefix: [0; 4],
@@ -266,20 +285,24 @@ mod imp {
                 let on = b.state.on;
                 *BEACON.lock().unwrap() = Some(b);
                 power_changed(on);
+                // The address may have come before this thread was ready for it.
+                let address = ADDRESS.lock().unwrap().clone();
+                update(address);
             })
             .expect("ble thread");
     }
 
-    /// Advertises this PC's address (or stops when there is none). Cheap when nothing changed.
+    /// Advertises this PC and its address, if it has one. Stops when the node has. Cheap when
+    /// nothing changed.
     pub fn update(address: Option<String>) {
-        let payload = terralink_core::local_identity()
-            .and_then(|id| encode(address.as_deref(), id.listen_port, &id.peer_id).map(|p| (p, id.peer_id)));
+        ADDRESS.lock().unwrap().clone_from(&address);
+        let wanted = terralink_core::local_identity().map(|id| (address, id.listen_port, id.peer_id));
         let mut g = BEACON.lock().unwrap();
         let Some(b) = g.as_mut() else { return };
-        if let Some((_, peer_id)) = &payload {
+        if let Some((.., peer_id)) = &wanted {
             b.own_prefix = id_prefix(peer_id);
         }
-        b.wanted = payload.map(|(p, _)| p);
+        b.wanted = wanted;
         if b.state.on {
             advertise(b);
         }
@@ -307,14 +330,19 @@ mod imp {
             listen(b);
             advertise(b);
         } else {
-            // The radio took the watcher and the advert with it.
+            // The radio took the watcher, the advert and the links with it.
             b.watcher = None;
             b.provider = None;
+            b.characteristics.clear();
             b.advertised = None;
             b.state.scanning = false;
             b.state.advertising = false;
         }
         emit_state(b);
+        drop(g);
+        if !on {
+            crate::ble_links::close_all("Bluetooth was switched off");
+        }
     }
 
     fn listen(b: &mut Beacon) {
@@ -361,7 +389,28 @@ mod imp {
     }
 
     fn advertise(b: &mut Beacon) {
-        if b.state.listen_only || b.wanted == b.advertised || b.quiet[0] > 0 {
+        if b.state.listen_only || b.quiet[0] > 0 {
+            return;
+        }
+        if b.provider.is_none() && b.wanted.is_some() {
+            match service() {
+                Ok(Some((provider, characteristics))) => {
+                    b.provider = Some(provider);
+                    b.characteristics = characteristics;
+                }
+                Ok(None) => b.state.listen_only = true,
+                Err(e) => {
+                    eprintln!("ble: no service: {e}");
+                    b.state.listen_only = true;
+                }
+            }
+            if b.state.listen_only {
+                return emit_state(b);
+            }
+        }
+        let links = !b.characteristics.is_empty();
+        let payload = b.wanted.as_ref().and_then(|(ip, port, id)| encode(ip.as_deref(), *port, id, links));
+        if payload == b.advertised {
             return;
         }
         if let Some(p) = &b.provider {
@@ -369,28 +418,21 @@ mod imp {
         }
         b.advertised = None;
         b.state.advertising = false;
-        let Some(payload) = b.wanted.clone() else { return emit_state(b) };
-        let result = (|| -> windows::core::Result<bool> {
-            if b.provider.is_none() {
-                let r = GattServiceProvider::CreateAsync(SERVICE)?.get()?;
-                if r.Error()? != BluetoothError::Success {
-                    return Ok(false);
-                }
-                b.provider = Some(r.ServiceProvider()?);
-            }
+        let Some(payload) = payload else { return emit_state(b) };
+        let result = (|| -> windows::core::Result<()> {
+            let Some(provider) = &b.provider else { return Ok(()) };
+            crate::ble_links::log(format!("beacon of {} bytes", payload.len()));
             let params = GattServiceProviderAdvertisingParameters::new()?;
             params.SetIsDiscoverable(true)?;
             params.SetIsConnectable(true)?;
             params.SetServiceData(&buffer(&payload)?)?;
-            b.provider.as_ref().unwrap().StartAdvertisingWithParameters(&params)?;
-            Ok(true)
+            provider.StartAdvertisingWithParameters(&params)
         })();
         match result {
-            Ok(true) => {
+            Ok(()) => {
                 b.advertised = Some(payload);
                 b.state.advertising = true;
             }
-            Ok(false) => b.state.listen_only = true,
             Err(e) => {
                 // Older Windows (before 10 2004) has no service data on a provider.
                 eprintln!("ble: advertising failed: {e}");
@@ -398,6 +440,31 @@ mod imp {
             }
         }
         emit_state(b);
+    }
+
+    type Service = (GattServiceProvider, Vec<GattLocalCharacteristic>);
+
+    /// The beacon's service, with what links need. None if Windows refuses it.
+    fn service() -> windows::core::Result<Option<Service>> {
+        let r = GattServiceProvider::CreateAsync(SERVICE)?.get()?;
+        if r.Error()? != BluetoothError::Success {
+            return Ok(None);
+        }
+        let provider = r.ServiceProvider()?;
+        provider.AdvertisementStatusChanged(
+            &TypedEventHandler::<_, GattServiceProviderAdvertisementStatusChangedEventArgs>::new(move |_, args| {
+                if let Some(a) = args.as_ref() {
+                    crate::ble_links::log(format!("beacon: {:?}, {:?}", a.Status()?, a.Error()?));
+                }
+                Ok(())
+            }),
+        )?;
+        // Without links the beacon still tells others this PC's address.
+        let characteristics = crate::ble_links::serve(&provider).unwrap_or_else(|e| {
+            eprintln!("ble: no links: {e}");
+            Vec::new()
+        });
+        Ok(Some((provider, characteristics)))
     }
 
     fn buffer(bytes: &[u8]) -> windows::core::Result<IBuffer> {
@@ -471,7 +538,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let p = encode(Some("192.168.1.14"), 45001, "a3f9c2e17b4d").unwrap();
+        let p = encode(Some("192.168.1.14"), 45001, "a3f9c2e17b4d", false).unwrap();
         assert_eq!(p.len(), 13);
         let a = decode(&p).unwrap();
         assert_eq!(a.ip.as_deref(), Some("192.168.1.14"));
@@ -483,8 +550,21 @@ mod tests {
 
     #[test]
     fn nothing_without_an_address() {
-        assert_eq!(encode(None, 45001, "a3f9c2e1"), None);
-        assert_eq!(encode(Some("fe80::1"), 45001, "a3f9c2e1"), None);
+        assert_eq!(encode(None, 45001, "a3f9c2e1", false), None);
+        assert_eq!(encode(Some("fe80::1"), 45001, "a3f9c2e1", false), None);
+    }
+
+    #[test]
+    fn a_pc_that_takes_links() {
+        // As the phone and Mac tests read it.
+        let p = encode(None, 45001, "a3f9c2e1", true).unwrap();
+        assert_eq!(p, [1, 0, 0, 0, 0, 0, 0, 0xa3, 0xf9, 0xc2, 0xe1, 0, 0, 1]);
+        let a = decode(&p).unwrap();
+        assert!(a.links && a.ip.is_none() && a.psm == 0);
+        // Before 1.3.0 nobody reads the last byte: without an address, there is nothing for them.
+        assert_eq!(decode(&p[..13]), None);
+        let both = decode(&encode(Some("10.0.0.7"), 45001, "a3f9c2e1", true).unwrap()).unwrap();
+        assert!(both.links && both.ip.as_deref() == Some("10.0.0.7"));
     }
 
     #[test]

@@ -28,8 +28,9 @@ import androidx.core.content.ContextCompat
 
 /**
  * BLE beacon for out-of-band IP/port exchange (shared format with macOS):
- * payload = [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2].
+ * payload = [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2], and on PCs [flags].
  * The PSM (0 = none) lets peers open a Bluetooth link; with no IP the address is 0.0.0.0:0.
+ * Flag 1: a PC that takes links through GATT instead (see PcLink), from 1.3.0.
  * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
  * Android advertises it as Service Data on UUID 0x4460; macOS advertises the
  * Local Name "T" + base64url(payload). Both forms are parsed here.
@@ -43,15 +44,17 @@ class BleBeacon(
     private val onAddress: (String, Int) -> Unit,
     /** (PeerID prefix as 8 hex chars, RSSI dBm), at most once per second per peer. */
     private val onRssi: (String, Int) -> Unit = { _, _ -> },
-    /** A peer that accepts Bluetooth links: (PeerID prefix, device, PSM, both sides have an IP, seen on Coded PHY). */
-    private val onLinkCandidate: (String, BluetoothDevice, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    /** A peer that accepts Bluetooth links: (PeerID prefix, device, its advert, both sides have an IP, seen on Coded PHY). */
+    private val onLinkCandidate: (String, BluetoothDevice, Advert, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
     /** Bluetooth was switched on (true) or off (false). */
     private val onBluetoothState: (Boolean) -> Unit = {},
 ) {
     companion object {
         private const val TAG = "TerraLinkBle"
-        val SERVICE: ParcelUuid = ParcelUuid.fromString("00004460-0000-1000-8000-00805F9B34FB")
+        /** Made when first needed: unit tests, which read adverts, have no ParcelUuid. */
+        val SERVICE: ParcelUuid by lazy { ParcelUuid.fromString("00004460-0000-1000-8000-00805F9B34FB") }
         private const val VERSION: Byte = 1
+        private const val FLAG_PC_LINKS = 1
 
         fun idPrefix(peerId: String): ByteArray =
             ByteArray(4) { i -> peerId.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0 }
@@ -68,7 +71,8 @@ class BleBeacon(
                 byteArrayOf((psm shr 8).toByte(), psm.toByte())
         }
 
-        class Advert(val ip: String?, val port: Int, val prefix: ByteArray, val psm: Int)
+        /** [pcLinks]: a PC that takes Bluetooth links. */
+        class Advert(val ip: String?, val port: Int, val prefix: ByteArray, val psm: Int, val pcLinks: Boolean)
 
         fun decode(b: ByteArray): Advert? {
             if (b.size < 11 || b[0] != VERSION) return null
@@ -76,8 +80,9 @@ class BleBeacon(
             val port = ((b[5].toInt() and 0xff) shl 8) or (b[6].toInt() and 0xff)
             val hasIp = port != 0 && b[1].toInt() != 0
             val psm = if (b.size >= 13) ((b[11].toInt() and 0xff) shl 8) or (b[12].toInt() and 0xff) else 0
-            if (!hasIp && psm == 0) return null
-            return Advert(if (hasIp) ip else null, if (hasIp) port else 0, b.copyOfRange(7, 11), psm)
+            val pcLinks = b.size >= 14 && b[13].toInt() and FLAG_PC_LINKS != 0
+            if (!hasIp && psm == 0 && !pcLinks) return null
+            return Advert(if (hasIp) ip else null, if (hasIp) port else 0, b.copyOfRange(7, 11), psm, pcLinks)
         }
 
         fun fromLocalName(name: String?): ByteArray? {
@@ -200,9 +205,9 @@ class BleBeacon(
                 lastRssi[hex] = now
                 onRssi(hex, result.rssi)
             }
-            if (ad.psm != 0) {
+            if (ad.psm != 0 || ad.pcLinks) {
                 val coded = result.primaryPhy == BluetoothDevice.PHY_LE_CODED
-                onLinkCandidate(hex, result.device, ad.psm, ad.ip != null && last?.first != null, coded)
+                onLinkCandidate(hex, result.device, ad, ad.ip != null && last?.first != null, coded)
             }
             val ip = ad.ip ?: return
             val key = "$ip:${ad.port}"
