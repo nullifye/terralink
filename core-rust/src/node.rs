@@ -21,6 +21,7 @@ use crate::{
     },
     groups::{Group, Notice, NoticeKind, MAX_MEMBERS},
     discovery::{self, now_epoch},
+    carry::{self, CarriedItem, CarryOp, Wanted},
     lora::{self, Priority, RadioEvent},
     mesh::{
         clean_avatar, clean_meta, clean_name, understands_groups, understands_v11, understands_v12, understands_v8, valid_peer_id, AlertOp,
@@ -30,7 +31,7 @@ use crate::{
         RelayedVoice, RoutesUpdate, RoutingTable, SecurePayload, SeenCache, Wire, DEFAULT_TTL, MAX_NAME_CHARS, MAX_VOICE_HOPS,
         RELAY_HEADER, RELAY_MAGIC,
     },
-    storage::{Arrival, MessageStore, OutboxItem},
+    storage::{Arrival, CarriedRow, Deposit, MessageStore, OutboxItem},
     telemetry::safety_number,
     transport::{self, LinkEvent, LinkManager, LinkTarget, TrafficCounters, MAX_BLE_LINKS},
     CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, LocalIdentity,
@@ -186,6 +187,10 @@ const COMING_TEXT: &str = "I'm on my way";
 const MAIL_AFTER_SECS: u64 = 60;
 /// Mail is kept this long, and a message held in a mailbox stays "held" this long.
 const MAIL_EXPIRY_SECS: u64 = 7 * 24 * 3600;
+/// A device that hasn't confirmed keeping a message by then is replaced.
+const MAIL_ANSWER_SECS: u64 = 120;
+/// A device that refused a message isn't asked to keep it again this soon.
+const MAIL_REFUSED_SECS: u64 = 3600;
 /// Devices a message is left with.
 const MAIL_HOLDERS: usize = 2;
 /// Mail handed to the recipient in one go.
@@ -436,6 +441,10 @@ pub struct Inner {
     clips_in: Mutex<HashMap<String, PartialClip>>,
     /// Pings waiting for their pong: nonce → (peer, reply).
     pings: Mutex<HashMap<u64, (String, oneshot::Sender<PongReply>)>>,
+    /// Carried messages this device misses, and who has them.
+    wanted: Mutex<Wanted>,
+    /// When each neighbour was last told what is carried here.
+    carry_told: Mutex<HashMap<String, Instant>>,
     /// When waiting mail was last offered to each recipient.
     mail_offered: Mutex<HashMap<String, Instant>>,
     /// Ring and SOS, both ways. Never locked while `routes` is.
@@ -633,6 +642,8 @@ impl Node {
             mail_after: AtomicU64::new(MAIL_AFTER_SECS),
             clips_in: Mutex::new(HashMap::new()),
             pings: Mutex::new(HashMap::new()),
+            wanted: Mutex::new(Wanted::default()),
+            carry_told: Mutex::new(HashMap::new()),
             mail_offered: Mutex::new(HashMap::new()),
             alerts: Mutex::new(alerts),
             alert_kick: Notify::new(),
@@ -1427,6 +1438,7 @@ impl Node {
         self.inner.store.set_setting(SETTING_MAILBOX, if enabled { "1" } else { "0" });
         if !enabled {
             self.inner.store.clear_mailbox();
+            self.inner.store.carry_only_groups(&self.inner.my_groups());
         }
     }
 
@@ -1835,6 +1847,14 @@ impl Inner {
             }
             self.outbox_kick.notify_one();
         }
+        self.tell_carried(peer_id, Instant::now());
+    }
+
+    /// `peer` left: when it is back, however soon, it is told again what is carried here.
+    fn forget_told(&self, peer: &str) {
+        if let Ok(mut told) = self.carry_told.lock() {
+            told.remove(peer);
+        }
     }
 
     /// Tells direct neighbours on 0.5.2 or later that we are stopping. True when any was told.
@@ -1866,6 +1886,7 @@ impl Inner {
             Err(_) => return,
         };
         let Some((link, lost)) = dropped else { return };
+        self.forget_told(peer);
         if let Some(l) = link {
             self.links.close_ble(l);
         }
@@ -2221,6 +2242,7 @@ impl Inner {
     fn originate(&self, dst: Option<String>, body: Body) {
         let env = self.new_envelope(dst, DEFAULT_TTL, body);
         self.mark_seen(&env.id);
+        self.keep_flood(&env);
         self.dispatch(&env, None, None);
     }
 
@@ -2233,7 +2255,7 @@ impl Inner {
         let Some(frame) = transport::encode_wire(&Wire::Env(env.clone())) else { return };
         let prio = match &env.body {
             Body::Broadcast(_) | Body::Group(_) => Priority::Mid,
-            Body::Announce { .. } | Body::Routes { .. } | Body::RoutesAsk => Priority::Low,
+            Body::Announce { .. } | Body::Routes { .. } | Body::RoutesAsk | Body::Carry(_) => Priority::Low,
             _ => Priority::High,
         };
         let now = Instant::now();
@@ -2405,9 +2427,13 @@ impl Inner {
                 }
             }
             None => {
-                if !blocked {
-                    let arr = self.arrival(from.as_deref(), radio, lora_rssi, env.hops > 0);
-                    self.deliver(env.clone(), &arr);
+                // Someone may have carried it here already; it still goes on to the others.
+                if self.flood_is_new(&env) {
+                    if !blocked {
+                        let arr = self.arrival(from.as_deref(), radio, lora_rssi, env.hops > 0);
+                        self.deliver(env.clone(), &arr);
+                    }
+                    self.keep_flood(&env);
                 }
                 self.forward(env, from, radio);
             }
@@ -2447,7 +2473,10 @@ impl Inner {
                 self.outbox_kick.notify_one();
             }
             Body::Broadcast(b) => self.on_broadcast(src, hops, b, arr),
-            Body::Group(g) => self.on_group_envelope(src, hops, g, arr),
+            Body::Group(g) => {
+                self.on_group_envelope(&src, hops, &g, arr);
+            }
+            Body::Carry(op) => self.on_carry(src, op),
             Body::Announce { peers, status } => {
                 let changed = match self.routes.lock() {
                     Ok(mut r) => r.apply_announce(&src, &peers, status.as_ref(), Instant::now()),
@@ -2487,8 +2516,13 @@ impl Inner {
 
     /// Asks a neighbour for its whole list after one of its updates went missing.
     fn ask_routes(&self, neighbor: &str) {
+        self.send_on_link(neighbor, Body::RoutesAsk);
+    }
+
+    /// Sends something meant for a Wi-Fi or Bluetooth neighbour alone.
+    fn send_on_link(&self, neighbor: &str, body: Body) {
         let link = self.routes.lock().ok().and_then(|r| r.direct_link(neighbor)).filter(|l| l.radio().is_none());
-        let env = self.new_envelope(Some(neighbor.to_string()), 1, Body::RoutesAsk);
+        let env = self.new_envelope(Some(neighbor.to_string()), 1, body);
         if let (Some(link), Some(frame)) = (link, transport::encode_wire(&Wire::Env(env))) {
             self.links.send(link, frame, Priority::Low);
         }
@@ -3064,6 +3098,7 @@ impl Inner {
         self.group_tick();
         self.refresh_groups_of(&[]);
         self.mail_tick();
+        self.carry_tick();
     }
 
     fn peers_lost(self: &Arc<Self>, lost: Vec<String>, why: Gone) {
@@ -3090,6 +3125,7 @@ impl Inner {
             .unwrap_or_default();
         let now = now_epoch();
         for id in lost {
+            self.forget_told(&id);
             for (_, sid) in legs.iter().filter(|(p, _)| *p == id) {
                 self.end_leg(&id, *sid, CallState::Ended, EndCause::Lost);
             }
@@ -3362,21 +3398,292 @@ impl Inner {
     }
 
     // ---------------------------------------------------------------------
+    // Carried broadcasts and group messages (1.2.0, see carry.rs)
+    // ---------------------------------------------------------------------
+
+    /// Groups this device is in.
+    fn my_groups(&self) -> Vec<String> {
+        self.groups.lock().map(|gs| gs.values().filter(|g| !g.left).map(|g| g.id.clone()).collect()).unwrap_or_default()
+    }
+
+    fn flood_is_new(&self, env: &Envelope) -> bool {
+        carry_id(env).is_none_or(|id| !self.store.carry_unknown(&[id]).is_empty())
+    }
+
+    /// Keeps a broadcast or group message sent or heard here, for devices that missed it.
+    fn keep_flood(&self, env: &Envelope) {
+        let Some(id) = carry_id(env) else { return };
+        let (keep, group) = match &env.body {
+            Body::Broadcast(_) => (carry::KEEP_BROADCAST_SECS, None),
+            Body::Group(g) => (carry::KEEP_GROUP_SECS, Some(g)),
+            _ => return,
+        };
+        let delivered = group.is_none_or(|g| env.src == self.id || self.can_open(&env.src, g));
+        if let Ok(body) = rmp_serde::to_vec(&env.body) {
+            self.keep_carried(id, &env.src, group.map(|g| g.group_id.clone()), body, keep, delivered);
+        }
+        if let Ok(mut w) = self.wanted.lock() {
+            w.got(&id);
+        }
+    }
+
+    /// Whether this device is in the group and has the message's key. If not, the key (or the
+    /// whole group) may still be on its way: see `open_carried`.
+    fn can_open(&self, src: &str, g: &GroupEnvelope) -> bool {
+        let now = now_epoch();
+        let Ok(gs) = self.groups.lock() else { return false };
+        gs.get(&g.group_id).is_some_and(|x| {
+            !x.left
+                && x.is_member(src)
+                && (x.key_for(g.epoch, now).is_some() || self.store.old_group_key(&g.group_id, g.epoch, now).is_some())
+        })
+    }
+
+    /// Stores a message to carry. Messages of other people's groups are kept only while
+    /// *Hold messages for others* is on, and only text; what isn't kept is remembered.
+    fn keep_carried(&self, id: carry::Id, src: &str, group_id: Option<String>, body: Vec<u8>, left: u64, delivered: bool) {
+        let mine = group_id.as_ref().is_none_or(|g| self.my_groups().contains(g));
+        let max = if mine { carry::ITEM_BYTES } else { carry::STRANGER_ITEM_BYTES };
+        let keep = body.len() <= max && (mine || self.mailbox_on.load(Ordering::Relaxed));
+        let now = now_epoch();
+        let row = CarriedRow { id, src: src.to_string(), group_id, body: keep.then_some(body), expires: now + left, delivered };
+        self.store.carry_keep(&row, now);
+    }
+
+    /// A 1.2.0+ neighbour over Wi-Fi or Bluetooth.
+    fn takes_carried(&self, peer: &str) -> bool {
+        self.routes.lock().is_ok_and(|r| {
+            r.direct_link(peer).is_some_and(|l| l.radio().is_none()) && r.app_of(peer).is_some_and(understands_v12)
+        })
+    }
+
+    /// Tells a neighbour what is carried here: when it appears, and now and then.
+    fn tell_carried(&self, peer: &str, now: Instant) {
+        if !self.takes_carried(peer) {
+            return;
+        }
+        let met = {
+            let Ok(mut told) = self.carry_told.lock() else { return };
+            if told.get(peer).is_some_and(|t| now.saturating_duration_since(*t) < carry::HAVE_EVERY) {
+                return;
+            }
+            told.insert(peer.to_string(), now).is_none()
+        };
+        self.send_carried_list(peer, met);
+    }
+
+    fn send_carried_list(&self, peer: &str, met: bool) {
+        let ids = self.store.carry_list(now_epoch());
+        if met || !ids.is_empty() {
+            self.send_on_link(peer, Body::Carry(CarryOp::Have { met, ids: carry::join_ids(&ids) }));
+        }
+    }
+
+    fn carry_tick(&self) {
+        let now = Instant::now();
+        let near: Vec<String> =
+            self.routes.lock().map(|r| r.neighbors().into_iter().map(|(id, _)| id).collect()).unwrap_or_default();
+        // One that left and comes back is told again.
+        if let Ok(mut told) = self.carry_told.lock() {
+            told.retain(|id, _| near.contains(id));
+        }
+        for n in &near {
+            self.tell_carried(n, now);
+        }
+        let others = self.wanted.lock().map(|mut w| w.timed_out(now)).unwrap_or_default();
+        for o in others {
+            self.ask_carried(&o);
+        }
+    }
+
+    /// Asks `peer` for the next items it has and this device misses.
+    fn ask_carried(&self, peer: &str) {
+        let ids = self.wanted.lock().map(|mut w| w.ask(peer, Instant::now())).unwrap_or_default();
+        if !ids.is_empty() {
+            self.send_on_link(peer, Body::Carry(CarryOp::Want { ids: carry::join_ids(&ids) }));
+        }
+    }
+
+    fn on_carry(self: &Arc<Self>, from: String, op: CarryOp) {
+        match op {
+            CarryOp::Have { met, ids } => {
+                let now = Instant::now();
+                let tell = met
+                    && self.takes_carried(&from)
+                    && self.carry_told.lock().is_ok_and(|mut told| {
+                        let due = told.get(&from).is_none_or(|t| now.saturating_duration_since(*t) >= carry::HAVE_GAP);
+                        if due {
+                            told.insert(from.clone(), now);
+                        }
+                        due
+                    });
+                if tell {
+                    self.send_carried_list(&from, false);
+                }
+                let missing = self.store.carry_unknown(&carry::split_ids(&ids));
+                if let Ok(mut w) = self.wanted.lock() {
+                    w.offered(&from, &missing);
+                }
+                self.ask_carried(&from);
+            }
+            CarryOp::Want { ids } => {
+                let now = now_epoch();
+                let items = self
+                    .store
+                    .carry_get(&carry::split_ids(&ids), carry::REPLY_BYTES, now)
+                    .into_iter()
+                    .map(|r| CarriedItem {
+                        id: r.id.to_vec(),
+                        src: r.src,
+                        left: r.expires.saturating_sub(now) as u32,
+                        body: r.body.unwrap_or_default(),
+                    })
+                    .collect();
+                self.send_on_link(&from, Body::Carry(CarryOp::Items { items }));
+            }
+            CarryOp::Items { items } => {
+                let (mut good, mut bad) = (Vec::new(), Vec::new());
+                for item in items {
+                    let Ok(id) = carry::Id::try_from(item.id.as_slice()) else { continue };
+                    // Only what was asked for.
+                    if !self.wanted.lock().is_ok_and(|w| w.is_asked(&id, &from)) {
+                        continue;
+                    }
+                    if self.take_carried(&from, id, item) {
+                        good.push(id);
+                    } else {
+                        bad.push(id);
+                    }
+                }
+                if let Ok(mut w) = self.wanted.lock() {
+                    w.answered(&from, &good, &bad);
+                }
+                self.pass_on_carried(&from, &good);
+                self.ask_carried(&from);
+            }
+        }
+    }
+
+    /// Takes in a message `from` carried here. False when it isn't what it claims to be.
+    fn take_carried(self: &Arc<Self>, from: &str, id: carry::Id, item: CarriedItem) -> bool {
+        if item.body.len() > carry::ITEM_BYTES || !valid_peer_id(&item.src) {
+            return false;
+        }
+        let Ok(body) = rmp_serde::from_slice::<Body>(&item.body) else { return false };
+        let quiet = self.guard.is_blocked(&item.src) || item.src == self.id;
+        let relayed = item.src != from;
+        let arr = Arrival { from_mailbox: true, ..self.arrival(Some(from), None, None, relayed) };
+        let hops = if relayed { 2 } else { 1 };
+        let left = u64::from(item.left);
+        match body {
+            Body::Broadcast(b) => {
+                let real = Uuid::parse_str(&b.message_id).is_ok_and(|u| *u.as_bytes() == id)
+                    && verify_broadcast(&item.src, &b.ed_pub, &b.sig, &b.message_id, &b.sender_name, &b.text, b.ts);
+                // The sender signed the time, so nobody can keep an old alarm going.
+                let age = now_epoch().saturating_sub(b.ts);
+                if !real || age > carry::KEEP_BROADCAST_SECS + carry::CLOCK_SLACK_SECS {
+                    return false;
+                }
+                self.mark_seen(&id);
+                // No way around the limit on live ones: a sender can't alarm people without end.
+                let too_many = !self.guard.is_trusted(&item.src)
+                    && self.store.carry_broadcasts_of(&item.src) >= carry::MAX_SHOWN_PER_SOURCE;
+                if !quiet && !too_many {
+                    self.on_broadcast(item.src.clone(), hops, b, &arr);
+                }
+                self.keep_carried(id, &item.src, None, item.body, left.min(carry::KEEP_BROADCAST_SECS), true);
+            }
+            Body::Group(g) => {
+                let outcome = if quiet { GroupOutcome::Done } else { self.on_group_envelope(&item.src, hops, &g, &arr) };
+                if outcome == GroupOutcome::Rubbish {
+                    return false;
+                }
+                self.mark_seen(&id);
+                let delivered = outcome == GroupOutcome::Done;
+                self.keep_carried(id, &item.src, Some(g.group_id), item.body, left.min(carry::KEEP_GROUP_SECS), delivered);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Tells the other neighbours about messages `from` just brought, as a flood would: those it
+    /// reaches itself hear it from there.
+    fn pass_on_carried(&self, from: &str, ids: &[carry::Id]) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let tell: Vec<(String, Vec<carry::Id>)> = match self.routes.lock() {
+            Ok(r) => r
+                .neighbors()
+                .into_iter()
+                .filter(|(n, l)| n != from && l.radio().is_none() && r.app_of(n).is_some_and(understands_v12))
+                .map(|(n, _)| {
+                    let new = ids.iter().filter(|id| !r.flood_covered(&id[..], from, &n, now)).copied().collect();
+                    (n, new)
+                })
+                .collect(),
+            Err(_) => return,
+        };
+        for (n, ids) in tell.into_iter().filter(|(_, ids)| !ids.is_empty()) {
+            self.send_on_link(&n, Body::Carry(CarryOp::Have { met: false, ids: carry::join_ids(&ids) }));
+        }
+    }
+
+    /// The group's key (or members) changed: opens what was waiting for it.
+    fn open_carried(self: &Arc<Self>, group_id: &str) {
+        let arr = Arrival { from_mailbox: true, ..Arrival::default() };
+        for row in self.store.carry_unopened(group_id, now_epoch()) {
+            let body = row.body.as_deref().and_then(|b| rmp_serde::from_slice::<Body>(b).ok());
+            let Some(Body::Group(g)) = body else { continue };
+            let quiet = self.guard.is_blocked(&row.src);
+            match if quiet { GroupOutcome::Done } else { self.on_group_envelope(&row.src, 1, &g, &arr) } {
+                GroupOutcome::Done => self.store.carry_opened(&row.id),
+                GroupOutcome::Rubbish => self.store.carry_drop(&row.id),
+                GroupOutcome::Closed => {}
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Mailbox (0.8.0): sealed messages kept by other devices for a peer who is away
     // ---------------------------------------------------------------------
 
     /// Leaves a message whose recipient has been away a while with up to `MAIL_HOLDERS`
     /// reachable 0.8.0+ devices, sealed so only the recipient can read it.
     fn maybe_deposit(self: &Arc<Self>, item: &OutboxItem, now: u64) {
-        if now.saturating_sub(item.queued_at) < self.mail_after.load(Ordering::Relaxed) {
+        // An SOS, and the news that it is over, don't wait.
+        let urgent = item.text.starts_with(SOS_TEXT) || item.text.starts_with(SAFE_TEXT);
+        if !urgent && now.saturating_sub(item.queued_at) < self.mail_after.load(Ordering::Relaxed) {
             return;
         }
         let Some((key, _)) = self.store.peer_key(&item.recipient_id) else { return };
-        let done: Vec<String> = self.store.deposits(&item.message_id).into_iter().map(|(h, _)| h).collect();
-        if done.len() >= MAIL_HOLDERS {
+        let asked = self.store.deposits(&item.message_id);
+        // Devices that keep it, or were asked a moment ago.
+        let kept = asked
+            .iter()
+            .filter(|(_, a, at)| match a {
+                Deposit::Held => true,
+                Deposit::Waiting => now.saturating_sub(*at) < MAIL_ANSWER_SECS,
+                Deposit::Refused => false,
+            })
+            .count();
+        if kept >= MAIL_HOLDERS {
             return;
         }
-        let mut holders: Vec<(u8, String)> = match self.routes.lock() {
+        // Those to leave alone now; one that never answered may be asked again, after the others.
+        let skip = |id: &str| {
+            asked.iter().any(|(h, a, at)| {
+                h == id
+                    && match a {
+                        Deposit::Held => true,
+                        Deposit::Waiting => now.saturating_sub(*at) < MAIL_ANSWER_SECS,
+                        Deposit::Refused => now.saturating_sub(*at) < MAIL_REFUSED_SECS,
+                    }
+            })
+        };
+        let mut holders: Vec<(bool, u8, String)> = match self.routes.lock() {
             Ok(r) => r
                 .list()
                 .into_iter()
@@ -3384,10 +3691,10 @@ impl Inner {
                     p.peer_id != item.recipient_id
                         && understands_v8(&p.app_version)
                         && !p.slow_route
-                        && !done.contains(&p.peer_id)
+                        && !skip(&p.peer_id)
                         && !self.guard.is_blocked(&p.peer_id)
                 })
-                .map(|p| (p.hop_count, p.peer_id))
+                .map(|p| (asked.iter().any(|(h, ..)| *h == p.peer_id), p.hop_count, p.peer_id))
                 .collect(),
             Err(_) => return,
         };
@@ -3395,7 +3702,7 @@ impl Inner {
             return;
         }
         holders.sort();
-        holders.truncate(MAIL_HOLDERS - done.len());
+        holders.truncate(MAIL_HOLDERS - kept);
         let payloads: Vec<(String, SecurePayload)> = if item.voice {
             match self.clip_parts(&item.message_id, &item.sender_name, item.timestamp) {
                 Some(parts) => parts.into_iter().map(|p| (format!("{}:{}", item.message_id, p.part), SecurePayload::ClipPart(p))).collect(),
@@ -3426,8 +3733,8 @@ impl Inner {
             let Some(bytes) = rmp_serde::to_vec(&inner).ok().and_then(|b| mail_seal(&key, &b)) else { return };
             sealed.push((mail_id, bytes));
         }
-        for (_, holder) in holders {
-            self.store.note_deposit(&item.message_id, &holder);
+        for (_, _, holder) in holders {
+            self.store.note_deposit(&item.message_id, &holder, now);
             for (mail_id, bytes) in &sealed {
                 self.spawn_secure(
                     holder.clone(),
@@ -3880,7 +4187,7 @@ impl Inner {
             if g.members.len() + new > MAX_MEMBERS {
                 return Err(TerraLinkError::GroupFull);
             }
-            g.add(&members);
+            g.add(&members, now_epoch());
             Ok(())
         })
     }
@@ -3921,6 +4228,9 @@ impl Inner {
             self.store.save_group(g);
             before
         };
+        if !self.mailbox_on.load(Ordering::Relaxed) {
+            self.store.carry_only_groups(&self.my_groups());
+        }
         if g.admin == self.id {
             for m in g.members.iter().filter(|m| m.id != self.id) {
                 self.post_notice(group_id, &m.id, NoticeKind::Removed, g.epoch);
@@ -4084,40 +4394,42 @@ impl Inner {
 
     /// A flooded group message: shown when this device is a member holding that epoch's key and
     /// the sender is a member who signed it.
-    fn on_group_envelope(self: &Arc<Self>, src: String, hops: u8, env: GroupEnvelope, arr: &Arrival) {
+    fn on_group_envelope(self: &Arc<Self>, src: &str, hops: u8, env: &GroupEnvelope, arr: &Arrival) -> GroupOutcome {
         let now = now_epoch();
         let key = {
-            let Ok(gs) = self.groups.lock() else { return };
-            let Some(g) = gs.get(&env.group_id) else { return };
-            if !g.is_member(&src) {
-                return;
-            }
-            match g.key_for(env.epoch, now) {
-                Some(k) => k,
-                None => return,
+            let Ok(gs) = self.groups.lock() else { return GroupOutcome::Closed };
+            let Some(g) = gs.get(&env.group_id).filter(|g| !g.left) else { return GroupOutcome::Closed };
+            let key = g.key_for(env.epoch, now).or_else(|| self.store.old_group_key(&env.group_id, env.epoch, now));
+            match key {
+                Some(k) if g.is_member(src) => k,
+                // The key, or news of a member, may still be on its way.
+                _ => return GroupOutcome::Closed,
             }
         };
-        let Some(plain) = group_open(&key, env.epoch, &env.group_id, &src, &env.nonce, &env.sealed) else { return };
-        let Ok(m) = rmp_serde::from_slice::<GroupMsg>(&plain) else { return };
+        let Some(plain) = group_open(&key, env.epoch, &env.group_id, src, &env.nonce, &env.sealed) else {
+            return GroupOutcome::Rubbish;
+        };
+        let Ok(m) = rmp_serde::from_slice::<GroupMsg>(&plain) else { return GroupOutcome::Rubbish };
         if m.text.is_empty() || m.text.len() > MAX_TEXT_BYTES || Uuid::parse_str(&m.message_id).is_err() {
-            return;
+            return GroupOutcome::Rubbish;
         }
-        if !verify_group_msg(&src, &env.group_id, &m.ed_pub, &m.sig, &m.message_id, &m.sender_name, &m.text, m.ts) {
-            return;
+        if !verify_group_msg(src, &env.group_id, &m.ed_pub, &m.sig, &m.message_id, &m.sender_name, &m.text, m.ts) {
+            return GroupOutcome::Rubbish;
         }
         if let Ok(k) = <[u8; 32]>::try_from(m.ed_pub.as_slice()) {
-            self.remember_key(&src, &k);
+            self.remember_key(src, &k);
         }
         // A part of a voice message: the signed text is the part's digest.
         if let Some(cp) = m.clip {
-            if cp.message_id == m.message_id && m.text == clip_digest(&cp) {
-                self.on_clip_part(&src, hops, cp, Some(env.group_id), arr);
+            if cp.message_id != m.message_id || m.text != clip_digest(&cp) {
+                return GroupOutcome::Rubbish;
             }
-            return;
+            self.on_clip_part(src, hops, cp, Some(env.group_id.clone()), arr);
+            return GroupOutcome::Done;
         }
         let msg = ChatMessage {
             message_id: m.message_id,
-            sender_id: src,
+            sender_id: src.to_string(),
             sender_name: clean_name(&m.sender_name),
             recipient_id: None,
             text: m.text,
@@ -4127,12 +4439,13 @@ impl Inner {
             status: DeliveryStatus::Delivered,
             call: None,
             is_request: false,
-            group_id: Some(env.group_id),
+            group_id: Some(env.group_id.clone()),
             voice: None,
         };
         if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             self.handler.on_message_received(msg);
         }
+        GroupOutcome::Done
     }
 
     /// Membership and keys from another device, inside its Noise session.
@@ -4191,6 +4504,7 @@ impl Inner {
                     self.clear_notice(&group_id, &src);
                     self.store.save_group(&g);
                     self.emit_group(self.group_info(&g));
+                    self.open_carried(&g.id);
                 }
                 if let Some(v) = current {
                     self.spawn_secure(src, SecurePayload::Group(GroupControl::Ack { group_id, version: v }));
@@ -4977,6 +5291,25 @@ impl Inner {
 // Runtime tasks
 // -------------------------------------------------------------------------
 
+/// What became of a group message here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupOutcome {
+    Done,
+    /// Not in the group, or its key isn't here (yet).
+    Closed,
+    /// It doesn't open with its key, or isn't signed by its sender.
+    Rubbish,
+}
+
+/// The id a broadcast or group message is carried under, the same on every device.
+fn carry_id(env: &Envelope) -> Option<carry::Id> {
+    match &env.body {
+        Body::Broadcast(b) => Uuid::parse_str(&b.message_id).ok().map(|u| *u.as_bytes()),
+        Body::Group(_) => env.id.as_slice().try_into().ok(),
+        _ => None,
+    }
+}
+
 /// What a group voice message part's signature covers in place of text.
 fn clip_digest(cp: &ClipPart) -> String {
     digest_hex("clip", &rmp_serde::to_vec(cp).unwrap_or_default())
@@ -5640,5 +5973,178 @@ mod batch_tests {
         assert_eq!(big.iter().map(Vec::len).collect::<Vec<_>>(), vec![6, 2]);
         let order: Vec<String> = big.into_iter().flatten().map(|i| i.message_id).collect();
         assert_eq!(order, (0..8).map(|n| format!("m{n}")).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{broadcast_signing_input, Identity};
+
+    struct Quiet;
+    impl NodeEventHandler for Quiet {
+        fn on_peer_upserted(&self, _: PeerInfo) {}
+        fn on_peer_lost(&self, _: String) {}
+        fn on_message_received(&self, _: ChatMessage) {}
+        fn on_message_status(&self, _: String, _: DeliveryStatus) {}
+        fn on_call_state_changed(&self, _: String, _: CallState, _: CallMode, _: Option<String>) {}
+        fn on_remote_ptt(&self, _: String, _: bool) {}
+        fn on_call_participants(&self, _: Vec<String>) {}
+        fn on_group_updated(&self, _: GroupInfo) {}
+        fn on_group_removed(&self, _: String) {}
+        fn on_alert(&self, _: LoudAlert) {}
+        fn on_ring_state(&self, _: String, _: AlertState) {}
+        fn on_sos_changed(&self) {}
+    }
+
+    fn node(name: &str) -> Node {
+        let dir = std::env::temp_dir().join(format!("tl-node-{name}-{}", Uuid::new_v4()));
+        let config = NodeConfig {
+            display_name: name.into(),
+            storage_dir: dir.to_string_lossy().into_owned(),
+            listen_port: 0,
+            beacon_interval_secs: 2,
+            enable_discovery: false,
+            device_brand: String::new(),
+            device_model: String::new(),
+            os_version: String::new(),
+            app_version: "1.2.0".into(),
+        };
+        Node::start(config, Arc::new(Quiet)).expect("node start")
+    }
+
+    fn until(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    /// `who`'s broadcast sent at `ts`, as another device would bring it.
+    fn brought(who: &Identity, text: &str, ts: u64) -> (carry::Id, CarriedItem) {
+        let id = Uuid::new_v4();
+        let message_id = id.to_string();
+        let sig = who.sign(&broadcast_signing_input(&message_id, "Far", text, ts)).to_vec();
+        let b = BroadcastMsg { message_id, sender_name: "Far".into(), text: text.into(), ts, ed_pub: who.ed_public.to_vec(), sig };
+        let body = rmp_serde::to_vec(&Body::Broadcast(b)).unwrap();
+        (*id.as_bytes(), CarriedItem { id: id.as_bytes().to_vec(), src: who.peer_id.clone(), left: u32::MAX, body })
+    }
+
+    #[test]
+    fn only_real_and_recent_broadcasts_are_taken_from_a_carrier() {
+        let n = node("CarryCheck");
+        let i = &n.inner;
+        let (who, other) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let carrier = other.peer_id.clone();
+        let now = now_epoch();
+        let shown = |text: &str| n.history(None, 50).iter().any(|m| m.text == text);
+
+        let (id, item) = brought(&who, "two hours ago", now - 7200);
+        assert!(i.take_carried(&carrier, id, item.clone()));
+        let m = n.history(None, 50).pop().unwrap();
+        assert_eq!((m.text.as_str(), m.timestamp_epoch, m.sender_id), ("two hours ago", now - 7200, who.peer_id.clone()));
+        // However long the carrier says, it isn't carried for more than the usual time.
+        let kept = i.store.carry_get(&[id], 1 << 20, now).pop().unwrap();
+        assert!(kept.expires <= now_epoch() + carry::KEEP_BROADCAST_SECS);
+        assert_eq!(kept.body.as_ref(), Some(&item.body), "passed on as it came");
+
+        let (id, item) = brought(&who, "yesterday", now - 24 * 3600);
+        assert!(!i.take_carried(&carrier, id, item));
+        let (id, item) = brought(&who, "someone else's name", now);
+        assert!(!i.take_carried(&carrier, id, CarriedItem { src: other.peer_id.clone(), ..item.clone() }));
+        assert!(!i.take_carried(&carrier, [9; 16], item), "under another id");
+        let (id, mut item) = brought(&who, "changed on the way", now);
+        let at = item.body.windows(7).position(|w| w == b"changed").unwrap();
+        item.body[at] = b'C';
+        assert!(!i.take_carried(&carrier, id, item));
+        assert!(!i.take_carried(&carrier, id, CarriedItem { id: id.to_vec(), src: who.peer_id.clone(), left: 60, body: vec![1, 2, 3] }));
+        for t in ["yesterday", "someone else's name", "changed on the way", "Changed on the way"] {
+            assert!(!shown(t), "{t}");
+        }
+        assert!(i.store.carry_unknown(&[id]).len() == 1, "the real one can still come");
+
+        // Blocked people's messages are carried for others, not shown.
+        let blocked = Identity::generate().unwrap();
+        n.set_peer_blocked(&blocked.peer_id, true).unwrap();
+        let (id, item) = brought(&blocked, "from someone blocked", now);
+        assert!(i.take_carried(&carrier, id, item));
+        assert!(!shown("from someone blocked") && i.store.carry_list(now).contains(&id));
+        // A sender can't alarm people without end.
+        let noisy = Identity::generate().unwrap();
+        for k in 0..60 {
+            let (id, item) = brought(&noisy, &format!("noise {k}"), now);
+            assert!(i.take_carried(&carrier, id, item));
+        }
+        let noise = n.history(None, 500).iter().filter(|m| m.sender_id == noisy.peer_id).count();
+        assert_eq!(noise as i64, carry::MAX_SHOWN_PER_SOURCE);
+        // Nothing is taken that wasn't asked for.
+        let (id, item) = brought(&who, "unasked", now);
+        i.on_carry(carrier, CarryOp::Items { items: vec![item] });
+        assert!(!shown("unasked") && i.store.carry_unknown(&[id]).len() == 1);
+    }
+
+    #[test]
+    fn a_neighbour_that_restarted_unnoticed_is_told_again() {
+        let (a, c) = (node("ToldA"), node("ToldC"));
+        a.set_beacon_interval(30);
+        c.set_beacon_interval(30);
+        c.register_external_peer("127.0.0.1", a.port()).unwrap();
+        until("they meet", || a.inner.takes_carried(c.peer_id()) && c.inner.takes_carried(a.peer_id()));
+        let id = a.send_broadcast_message("Once").unwrap();
+        let id = *Uuid::parse_str(&id).unwrap().as_bytes();
+        let has = || c.inner.store.carry_list(now_epoch()).contains(&id);
+        until("C has it", has);
+        std::thread::sleep(carry::HAVE_GAP);
+        // C starts afresh; A still believes C knows what it has.
+        c.inner.store.carry_drop(&id);
+        assert!(!has() && a.inner.carry_told.lock().unwrap().contains_key(c.peer_id()));
+        c.inner.forget_told(a.peer_id());
+        c.inner.tell_carried(a.peer_id(), Instant::now());
+        until("C has it again", has);
+    }
+
+    #[test]
+    fn mailbox_devices_that_stay_silent_are_replaced_and_refusals_respected() {
+        let (a, b, c) = (node("MailAsk"), node("MailKeep"), node("MailAway"));
+        for n in [&b, &c] {
+            n.register_external_peer("127.0.0.1", a.port()).unwrap();
+        }
+        let reaches = |n: &Node, id: &str| n.list_peers().iter().any(|p| p.peer_id == id);
+        until("both near", || reaches(&a, b.peer_id()) && reaches(&a, c.peer_id()));
+        let hello = a.send_direct_message(c.peer_id(), "hello").unwrap();
+        until("hello delivered", || a.inner.store.get_message(&hello).is_some_and(|m| m.status == DeliveryStatus::Delivered));
+        c.stop();
+        until("C is away", || !reaches(&a, c.peer_id()));
+
+        // B refuses: it is asked once, not at every beat.
+        b.set_mailbox_enabled(false);
+        a.set_mail_delay_secs(0);
+        let id = a.send_direct_message(c.peer_id(), "keep this").unwrap();
+        let answer = |id: &str, of: &str| a.inner.store.deposits(id).into_iter().find(|(h, ..)| h == of).map(|(_, d, at)| (d, at));
+        until("B refused", || answer(&id, b.peer_id()).is_some_and(|(d, _)| d == Deposit::Refused));
+        let first = answer(&id, b.peer_id());
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(answer(&id, b.peer_id()), first);
+
+        // Two devices were asked and never answered: B takes it instead once they had their time.
+        b.set_mailbox_enabled(true);
+        a.set_mail_delay_secs(3600);
+        let id = a.send_direct_message(c.peer_id(), "and this").unwrap();
+        for silent in ["x", "y"] {
+            a.inner.store.note_deposit(&id, silent, now_epoch());
+        }
+        a.set_mail_delay_secs(0);
+        a.inner.outbox_kick.notify_one();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(answer(&id, b.peer_id()), None, "they may still answer");
+        for silent in ["x", "y"] {
+            a.inner.store.note_deposit(&id, silent, now_epoch() - MAIL_ANSWER_SECS);
+        }
+        a.inner.outbox_kick.notify_one();
+        until("B holds it", || answer(&id, b.peer_id()).is_some_and(|(d, _)| d == Deposit::Held));
+        assert_eq!(a.message_info(&id).unwrap().mailbox_holders, 1);
     }
 }

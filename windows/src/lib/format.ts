@@ -8,6 +8,12 @@ const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeS
 export const formatTime = (epoch: number) => time.format(new Date(epoch * 1000))
 export const formatDateTime = (epoch: number) => dateTime.format(new Date(epoch * 1000))
 
+/** True when another device brought `m` so late that it belongs before `last`. */
+export const isLate = (m: Message, last?: Message) => !m.isOutgoing && !!last && m.timestampEpoch + 120 < last.timestampEpoch
+
+/** " at 14:05" for a message sent more than ten minutes ago. */
+export const sentLate = (m: Message) => (Date.now() / 1000 - m.timestampEpoch > 600 ? ` at ${formatTime(m.timestampEpoch)}` : '')
+
 /** Wi-Fi green, Bluetooth indigo, LoRa amber, mesh relay orange. */
 export function routeColor(route: RouteKind): string {
   switch (route) {

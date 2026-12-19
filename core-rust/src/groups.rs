@@ -2,8 +2,9 @@
 //!
 //! The admin hands the key to each member pairwise, inside Noise sessions
 //! (`SecurePayload::Group`). Messages are sealed with the key and flooded through the mesh like
-//! the Emergency Channel (`Body::Group`). Removing a member, or a member leaving, moves the group
-//! to a new epoch with a new key, so former members can't read what follows.
+//! the Emergency Channel (`Body::Group`). Adding or removing a member, or a member leaving, moves
+//! the group to a new epoch with a new key, so former members can't read what follows and new
+//! ones can't read what came before.
 
 use crate::crypto::random_bytes;
 use crate::mesh::{GroupControl, GroupMemberWire};
@@ -114,7 +115,9 @@ impl Group {
             left: false,
             members: vec![Member { id: admin.to_string(), name: admin_name.to_string(), acked: 1 }],
         };
-        g.add(members);
+        if g.add_members(members) > 0 {
+            g.changed();
+        }
         g
     }
 
@@ -122,11 +125,12 @@ impl Group {
         self.members.iter().any(|m| m.id == id)
     }
 
-    /// Adds members not already in (up to `MAX_MEMBERS`). Returns how many were added.
-    pub fn add(&mut self, members: &[(String, String)]) -> usize {
+    /// Adds members not already in (up to `MAX_MEMBERS`) and moves to a new key, so they can't
+    /// read carried messages from before. Returns how many were added.
+    pub fn add(&mut self, members: &[(String, String)], now: u64) -> usize {
         let added = self.add_members(members);
         if added > 0 {
-            self.changed();
+            self.rotate(now);
         }
         added
     }

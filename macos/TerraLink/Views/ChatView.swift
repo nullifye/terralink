@@ -1063,7 +1063,7 @@ struct GroupBanner: View {
         HStack(spacing: 8) {
             Image(systemName: left ? "person.crop.circle.badge.xmark" : "info.circle").foregroundColor(.secondary)
             Text(left ? "You're no longer in this group. Its history stays here, read-only."
-                      : "Group messages aren't confirmed; members out of range may miss them.")
+                      : "Group messages aren't confirmed; members who are away may get them up to a day later.")
                 .font(.callout)
             Spacer()
         }

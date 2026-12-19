@@ -874,12 +874,18 @@ final class AppModel: ObservableObject {
         if let gid = m.groupId {
             // Normally announced by `onGroupUpdated` first; fetch it if this message came sooner.
             if groups[gid] == nil, let g = getGroup(groupId: gid) { groups[gid] = g }
-            groupLast[gid] = m
+            if m.isOutgoing || m.timestampEpoch + 120 >= (groupLast[gid]?.timestampEpoch ?? 0) { groupLast[gid] = m }
         }
         if var list = messages[key] {
             if !list.contains(where: { $0.messageId == m.messageId }) {
-                list.append(m)
-                messages[key] = list
+                // One brought late goes where it belongs by time; from before the first shown, it
+                // comes with its page.
+                let late = !m.isOutgoing && m.timestampEpoch + 120 < (list.last?.timestampEpoch ?? 0)
+                let at = late ? (list.lastIndex { $0.timestampEpoch <= m.timestampEpoch } ?? -1) + 1 : list.count
+                if !late || at > 0 || hasEarlier[key] != true {
+                    list.insert(m, at: at)
+                    messages[key] = list
+                }
             }
         }
         // Message requests (strangers in Trusted Peers Only mode) arrive silently.

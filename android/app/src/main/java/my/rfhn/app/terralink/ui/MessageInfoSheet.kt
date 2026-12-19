@@ -46,7 +46,7 @@ private fun infoRows(i: MessageInfo): List<Pair<String, String>> = buildList {
     i.arrival?.ifBlank { null }?.let { add("Arrived" to it) }
     i.signal?.ifBlank { null }?.let { add("Signal" to it) }
     if (i.isOutgoing && i.attempts > 0u) add("Attempts" to "${i.attempts}")
-    if (i.fromMailbox) add("Delivered from a mailbox" to "")
+    if (i.fromMailbox) add("Kept and handed over by another device" to "")
     val holders = i.mailboxHolders.toInt()
     if (holders > 0) add((if (holders == 1) "Kept in 1 mailbox" else "Kept in $holders mailboxes") to "")
 }

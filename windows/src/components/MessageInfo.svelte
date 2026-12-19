@@ -28,7 +28,7 @@
     if (i.arrival) out.push(['Arrived', i.arrival])
     if (i.signal) out.push(['Signal', i.signal])
     if (i.isOutgoing && i.attempts > 0) out.push(['Attempts', `${i.attempts}`])
-    if (i.fromMailbox) out.push(['Mailbox', 'Delivered from a mailbox'])
+    if (i.fromMailbox) out.push(['Delivery', 'Kept and handed over by another device'])
     if (i.mailboxHolders > 0) out.push(['Mailbox', `Kept in ${i.mailboxHolders} mailbox${i.mailboxHolders === 1 ? '' : 'es'}`])
     return out
   })

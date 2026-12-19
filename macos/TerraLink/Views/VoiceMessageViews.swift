@@ -204,7 +204,7 @@ struct MessageInfoView: View {
         if let a = i.arrival, !a.isEmpty { out.append(("Arrived", a)) }
         if let s = i.signal, !s.isEmpty { out.append(("Signal", s)) }
         if i.isOutgoing && i.attempts > 0 { out.append(("Attempts", "\(i.attempts)")) }
-        if i.fromMailbox { out.append(("Mailbox", "Delivered from a mailbox")) }
+        if i.fromMailbox { out.append(("Delivery", "Kept and handed over by another device")) }
         if i.mailboxHolders > 0 {
             out.append(("Held", i.mailboxHolders == 1 ? "Kept in 1 mailbox" : "Kept in \(i.mailboxHolders) mailboxes"))
         }

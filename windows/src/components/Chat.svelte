@@ -275,7 +275,7 @@
   {#if leftGroup}
     <div class="banner"><InfoBar severity="caution" message="You're no longer in this group. Its history stays here, read-only." /></div>
   {:else if groupId}
-    <div class="slim caption secondary"><Icon name="info" size={14} /> Group messages aren't confirmed; members out of range may miss them</div>
+    <div class="slim caption secondary"><Icon name="info" size={14} /> Group messages aren't confirmed; members who are away may get them up to a day later</div>
   {/if}
   {#if peerId && known?.isBlocked}
     <div class="banner">

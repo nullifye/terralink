@@ -341,12 +341,14 @@ pub enum Body {
     },
     /// "I missed some of your `Routes`: send the whole list."
     RoutesAsk,
+    /// Broadcasts and group messages for someone who was out of reach (1.2.0+ neighbours only).
+    Carry(crate::carry::CarryOp),
 }
 
 impl Body {
     /// Between two neighbours only: never relayed.
     pub fn stays_on_link(&self) -> bool {
-        matches!(self, Body::Announce { .. } | Body::Routes { .. } | Body::RoutesAsk)
+        matches!(self, Body::Announce { .. } | Body::Routes { .. } | Body::RoutesAsk | Body::Carry(_))
     }
 }
 
@@ -616,7 +618,8 @@ pub fn understands_v11(app: &str) -> bool {
     app_at_least(app, V1_1_0)
 }
 
-/// From 1.2.0: routing updates with only the changes (`Body::Routes`, `Body::RoutesAsk`).
+/// From 1.2.0: routing updates with only the changes (`Body::Routes`, `Body::RoutesAsk`), and
+/// carried broadcasts and group messages (`Body::Carry`).
 const V1_2_0: (u32, u32, u32) = (1, 2, 0);
 
 pub fn understands_v12(app: &str) -> bool {

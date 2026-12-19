@@ -175,7 +175,7 @@ private fun GroupBanner() {
     ) {
         Icon(Icons.Filled.Groups, null, tint = tl.secondary, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(8.dp))
-        Text("Group messages aren't confirmed; members out of range may miss them", color = tl.secondary, fontSize = 12.sp)
+        Text("Group messages aren't confirmed; members who are away may get them up to a day later", color = tl.secondary, fontSize = 12.sp)
     }
 }
 

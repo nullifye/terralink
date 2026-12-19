@@ -45,7 +45,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let content = UNMutableNotificationContent()
         // Group messages have no recipient either, so they are told apart by their group.
         let emergency = groupName == nil && m.recipientId == nil
-        content.title = groupName ?? (emergency ? "Emergency · \(m.senderName)" : m.senderName)
+        // An emergency carried here later says when it was sent.
+        let sent = Date(timeIntervalSince1970: TimeInterval(m.timestampEpoch))
+        let late = Date().timeIntervalSince(sent) > 600 ? " at " + DateFormatter.localizedString(from: sent, dateStyle: .none, timeStyle: .short) : ""
+        content.title = groupName ?? (emergency ? "Emergency\(late) · \(m.senderName)" : m.senderName)
         if let call = m.call {
             let kind = call.mode == .pushToTalk ? "walkie-talkie" : "voice"
             content.body = groupName != nil ? "Missed group \(kind) call from \(m.senderName)" : "Missed \(kind) call"

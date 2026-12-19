@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.text.format.DateUtils
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
@@ -264,7 +265,8 @@ object Notifications {
             .setContentTitle(
                 when {
                     group -> groupName ?: "Group"
-                    emergency -> "Emergency · ${m.senderName}"
+                    // One carried here later says when it was sent.
+                    emergency -> "Emergency${lateTime(ctx, m)} · ${m.senderName}"
                     else -> m.senderName
                 },
             )
@@ -278,6 +280,13 @@ object Notifications {
             .setContentIntent(openApp(ctx, channelKey.hashCode()) { putExtra(EXTRA_CHANNEL, channelKey) })
             .build()
         post(ctx, 1000 + (channelKey.hashCode() and 0xffff), n)
+    }
+
+    /** " at 14:05" for a message sent more than ten minutes ago. */
+    private fun lateTime(ctx: Context, m: ChatMessage): String {
+        val sent = m.timestampEpoch.toLong() * 1000
+        if (System.currentTimeMillis() - sent < 600_000) return ""
+        return " at " + DateUtils.formatDateTime(ctx, sent, DateUtils.FORMAT_SHOW_TIME)
     }
 
     fun cancelMessages(ctx: Context, channelKey: String) {

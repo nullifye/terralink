@@ -381,7 +381,8 @@ private fun MailboxSection() {
     }
     SectionFooter(
         "When this device can reach someone whose messages are waiting for a person who is away, it keeps " +
-            "those messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It can't read them.",
+            "those messages sealed (up to 8 MB, for 7 days) and hands them over when that person is back. It also carries " +
+            "messages of groups it isn't in, for a day. It can't read any of them.",
     )
     val u = usage
     if (u != null && u.messages > 0u) {

@@ -7,7 +7,7 @@ import type {
   MailboxUsage, Message, PeerInfo, PinnedSite, RadioStatus, UnreadCount,
 } from './types'
 import { EMERGENCY, groupIdOf, groupKey } from './types'
-import { previewText } from './format'
+import { isLate, previewText, sentLate } from './format'
 import { alerts } from './alerts.svelte'
 import { updater } from './updater.svelte'
 
@@ -495,9 +495,16 @@ class App {
   private async messageReceived(m: Message) {
     const key = this.channelKeyOf(m)
     const list = this.messages[key]
-    if (list && !list.some((x) => x.messageId === m.messageId)) list.push(m)
+    if (list && !list.some((x) => x.messageId === m.messageId)) {
+      // One brought late goes where it belongs by time; from before the first shown, it comes
+      // with its page.
+      const late = isLate(m, list.at(-1))
+      let at = list.length
+      while (late && at > 0 && list[at - 1].timestampEpoch > m.timestampEpoch) at--
+      if (!late || at > 0 || !this.hasEarlier[key]) list.splice(at, 0, m)
+    }
     if (m.groupId) {
-      this.groupPreviews[m.groupId] = m
+      if (!isLate(m, this.groupPreviews[m.groupId])) this.groupPreviews[m.groupId] = m
       // A message from a group this PC hasn't heard of yet (the invite is on its way).
       if (!this.groups[m.groupId]) this.refreshGroup(m.groupId)
     }
@@ -517,7 +524,7 @@ class App {
       ? `Missed ${m.groupId ? 'group ' : ''}${m.call.mode === 'pushToTalk' ? 'walkie-talkie' : 'voice'} call`
       : m.voice ? previewText(m) : m.text
     call('notify_message', {
-      title: m.groupId ? (group?.name ?? 'Group') : emergency ? `Emergency · ${m.senderName}` : m.senderName,
+      title: m.groupId ? (group?.name ?? 'Group') : emergency ? `Emergency${sentLate(m)} · ${m.senderName}` : m.senderName,
       body: m.groupId ? `${m.senderName}: ${text}` : text,
       channelKey: key,
       emergency,

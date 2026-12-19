@@ -3,6 +3,7 @@
 mod alerts;
 mod antispam;
 mod audio;
+mod carry;
 mod clip;
 mod crypto;
 mod discovery;

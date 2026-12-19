@@ -588,7 +588,7 @@ object NodeRepository {
     private fun addMessage(key: String, m: ChatMessage) {
         _messages.update { all ->
             val list = all[key] ?: return@update all
-            if (list.any { it.messageId == m.messageId }) all else all + (key to (list + m))
+            if (list.any { it.messageId == m.messageId }) all else all + (key to withArrived(list, m, _hasEarlier.value[key] == true))
         }
     }
 

@@ -2,7 +2,7 @@
 //! store-and-forward delivery of direct messages.
 
 use crate::{
-    CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
+    carry, CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
 };
 use rusqlite::{params, Connection};
 use std::{
@@ -75,6 +75,28 @@ pub struct HeldMail {
     pub sealed: Vec<u8>,
 }
 
+/// What a device answered when asked to keep a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deposit {
+    Waiting,
+    Held,
+    Refused,
+}
+
+/// A carried message as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedRow {
+    pub id: carry::Id,
+    pub src: String,
+    /// None for an emergency broadcast.
+    pub group_id: Option<String>,
+    /// None: only remember it.
+    pub body: Option<Vec<u8>>,
+    pub expires: u64,
+    /// Shown here already, or not for this device.
+    pub delivered: bool,
+}
+
 /// Limits on the mail this device keeps for others.
 pub const MAIL_ITEM_BYTES: usize = 20 * 1024;
 pub const MAIL_TOTAL_BYTES: i64 = 8 * 1024 * 1024;
@@ -102,6 +124,20 @@ fn status_from_i64(v: i64) -> DeliveryStatus {
         5 => DeliveryStatus::Held,
         _ => DeliveryStatus::Sent,
     }
+}
+
+const CARRIED_COLS: &str = "SELECT id, src, group_id, body, expires, delivered FROM carried";
+
+fn row_to_carried(r: &rusqlite::Row<'_>) -> rusqlite::Result<CarriedRow> {
+    let id: Vec<u8> = r.get(0)?;
+    Ok(CarriedRow {
+        id: id.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        src: r.get(1)?,
+        group_id: r.get(2)?,
+        body: r.get(3)?,
+        expires: r.get::<_, i64>(4)? as u64,
+        delivered: r.get::<_, i64>(5)? != 0,
+    })
 }
 
 const SELECT_COLS: &str = "message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, \
@@ -386,6 +422,27 @@ impl MessageStore {
                 held       INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (message_id, holder)
             );
+            -- Broadcasts and group messages carried for devices out of reach (see carry.rs). A row
+            -- without a body is only remembered, so that it isn't fetched again.
+            CREATE TABLE IF NOT EXISTS carried (
+                id        BLOB PRIMARY KEY,
+                kind      INTEGER NOT NULL,
+                src       TEXT NOT NULL,
+                group_id  TEXT,
+                body      BLOB,
+                size      INTEGER NOT NULL,
+                expires   INTEGER NOT NULL,
+                stored_at INTEGER NOT NULL,
+                delivered INTEGER NOT NULL
+            );
+            -- Earlier group keys, for messages that were on their way when the key changed.
+            CREATE TABLE IF NOT EXISTS group_keys (
+                group_id TEXT NOT NULL,
+                epoch    INTEGER NOT NULL,
+                key      BLOB NOT NULL,
+                retired  INTEGER NOT NULL,
+                PRIMARY KEY (group_id, epoch)
+            );
             CREATE TABLE IF NOT EXISTS owed_acks (
                 peer_id    TEXT NOT NULL,
                 message_id TEXT NOT NULL,
@@ -394,6 +451,14 @@ impl MessageStore {
             ",
         )
         .map_err(err)?;
+        // v11 migration (1.2.0): when a device was asked to keep a message.
+        let has_at: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('mail_deposits') WHERE name = 'at'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_at {
+            conn.execute_batch("ALTER TABLE mail_deposits ADD COLUMN at INTEGER NOT NULL DEFAULT 0;").map_err(err)?;
+        }
         // v6 migration: last known battery and ring status of each known peer.
         let has_battery: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'battery'")
@@ -685,24 +750,175 @@ impl MessageStore {
         }
     }
 
-    // ---- the sender's side of the mailbox --------------------------------------
+    // ---- carried broadcasts and group messages ---------------------------------
 
-    /// Holders a message was deposited with (whether they keep it or not yet answered).
-    pub fn deposits(&self, message_id: &str) -> Vec<(String, bool)> {
+    /// Keeps (or with no body only remembers) a message to carry. Over a limit, what goes first is
+    /// the sender's own oldest, then the oldest group message, and emergencies last.
+    pub fn carry_keep(&self, row: &CarriedRow, now: u64) -> bool {
+        let Ok(mut conn) = self.conn.lock() else { return false };
+        let Ok(tx) = conn.transaction() else { return false };
+        let size = row.body.as_ref().map_or(0, |b| b.len()) as i64;
+        let kind = i64::from(row.group_id.is_some());
+        let new = tx
+            .execute(
+                "INSERT OR IGNORE INTO carried (id, kind, src, group_id, body, size, expires, stored_at, delivered)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![&row.id[..], kind, row.src, row.group_id, row.body, size, row.expires as i64, now as i64, row.delivered as i64],
+            )
+            .unwrap_or(0)
+            > 0;
+        if !new {
+            return false;
+        }
+        let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.query_row(sql, p, |r| r.get::<_, i64>(0)).unwrap_or(0);
+        // Remembered a little longer than it is carried, in case another device's copy lasts longer.
+        let _ = tx.execute("UPDATE carried SET body = NULL, size = 0 WHERE expires <= ?1 AND body IS NOT NULL", params![now as i64]);
+        let _ = tx.execute(
+            "DELETE FROM carried WHERE expires <= ?1",
+            params![now.saturating_sub(carry::CLOCK_SLACK_SECS) as i64],
+        );
+        let per_source = if kind == 0 { carry::MAX_BROADCASTS_PER_SOURCE } else { carry::MAX_GROUP_PER_SOURCE };
+        let _ = tx.execute(
+            "UPDATE carried SET body = NULL, size = 0 WHERE id IN (SELECT id FROM carried
+             WHERE kind = ?1 AND src = ?2 AND body IS NOT NULL ORDER BY stored_at DESC, rowid DESC LIMIT -1 OFFSET ?3)",
+            params![kind, row.src, per_source],
+        );
+        while one("SELECT COUNT(*) FROM carried WHERE body IS NOT NULL", &[]) > carry::MAX_ITEMS
+            || one("SELECT COALESCE(SUM(size), 0) FROM carried", &[]) > carry::MAX_BYTES
+        {
+            let dropped = tx.execute(
+                "UPDATE carried SET body = NULL, size = 0 WHERE id = (SELECT id FROM carried WHERE body IS NOT NULL
+                 ORDER BY kind DESC, stored_at, rowid LIMIT 1)",
+                [],
+            );
+            if dropped.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        let _ = tx.execute(
+            "DELETE FROM carried WHERE id IN (SELECT id FROM carried WHERE body IS NULL ORDER BY stored_at DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+            params![carry::MAX_REMEMBERED],
+        );
+        tx.commit().is_ok()
+    }
+
+    /// Those of `ids` this device has neither kept nor dropped.
+    pub fn carry_unknown(&self, ids: &[carry::Id]) -> Vec<carry::Id> {
         let Ok(conn) = self.conn.lock() else { return Vec::new() };
-        let Ok(mut st) = conn.prepare("SELECT holder, held FROM mail_deposits WHERE message_id = ?1") else {
-            return Vec::new();
-        };
-        st.query_map(params![message_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
-            .map(|rows| rows.flatten().collect())
+        let Ok(mut st) = conn.prepare_cached("SELECT 1 FROM carried WHERE id = ?1") else { return Vec::new() };
+        ids.iter().filter(|id| !st.exists(params![&id[..]]).unwrap_or(true)).copied().collect()
+    }
+
+    /// How many broadcasts of `src` came by here lately, kept or only remembered.
+    pub fn carry_broadcasts_of(&self, src: &str) -> i64 {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row("SELECT COUNT(*) FROM carried WHERE kind = 0 AND src = ?1", params![src], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// What this device carries now, emergencies first.
+    pub fn carry_list(&self, now: u64) -> Vec<carry::Id> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let sql = "SELECT id FROM carried WHERE body IS NOT NULL AND expires > ?1 ORDER BY kind, stored_at, rowid LIMIT ?2";
+        let Ok(mut st) = conn.prepare_cached(sql) else { return Vec::new() };
+        st.query_map(params![now as i64, carry::MAX_ITEMS], |r| r.get::<_, Vec<u8>>(0))
+            .map(|rows| rows.flatten().filter_map(|b| b.try_into().ok()).collect())
             .unwrap_or_default()
     }
 
-    pub fn note_deposit(&self, message_id: &str, holder: &str) {
+    /// The first of `ids` carried here that fit in `max_bytes`, at least one.
+    pub fn carry_get(&self, ids: &[carry::Id], max_bytes: usize, now: u64) -> Vec<CarriedRow> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let sql = format!("{CARRIED_COLS} WHERE id = ?1 AND body IS NOT NULL AND expires > ?2");
+        let Ok(mut st) = conn.prepare_cached(&sql) else { return Vec::new() };
+        let (mut out, mut bytes) = (Vec::new(), 0);
+        for id in ids {
+            let Ok(row) = st.query_row(params![&id[..], now as i64], row_to_carried) else { continue };
+            bytes += row.body.as_ref().map_or(0, Vec::len) + 64;
+            if bytes > max_bytes && !out.is_empty() {
+                break;
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    /// Messages of a group this device couldn't open yet, oldest first. Those it didn't keep are
+    /// forgotten, so that they can come again.
+    pub fn carry_unopened(&self, group_id: &str, now: u64) -> Vec<CarriedRow> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let _ = conn.execute("DELETE FROM carried WHERE group_id = ?1 AND delivered = 0 AND body IS NULL", params![group_id]);
+        let sql = format!(
+            "{CARRIED_COLS} WHERE group_id = ?1 AND delivered = 0 AND body IS NOT NULL AND expires > ?2 ORDER BY stored_at, rowid"
+        );
+        let Ok(mut st) = conn.prepare_cached(&sql) else { return Vec::new() };
+        st.query_map(params![group_id, now as i64], row_to_carried).map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn carry_opened(&self, id: &carry::Id) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("UPDATE carried SET delivered = 1 WHERE id = ?1", params![&id[..]]);
+        }
+    }
+
+    /// Forgets a message that turned out to be rubbish, so the real one can still come.
+    pub fn carry_drop(&self, id: &carry::Id) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM carried WHERE id = ?1", params![&id[..]]);
+        }
+    }
+
+    /// Stops carrying messages of groups other than `mine`.
+    pub fn carry_only_groups(&self, mine: &[String]) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let Ok(mut st) = conn.prepare("SELECT DISTINCT group_id FROM carried WHERE group_id IS NOT NULL AND body IS NOT NULL") else {
+            return;
+        };
+        let all: Vec<String> = st.query_map([], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default();
+        for g in all.iter().filter(|g| !mine.contains(g)) {
+            let _ = conn.execute("UPDATE carried SET body = NULL, size = 0 WHERE group_id = ?1", params![g]);
+        }
+    }
+
+    /// The key of an earlier epoch, while messages sealed with it may still be carried.
+    pub fn old_group_key(&self, group_id: &str, epoch: u32, now: u64) -> Option<[u8; 32]> {
+        let conn = self.conn.lock().ok()?;
+        let key: Vec<u8> = conn
+            .query_row(
+                "SELECT key FROM group_keys WHERE group_id = ?1 AND epoch = ?2 AND retired > ?3",
+                params![group_id, epoch as i64, now.saturating_sub(carry::KEEP_GROUP_SECS) as i64],
+                |r| r.get(0),
+            )
+            .ok()?;
+        key.try_into().ok()
+    }
+
+    // ---- the sender's side of the mailbox --------------------------------------
+
+    /// Devices a message was deposited with, what they answered, and when they were asked.
+    pub fn deposits(&self, message_id: &str) -> Vec<(String, Deposit, u64)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare("SELECT holder, held, at FROM mail_deposits WHERE message_id = ?1") else {
+            return Vec::new();
+        };
+        st.query_map(params![message_id], |r| {
+            let answer = match r.get::<_, i64>(1)? {
+                1 => Deposit::Held,
+                2 => Deposit::Refused,
+                _ => Deposit::Waiting,
+            };
+            Ok((r.get(0)?, answer, r.get::<_, i64>(2)? as u64))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// `holder` is asked (again) to keep the message.
+    pub fn note_deposit(&self, message_id: &str, holder: &str, now: u64) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
-                "INSERT OR IGNORE INTO mail_deposits (message_id, holder) VALUES (?1, ?2)",
-                params![message_id, holder],
+                "INSERT INTO mail_deposits (message_id, holder, at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(message_id, holder) DO UPDATE SET held = 0, at = ?3",
+                params![message_id, holder, now as i64],
             );
         }
     }
@@ -711,14 +927,12 @@ impl MessageStore {
     pub fn deposit_answer(&self, holder: &str, ids: &[String], held: bool) {
         if let Ok(conn) = self.conn.lock() {
             for id in ids {
-                let _ = if held {
-                    conn.execute(
-                        "UPDATE mail_deposits SET held = 1 WHERE message_id = ?1 AND holder = ?2",
-                        params![id, holder],
-                    )
-                } else {
-                    conn.execute("DELETE FROM mail_deposits WHERE message_id = ?1 AND holder = ?2", params![id, holder])
-                };
+                // Refused stays noted, so the same device isn't asked again and again. One refused
+                // part of a voice message counts for all of it.
+                let _ = conn.execute(
+                    "UPDATE mail_deposits SET held = ?3 WHERE message_id = ?1 AND holder = ?2 AND held != 2",
+                    params![id, holder, if held { 1 } else { 2 }],
+                );
             }
         }
     }
@@ -1248,6 +1462,21 @@ impl MessageStore {
                 ],
             )
             .is_ok()
+            && match &g.prev {
+                // Out of the group: its keys go.
+                _ if g.left => tx.execute("DELETE FROM group_keys WHERE group_id = ?1", params![g.id]).is_ok(),
+                Some((epoch, key)) => {
+                    let old = now_secs().saturating_sub(carry::KEEP_GROUP_SECS) as i64;
+                    tx.execute("DELETE FROM group_keys WHERE retired <= ?1", params![old]).is_ok()
+                        && tx
+                            .execute(
+                                "INSERT OR IGNORE INTO group_keys (group_id, epoch, key, retired) VALUES (?1, ?2, ?3, ?4)",
+                                params![g.id, *epoch as i64, &key[..], g.rotated_at as i64],
+                            )
+                            .is_ok()
+                }
+                None => true,
+            }
             && tx.execute("DELETE FROM group_members WHERE group_id = ?1", params![g.id]).is_ok()
             && g.members.iter().all(|m| {
                 tx.execute(
@@ -1265,6 +1494,7 @@ impl MessageStore {
         let Ok(mut conn) = self.conn.lock() else { return false };
         let Ok(tx) = conn.transaction() else { return false };
         let ok = tx.execute("DELETE FROM group_members WHERE group_id = ?1", params![group_id]).is_ok()
+            && tx.execute("DELETE FROM group_keys WHERE group_id = ?1", params![group_id]).is_ok()
             && tx.execute("DELETE FROM groups WHERE group_id = ?1", params![group_id]).is_ok();
         ok && tx.commit().is_ok()
     }
@@ -1927,7 +2157,7 @@ mod tests {
         assert_eq!(s.message("v").unwrap().voice, voice.voice);
         let o = s.outbox(10);
         assert!(o.iter().any(|i| i.message_id == "v" && i.voice && !i.held));
-        s.note_deposit("v", "holder");
+        s.note_deposit("v", "holder", 1);
         s.deposit_answer("holder", &["v".to_string()], true);
         assert_eq!(s.message_info("v").unwrap().holders, 1);
         assert!(s.set_status("v", DeliveryStatus::Held, None));
@@ -1998,5 +2228,128 @@ mod tests {
         assert_ne!(s.mail_for("r1", now, 48 * 1024)[0].mail_id, ids[0]);
         assert_eq!(s.mailbox_usage(now + 600).0, 0);
         assert!(s.mail_recipients(now + 600).is_empty());
+    }
+
+    fn carried(n: u32, src: &str, group: Option<&str>, bytes: usize, expires: u64) -> CarriedRow {
+        let mut id = [0; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        CarriedRow { id, src: src.into(), group_id: group.map(Into::into), body: Some(vec![7; bytes]), expires, delivered: true }
+    }
+
+    #[test]
+    fn carried_messages_are_capped_and_emergencies_go_last() {
+        let s = MessageStore::in_memory();
+        // 10 emergencies first (so the oldest), then 990 group messages from ten people.
+        for n in 0..1000u32 {
+            let row = match n {
+                0..10 => carried(n, "a", None, 100, 5000),
+                _ => carried(n, &format!("p{}", n % 10), Some("g"), 100, 5000),
+            };
+            assert!(s.carry_keep(&row, 10 + u64::from(n)));
+            assert!(!s.carry_keep(&row, 10 + u64::from(n)), "known already");
+        }
+        let list = s.carry_list(2000);
+        assert_eq!(list.len(), carry::MAX_ITEMS as usize);
+        for (n, id) in list[..10].iter().enumerate() {
+            assert_eq!(*id, carried(n as u32, "", None, 0, 0).id, "all emergencies, and first");
+        }
+        assert_eq!(list[499], carried(999, "", None, 0, 0).id, "the newest group messages");
+        // What was dropped is remembered, so it isn't fetched again.
+        assert!(s.carry_unknown(&[carried(10, "", None, 0, 0).id]).is_empty());
+        assert_eq!(s.carry_unknown(&[carried(5000, "", None, 0, 0).id]).len(), 1);
+
+        // The size counts too.
+        let s = MessageStore::in_memory();
+        s.carry_keep(&carried(0, "a", None, 100, 5000), 1);
+        for n in 1..300 {
+            s.carry_keep(&carried(n, &format!("p{}", n % 5), Some("g"), 24 * 1024, 5000), 2);
+        }
+        let list = s.carry_list(3);
+        assert_eq!(list[0], carried(0, "", None, 0, 0).id);
+        assert!((list.len() - 1) * 24 * 1024 <= carry::MAX_BYTES as usize && list.len() > 200, "{}", list.len());
+    }
+
+    #[test]
+    fn one_sender_cannot_fill_the_carried_messages() {
+        let s = MessageStore::in_memory();
+        s.carry_keep(&carried(9000, "b", None, 10, 5000), 1);
+        for n in 0..60 {
+            s.carry_keep(&carried(n, "a", None, 10, 5000), 2);
+        }
+        let list = s.carry_list(3);
+        assert_eq!(list.len(), 1 + carry::MAX_BROADCASTS_PER_SOURCE as usize);
+        assert!(list.contains(&carried(59, "", None, 0, 0).id) && !list.contains(&carried(0, "", None, 0, 0).id));
+    }
+
+    #[test]
+    fn carried_messages_expire_but_are_remembered_a_while() {
+        let s = MessageStore::in_memory();
+        let old = carried(1, "a", None, 10, 1000);
+        s.carry_keep(&old, 10);
+        assert_eq!(s.carry_get(&[old.id], 100, 999).len(), 1);
+        assert!(s.carry_get(&[old.id], 100, 1000).is_empty() && s.carry_list(1000).is_empty());
+        s.carry_keep(&carried(2, "a", None, 10, 90_000), 1001);
+        assert!(s.carry_unknown(&[old.id]).is_empty(), "another device's copy doesn't bring it back");
+        s.carry_keep(&carried(3, "a", None, 10, 90_000), 1000 + carry::CLOCK_SLACK_SECS);
+        assert_eq!(s.carry_unknown(&[old.id]).len(), 1);
+        // One answer holds as much as fits, and at least one.
+        let ids = [carried(2, "", None, 0, 0).id, carried(3, "", None, 0, 0).id];
+        assert_eq!((s.carry_get(&ids, 1, 2000).len(), s.carry_get(&ids, 1000, 2000).len()), (1, 2));
+    }
+
+    #[test]
+    fn carried_group_messages_wait_for_their_key() {
+        let s = MessageStore::in_memory();
+        let closed = CarriedRow { delivered: false, ..carried(1, "a", Some("g"), 10, 5000) };
+        let unkept = CarriedRow { body: None, ..CarriedRow { delivered: false, ..carried(2, "a", Some("g"), 0, 5000) } };
+        for r in [&closed, &unkept, &carried(3, "a", Some("g"), 10, 5000), &carried(4, "a", Some("h"), 10, 5000)] {
+            s.carry_keep(r, 1);
+        }
+        assert_eq!(s.carry_unopened("g", 2), vec![closed.clone()]);
+        assert_eq!(s.carry_unknown(&[unkept.id]), vec![unkept.id], "can come again, now that it is of use");
+        s.carry_opened(&closed.id);
+        assert!(s.carry_unopened("g", 2).is_empty());
+        s.carry_only_groups(&["h".to_string()]);
+        assert_eq!(s.carry_list(2), vec![carried(4, "", None, 0, 0).id]);
+        assert!(s.carry_unknown(&[closed.id]).is_empty());
+        s.carry_drop(&closed.id);
+        assert_eq!(s.carry_unknown(&[closed.id]).len(), 1);
+    }
+
+    #[test]
+    fn mailbox_answers_are_kept_per_device() {
+        let s = MessageStore::in_memory();
+        let ids = ["m".to_string()];
+        s.note_deposit("m", "a", 5);
+        s.note_deposit("m", "b", 6);
+        s.deposit_answer("a", &ids, false);
+        s.deposit_answer("a", &ids, true);
+        s.deposit_answer("b", &ids, true);
+        let mut d = s.deposits("m");
+        d.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(d, vec![("a".into(), Deposit::Refused, 5), ("b".into(), Deposit::Held, 6)]);
+        s.note_deposit("m", "a", 9);
+        assert!(s.deposits("m").contains(&("a".into(), Deposit::Waiting, 9)), "asked once more");
+    }
+
+    #[test]
+    fn earlier_group_keys_open_what_was_on_its_way() {
+        let s = MessageStore::in_memory();
+        let now = now_secs();
+        let id = |c: char| -> String { std::iter::repeat_n(c, 32).collect() };
+        let mut g = crate::groups::Group::create("G", &id('a'), "A", &[(id('b'), "B".into())], now);
+        let first = g.key;
+        assert!(s.save_group(&g));
+        assert_eq!(s.old_group_key(&g.id, 1, now), None, "still the current one");
+        g.add(&[(id('c'), "C".into())], now);
+        assert!(g.epoch == 2 && g.key != first, "a new member can't read what came before");
+        s.save_group(&g);
+        g.remove(&id('b'), now);
+        s.save_group(&g);
+        assert_eq!(s.old_group_key(&g.id, 1, now), Some(first), "also after a second change");
+        assert_eq!(s.old_group_key(&g.id, 1, now + carry::KEEP_GROUP_SECS), None);
+        g.forget_keys();
+        s.save_group(&g);
+        assert_eq!(s.old_group_key(&g.id, 1, now), None, "out of the group");
     }
 }

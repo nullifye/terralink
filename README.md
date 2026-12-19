@@ -26,7 +26,8 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | Ring and SOS | End-to-end encrypted start, state and stop messages between trusted peers, routed like a ping and never queued; the siren and ring tone are generated in `alerts.rs`, so every app sounds the same |
 | Voice messages | Opus 16 kHz mono, 12 kbps, 20 ms frames, up to 60 s (about 90 KB), sent end-to-end encrypted in 16 KB parts that are put back together, acknowledged and retried like a text message |
 | Mailbox | A message for someone who is away is sealed to their identity key (X25519 from their Ed25519 key, XChaCha20-Poly1305) and signed by the sender, then left with up to two reachable devices, which hand it over when the recipient comes back |
-| Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member leaves or is removed |
+| Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member is added, leaves or is removed |
+| Carried messages | Signed emergency broadcasts (6 hours) and sealed group messages (24 hours) kept by each device and exchanged when two 1.2.0 devices meet (`carry.rs`): each names the ids it has, and the other asks for what it misses |
 | Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; voice as raw UDP over IP, or as link frames ahead of other traffic over Bluetooth |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
 | Voice | Opus 16 kHz / 20 ms with in-band FEC: 20 kbps over Wi-Fi, 16 kbps over Bluetooth or relays, 10 kbps (two frames per packet) on Bluetooth Long Range or a congested link; 12-byte header `[session u32][seq u32][ts u32]`; per-call ChaCha20-Poly1305 keys derived from the Noise handshake hash; relayed packets carry a 34-byte routing header in front and stay end-to-end encrypted; reorder jitter buffer (40–100 ms) decoding at playout with FEC/PLC; up to 5 streams mixed for group calls; lock-free SPSC rings, no allocation on the audio thread |
@@ -223,7 +224,8 @@ publishes the release, and the apps find it on their next check.
   conversation on this device. The Emergency Channel has no info page, so there it is in the chat's menu.
 - **Message info:** *Info* in the same menu shows when the message was sent, received, delivered and read, how many
   hops it took, the link it arrived on (for example *Bluetooth via Aisyah's phone* or *Wi-Fi, direct*), the signal
-  of that link for Bluetooth and LoRa, the send attempts, and whether it came from a mailbox.
+  of that link for Bluetooth and LoRa, the send attempts, and whether another device kept it and handed it over.
+- **Late messages** go where they belong by the time they were sent, not at the end of the chat.
 
 ## Voice messages
 
@@ -244,13 +246,15 @@ publishes the release, and the apps find it on their next check.
   message over, and the delivery mark comes back to you once you are in reach of the recipient again. Until then your
   message shows *In a mailbox*, and it keeps waiting for 7 days instead of failing after 24 hours. Your own device
   still tries to deliver it directly too; the recipient keeps whichever copy comes first.
+- From 1.2.0 an SOS is left with other devices at once, without the minute's wait. A device that doesn't confirm within
+  2 minutes is replaced by another, and one that refuses isn't asked again for an hour.
 - This needs the recipient's identity key, which your device learns the first time you talk. A first message to
   someone you have never reached waits for them as before.
 - **Privacy:** the message is sealed to the recipient's identity key and signed by you, so the devices holding it
   can't read or change it, and the recipient checks that it really came from you. Holders do see who it is from,
   who it is for, when it was left and its size.
 - **Holding for others** is on by default (*Hold messages for others* in Settings). Turning it off deletes what this
-  device keeps. Limits per device:
+  device keeps, including messages of groups it isn't in. Limits per device:
 
   | Limit | Value |
   |---|---|
@@ -273,10 +277,12 @@ publishes the release, and the apps find it on their next check.
   if they add you again.
 - **Keys:** each group has its own random key. The admin gives it to each member inside their end-to-end encrypted
   session, and sends it again every 30 s to members who haven't confirmed it, so someone out of range at the time
-  gets it when they come back. Removing a member, or a member leaving, switches the group to a new key that the
-  departed member never gets; messages sent with the old key are still read for 10 minutes so none in flight are lost.
-- **Delivery:** group messages are flooded through the mesh like the Emergency Channel. There are no delivery marks and
-  no retries: members out of range when a message is sent miss it, which the chat says in a banner. Relays forward
+  gets it when they come back. Adding or removing a member, or a member leaving, switches the group to a new key. Former
+  members can't read what follows, and new members can't read what came before. Messages sent with an earlier key are
+  still read for 24 hours (10 minutes before 1.2.0).
+- **Delivery:** group messages are flooded through the mesh like the Emergency Channel. There are no delivery marks. From
+  1.2.0 a member who was away gets the messages of the last 24 hours from any nearby device that has them (see
+  [Carried messages](#carried-messages-from-120)); on older versions they miss them. Relays forward
   them without being able to read them. Only devices on 0.7.0 or later relay group messages; older neighbours are
   skipped, so they never see a frame they don't understand.
 - **Authenticity:** every group message is signed by its sender's identity key, and only current members' messages are
@@ -646,6 +652,30 @@ From 1.2.0 devices share that work out. Nothing on screen changes.
 
 The full saving needs most devices on 1.2.0. With more than 64 devices in one place some can't be listed in an update, so
 more copies are sent. The numbers come from `core-rust/tests/crowd.rs`; real radio interference hasn't been measured.
+
+## Carried messages (from 1.2.0)
+
+Emergency broadcasts and group messages also reach people who were out of range when they were sent. Every device keeps the
+ones it sent or heard. When two devices meet over Wi-Fi or Bluetooth, they compare lists and fetch what they miss, emergencies
+first. Someone who walks from one place to another carries the messages along.
+
+- **What arrives late** shows the time it was sent. A notification for a late emergency reads, for example, *Emergency at
+  14:05*. Each message shows once, and one you deleted doesn't come back.
+- **Checks:** a broadcast is taken only if its sender really signed it, and only if it is at most 6 hours old, plus an hour
+  for clocks that differ. Group messages stay sealed; a device outside the group can't read what it carries.
+- **Key changes:** a member who is away while the group's key changes can read the newer messages only after the creator's
+  device has given them the new key. Until then the messages wait. If the key changes twice meanwhile, messages sent
+  between the two changes stay unreadable to them.
+- **Holding for others** (*Hold messages for others* in Settings): when off, a device still carries emergency broadcasts and
+  its own groups' messages, but nothing from other groups.
+
+| Limit | Value |
+|---|---|
+| Emergency broadcasts | 6 hours, 20 per sender; at most 40 from one sender are shown, unless you trust them |
+| Group messages | 24 hours, 200 per sender; up to 8 KB each for groups the device isn't in, so no voice messages |
+| Everything carried | 500 messages, 5 MB; the oldest group messages are dropped first, emergencies last |
+
+Both devices need 1.2.0 or later. Nothing is carried over LoRa, which is too slow for it.
 
 ## Measured (Dec 2026, this repo)
 

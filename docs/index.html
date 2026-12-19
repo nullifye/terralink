@@ -306,12 +306,14 @@
       <div class="card"><div class="icon"><svg><use href="#i-inbox"/></svg></div>
         <h3>A mailbox for people who are away</h3>
         <p>When someone is out of reach, your message is sealed so only they can open it and left with up to two
-          nearby devices, which hand it over when they come back. It shows <b>In a mailbox</b> until then.</p></div>
+          nearby devices, which hand it over when they come back. It shows <b>In a mailbox</b> until then. Emergency
+          broadcasts and group messages travel along too: people who were away get them from the next device they
+          meet.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-group"/></svg></div>
         <h3>Group chats</h3>
         <p>Groups of up to 32 trusted people, with their own encryption key. Messages spread through the mesh like an
-          emergency broadcast, but only members can read them. The key changes when someone leaves or is
-          removed.</p></div>
+          emergency broadcast, but only members can read them. The key changes when someone joins, leaves or
+          is removed.</p></div>
       <div class="card"><div class="icon red"><svg><use href="#i-alert"/></svg></div>
         <h3>Emergency broadcast</h3>
         <p>A pinned channel that reaches every device within 5 hops. Each broadcast is signed, so forged alerts are
@@ -448,8 +450,8 @@
           <li><strong>SOS doesn't replace the emergency services.</strong> It reaches only TerraLink devices on your
             mesh. A device that is off, asleep, out of range or on Android's "Total silence" can't sound, and both
             sides need TerraLink 1.1.0 or later.</li>
-          <li><strong>Group messages aren't confirmed.</strong> They have no delivery marks, so members out of range
-            when a message is sent miss it.</li>
+          <li><strong>Group messages aren't confirmed.</strong> They have no delivery marks. Members who were away get them
+            from another device for up to a day, if both have TerraLink 1.2.0 or later.</li>
           <li><strong>Quick Share on a Mac needs a shared Wi-Fi.</strong> Mac apps can't send the Bluetooth signal it
             uses, so both devices need the same Wi-Fi, or the Mac joins the phone's hotspot. A Windows PC asks before leaving its
             Wi-Fi for a temporary network, and goes back afterwards.</li>
