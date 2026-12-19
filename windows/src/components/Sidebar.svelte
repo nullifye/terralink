@@ -127,7 +127,7 @@
       <div class="row-icon" style="color:var(--accent-text)"><Icon name="quickShare" size={18} /></div>
       <div class="text">
         <div class="body-strong">Quick Share</div>
-        <div class="caption secondary">{quickShare.busy ? 'Sharing files…' : quickShare.receivingUntil !== null ? 'Visible to nearby devices' : 'Files to and from any nearby device'}</div>
+        <div class="caption secondary">{quickShare.busy ? 'Sharing…' : quickShare.receivingUntil !== null ? 'Visible to nearby devices' : 'Files and text, to and from nearby devices'}</div>
       </div>
     </div>
 

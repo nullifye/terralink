@@ -216,6 +216,10 @@ namespace terralink_core {
     // ---- Quick Share (see the QuickShare interface below) -------------------
     // The mDNS service type to announce and look for.
     string quick_share_service_type();
+    // Whether a text is one web address, and what others may know of it before they accept it.
+    QuickShareText quick_share_describe(string text);
+    // The longest text that can be sent, in bytes of UTF-8.
+    u32 quick_share_max_text();
 };
 
 enum AlertKind {
@@ -672,6 +676,13 @@ dictionary QuickShareFile {
     u64 size;
 };
 
+// Before a text is accepted. title: a link's website, or how long the text is.
+dictionary QuickShareText {
+    boolean link;
+    string title;
+    u64 size;
+};
+
 dictionary QuickShareDevice {
     string id;
     string name;
@@ -688,13 +699,14 @@ dictionary QuickShareAnnouncement {
 
 [Enum]
 interface QuickShareEvent {
-    // Someone wants to send files here: reply with answer(). Nothing is saved before that.
-    Request(string device, QuickShareKind kind, string code, sequence<QuickShareFile> files, u64 total);
+    // Someone wants to send files, or a text, here: reply with answer(). Nothing is saved before that.
+    Request(string device, QuickShareKind kind, string code, sequence<QuickShareFile> files, QuickShareText? text, u64 total);
     // Sending: connected, and the other person is being asked. Both screens show this code.
     Code(string code);
     Accepted();
     Progress(u64 done, u64 total, u64 bytes_per_sec); // at most 4 a second
     FileSaved(string name, string place);
+    Text(string text); // the whole text, just before Finished; kept nowhere else
     Finished();
     Failed(string why, boolean network); // network: better Wi-Fi may help
 };
@@ -806,4 +818,6 @@ interface QuickShare {
     // bluetooth: used when no address answers.
     [Throws=QuickShareError]
     u64 send_open_files(string name, sequence<string> to, QuickShareBluetooth? bluetooth, sequence<QuickShareOpenFile> files, boolean scanned);
+    [Throws=QuickShareError]
+    u64 send_text(string name, sequence<string> to, QuickShareBluetooth? bluetooth, string text, boolean scanned);
 };

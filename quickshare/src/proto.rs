@@ -506,6 +506,9 @@ pub mod share {
     pub const FILE_ANDROID_APP: i32 = 3;
     pub const FILE_AUDIO: i32 = 4;
     pub const FILE_DOCUMENT: i32 = 5;
+
+    pub const TEXT_PLAIN: i32 = 1;
+    pub const TEXT_LINK: i32 = 2;
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -543,7 +546,7 @@ pub struct Introduction {
     #[prost(message, repeated, tag = "1")]
     pub files: Vec<FileMetadata>,
     #[prost(message, repeated, tag = "2")]
-    pub texts: Vec<OtherMetadata>,
+    pub texts: Vec<TextMetadata>,
     #[prost(message, repeated, tag = "4")]
     pub wifi: Vec<OtherMetadata>,
     #[prost(message, repeated, tag = "5")]
@@ -569,7 +572,22 @@ pub struct FileMetadata {
     pub id: Option<i64>,
 }
 
-/// Text, Wi-Fi passwords and apps: counted only, as they aren't supported.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TextMetadata {
+    #[prost(string, optional, tag = "2")]
+    pub title: Option<String>,
+    #[prost(int32, optional, tag = "3")]
+    pub text_type: Option<i32>,
+    /// The payload with the text, of the kind `PAYLOAD_BYTES`.
+    #[prost(int64, optional, tag = "4")]
+    pub payload_id: Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub size: Option<i64>,
+    #[prost(int64, optional, tag = "6")]
+    pub id: Option<i64>,
+}
+
+/// Wi-Fi passwords and apps: counted only, as they aren't supported.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct OtherMetadata {}
 

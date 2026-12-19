@@ -3,14 +3,15 @@
 use crate::{
     ble::{self, BleAdvert},
     conn::{Chunk, Conn, Msg},
-    endpoint::{EndpointInfo, Profile},
+    endpoint::{clean_label, EndpointInfo, Profile},
     error::{Error, Result},
     files::{clean_name, Sink, Storage},
     network::{Network, BEARABLE, PATIENCE, REPLY, SMALL},
     proto::*,
+    text::link_title,
     ukey,
     wire::{read_frame, Link, MAX_PLAIN_FRAME},
-    Control, Event, Events, FileInfo, Meter, MAX_FILE_BYTES,
+    Control, Event, Events, FileInfo, Meter, TextInfo, MAX_FILE_BYTES,
 };
 use prost::Message;
 use std::{
@@ -32,6 +33,9 @@ const ASK: Duration = Duration::from_secs(60);
 /// Connections that haven't offered files yet.
 const MAX_WAITING: usize = 4;
 const MAX_FILES: usize = 1000;
+/// Other apps can send several texts at once. They stay in memory, so there is a limit on all of them.
+const MAX_TEXTS: usize = 10;
+const MAX_TEXT_TOTAL: u64 = 1 << 20;
 
 struct Shared {
     profile: Profile,
@@ -238,6 +242,20 @@ struct Incoming {
     sink: Option<Box<dyn Sink>>,
 }
 
+struct IncomingText {
+    id: i64,
+    size: u64,
+    got: Vec<u8>,
+    done: bool,
+}
+
+/// What is on offer: files or texts, never both.
+#[derive(Default)]
+struct Offer {
+    files: Vec<FileMetadata>,
+    texts: Vec<TextMetadata>,
+}
+
 impl Session<'_> {
     fn stop_waiting(&mut self) {
         if std::mem::take(&mut self.waiting) {
@@ -291,7 +309,7 @@ impl Session<'_> {
         let mut files: HashMap<i64, Incoming> = HashMap::new();
         let mut list = Vec::new();
         let mut total = 0u64;
-        for f in offered {
+        for f in offered.files {
             let size = f.size.and_then(|s| u64::try_from(s).ok()).ok_or(Error::Protocol("bad file size"))?;
             let id = f.payload_id.ok_or(Error::Protocol("file without an id"))?;
             let name = clean_name(f.name.as_deref().unwrap_or(""));
@@ -304,6 +322,25 @@ impl Session<'_> {
             }
         }
 
+        // The texts, in the order they were announced.
+        let mut texts: Vec<IncomingText> = Vec::new();
+        let mut text: Option<TextInfo> = None;
+        for t in offered.texts {
+            let size = t.size.and_then(|s| u64::try_from(s).ok()).filter(|s| *s > 0).ok_or(Error::Protocol("bad text size"))?;
+            let id = t.payload_id.ok_or(Error::Protocol("text without an id"))?;
+            total = total.saturating_add(size);
+            if total > MAX_TEXT_TOTAL || texts.iter().any(|t| t.id == id) {
+                return Err(Error::Protocol("too much text, or two with the same id"));
+            }
+            conn.expect_file(id);
+            texts.push(IncomingText { id, size, got: Vec::new(), done: false });
+            let (link, title) = (t.text_type == Some(share::TEXT_LINK), t.title.unwrap_or_default());
+            text = Some(match text {
+                None => TextInfo { link, title: if link { link_title(&title) } else { clean_label(&title) }, size },
+                Some(_) => TextInfo { link: false, title: format!("{} texts", texts.len()), size: total },
+            });
+        }
+
         let refuse = |conn: &mut Conn, status: i32, why: Error| {
             respond(conn, status)?;
             Err(why)
@@ -314,12 +351,12 @@ impl Session<'_> {
         self.asked = true;
         let info = from.info.unwrap_or(EndpointInfo { name: None, device: crate::DeviceType::Unknown, qr: None });
         let moves = crate::moves_to_wifi(total) && conn.is_slow();
-        self.event(Event::Request { device: info.name, kind: info.device, code: pin, files: list, total, moves });
+        self.event(Event::Request { device: info.name, kind: info.device, code: pin, files: list, text, total, moves });
         if files.values().any(|f| f.size > MAX_FILE_BYTES) {
             return refuse(conn, share::STATUS_REJECT, Error::TooLarge);
         }
         // Leave some room for the rest of the system.
-        if self.shared.storage.free_space().is_some_and(|free| total.saturating_add(50 << 20) > free) {
+        if !files.is_empty() && self.shared.storage.free_space().is_some_and(|free| total.saturating_add(50 << 20) > free) {
             return refuse(conn, share::STATUS_NOT_ENOUGH_SPACE, Error::NotEnoughSpace);
         }
 
@@ -350,7 +387,7 @@ impl Session<'_> {
                 patience = patience.map(|p| p + REPLY);
             }
         }
-        while !files.is_empty() {
+        while !files.is_empty() || texts.iter().any(|t| !t.done) {
             if patience.is_some() && !conn.is_slow() {
                 patience = None;
             }
@@ -364,16 +401,23 @@ impl Session<'_> {
                 if let Some(p) = meter.add(c.body.len()) {
                     self.event(p);
                 }
-                self.save(&mut files, c)?;
+                match texts.iter_mut().find(|t| t.id == c.id) {
+                    Some(t) => t.add(&c)?,
+                    None => self.save(&mut files, c)?,
+                }
             }
         }
         self.event(meter.last());
+        if !texts.is_empty() {
+            let all: Vec<_> = texts.iter().map(|t| String::from_utf8_lossy(&t.got)).collect();
+            self.event(Event::Text(all.join("\n")));
+        }
         Ok(())
     }
 
-    /// Waits for the list of files.
-    fn introduction(&self, conn: &mut Conn, deadline: Instant) -> Result<Vec<FileMetadata>> {
-        let mut files = Vec::new();
+    /// Waits for the list of files or texts.
+    fn introduction(&self, conn: &mut Conn, deadline: Instant) -> Result<Offer> {
+        let mut offer = Offer::default();
         loop {
             let Msg::Share(v1) = conn.next(deadline)? else {
                 return Err(Error::Protocol("files sent before they were announced"));
@@ -385,14 +429,17 @@ impl Session<'_> {
                 })?,
                 Some(share::INTRODUCTION) => {
                     let intro = v1.introduction.unwrap_or_default();
-                    files.extend(intro.files);
-                    let others = intro.texts.len() + intro.wifi.len() + intro.apps.len();
-                    if others > 0 || files.len() > MAX_FILES || (files.is_empty() && intro.expect_more != Some(true)) {
+                    offer.files.extend(intro.files);
+                    offer.texts.extend(intro.texts);
+                    let (files, texts) = (offer.files.len(), offer.texts.len());
+                    let others = intro.wifi.len() + intro.apps.len();
+                    let nothing = files + texts == 0 && intro.expect_more != Some(true);
+                    if others > 0 || files > MAX_FILES || texts > MAX_TEXTS || (files > 0 && texts > 0) || nothing {
                         respond(conn, share::STATUS_UNSUPPORTED)?;
                         return Err(Error::Unsupported);
                     }
                     if intro.expect_more != Some(true) {
-                        return Ok(files);
+                        return Ok(offer);
                     }
                 }
                 _ => {}
@@ -424,6 +471,21 @@ impl Session<'_> {
                 self.event(Event::FileSaved { name: sink.0, place });
             }
         }
+        Ok(())
+    }
+}
+
+impl IncomingText {
+    fn add(&mut self, c: &Chunk) -> Result<()> {
+        if self.done || usize::try_from(c.offset) != Ok(self.got.len()) {
+            return Err(Error::Protocol("text out of order"));
+        }
+        self.got.extend_from_slice(&c.body);
+        let got = self.got.len() as u64;
+        if got > self.size || (c.last && got != self.size) {
+            return Err(Error::Protocol("text longer or shorter than announced"));
+        }
+        self.done = c.last;
         Ok(())
     }
 }

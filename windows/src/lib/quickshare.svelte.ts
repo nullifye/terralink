@@ -1,9 +1,9 @@
-// Quick Share: files to and from any nearby device that has it. Separate from app.svelte.ts on
+// Quick Share: files and copied text to and from any nearby device that has it. Separate from app.svelte.ts on
 // purpose: it knows no peers, contacts or chats. A port of the Mac app's QuickShareModel.
 
 import { attention, call, on, windowFocused } from './api'
 import { app } from './app.svelte'
-import { fileNames } from './format'
+import { fileNames, pad2 } from './format'
 
 export type DeviceKind = 'unknown' | 'phone' | 'tablet' | 'laptop'
 
@@ -12,8 +12,22 @@ export interface ShareFile {
   size: number
 }
 
+/** What may be said of a text before it is accepted. title: a link's website, or how long the text is. */
+export interface TextAbout {
+  link: boolean
+  title: string
+  size: number
+}
+
 export interface PickedFile extends ShareFile {
   path: string
+}
+
+/** Files, or else text. leftOut: how many weren't files, such as folders. */
+interface Copied {
+  files: PickedFile[]
+  text: string
+  leftOut: number
 }
 
 export interface ShareDevice {
@@ -38,7 +52,12 @@ export interface Transfer {
   /** Sending: what was picked. */
   sources: PickedFile[]
   kind: DeviceKind
+  /** Empty for a text. */
   files: ShareFile[]
+  /** null for files. */
+  about: TextAbout | null
+  /** The text itself. Receiving: once it is here. */
+  text: string | null
   total: number
   code: string | null
   step: Step
@@ -59,7 +78,7 @@ export interface SavedFile {
   place: string
 }
 
-/** Kept apart from chats, on this PC only. */
+/** Kept apart from chats, on this PC only. `files` says only what kind of text a text was. */
 export interface ShareRecord {
   id: string
   date: number
@@ -72,14 +91,17 @@ export interface ShareRecord {
   saved: string[]
   /** Sent files, where they are on this PC. Missing in records from before 0.10. */
   sources?: string[]
+  /** Never saved, as copied text is often a password: gone when the app closes. */
+  text?: string | null
 }
 
 type ShareEvent = { id: number } & (
-  | { type: 'request'; device: string; kind: DeviceKind; code: string; files: ShareFile[]; total: number; wifi: WifiNeed }
+  | { type: 'request'; device: string; kind: DeviceKind; code: string; files: ShareFile[]; text: TextAbout | null; total: number; wifi: WifiNeed }
   | { type: 'code'; code: string }
   | { type: 'accepted' }
   | { type: 'progress'; done: number; bytesPerSec: number }
   | { type: 'saved'; name: string; place: string }
+  | { type: 'text'; text: string; about: TextAbout }
   | { type: 'finished' }
   | { type: 'failed'; why: string; network: boolean }
 )
@@ -105,7 +127,17 @@ export const WIFI_NOTICE: Record<WifiNeed, string> = {
 }
 
 /** "a file" or "3 files". */
-export const fileCount = (n: number) => (n === 1 ? 'a file' : `${n} files`)
+const fileCount = (n: number) => (n === 1 ? 'a file' : `${n} files`)
+
+/** What someone wants to send: "a link", "some text" or "3 files". */
+export const whatIsSent = (t: Transfer) => (t.about ? (t.about.link ? 'a link' : 'some text') : fileCount(t.files.length))
+
+/** "Link · github.com" or "Text · 240 characters": nothing of what it says. */
+export function summary(t: Transfer): string {
+  if (!t.about) return fileNames(t.files.map((f) => f.name))
+  // Other apps announce a text by how it starts, which stays off this PC if it was declined.
+  return t.about.link ? `Link · ${t.about.title}` : t.text === null ? 'Text' : `Text · ${t.about.title}`
+}
 
 /** Rounded down: 100 only when all of it is there. */
 export const percent = (t: Transfer) => Math.min(100, Math.floor((t.doneBytes / Math.max(t.total, 1)) * 100))
@@ -145,6 +177,9 @@ class QuickShare {
   receivingUntil = $state<number | null>(null)
   now = $state(Date.now())
   picked = $state<PickedFile[]>([])
+  /** A text to send, instead of files. */
+  pickedText = $state<string | null>(null)
+  about = $state<TextAbout>({ link: false, title: '', size: 0 })
   devices = $state<ShareDevice[]>([])
   code = $state<boolean[][] | null>(null)
   transfer = $state<Transfer | null>(null)
@@ -176,6 +211,11 @@ class QuickShare {
 
   get busy(): boolean {
     return this.starting || this.leaving !== null || isActive(this.transfer)
+  }
+
+  /** There is something to send. */
+  get ready(): boolean {
+    return this.picked.length > 0 || this.pickedText !== null
   }
 
   /** Someone is waiting for Accept or Decline. */
@@ -325,8 +365,53 @@ class QuickShare {
     await this.setPicked(files)
   }
 
+  /** "Paste" or Ctrl+V: reads what was copied, only now. Text, files, or a picture as a file. */
+  async paste() {
+    const d = new Date()
+    const time = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}.${pad2(d.getMinutes())}.${pad2(d.getSeconds())}`
+    const c = await call<Copied>('quick_share_clipboard', { picture: `Copied picture ${time}.png` })
+    if (c.leftOut) this.problem = 'Only files can be sent, not folders.'
+    if (c.files.length) await this.add(c.files)
+    else if (!c.leftOut) await this.pickText(c.text)
+  }
+
+  /** A copied text or link. Takes the place of files. */
+  async pickText(text: string) {
+    if (this.busy) {
+      this.problem = 'Another transfer is running.'
+      return
+    }
+    if (!text.trim()) {
+      this.problem = 'There is nothing copied that can be sent. Copy some text, a picture or a file first.'
+      return
+    }
+    if (!(await this.describe(text)) || this.busy) return
+    this.transfer = null
+    await this.setPicked([], text)
+  }
+
+  async editText(text: string) {
+    const before = this.pickedText
+    if (this.busy || before === null) return
+    this.pickedText = text
+    if (!(await this.describe(text)) && this.pickedText === text) this.pickedText = before
+  }
+
+  /** False if it is too long to send. */
+  private async describe(text: string): Promise<boolean> {
+    try {
+      const about = await call<TextAbout>('quick_share_about', { text })
+      this.about = about
+      return true
+    } catch (e) {
+      this.problem = String(e)
+      return false
+    }
+  }
+
   /** "Resend" or "Retry" in Recent: back to choosing a device, with the same files. */
   async resend(r: ShareRecord) {
+    if (r.text) return this.pickText(r.text)
     const paths = $state.snapshot(r.sources) ?? []
     const files = await call<PickedFile[]>('quick_share_describe', { paths })
     if (files.length < paths.length) {
@@ -335,7 +420,7 @@ class QuickShare {
     await this.add(files, true)
   }
 
-  /** Back to the start, without the files. */
+  /** Back to the start, with nothing to send. */
   clearPicked() {
     if (!this.busy) this.setPicked([])
   }
@@ -344,11 +429,12 @@ class QuickShare {
     return this.setPicked(this.picked.filter((f) => f.path !== file.path))
   }
 
-  /** With files to send, this looks for devices and shows a code; without, it does neither. */
-  private async setPicked(files: PickedFile[]) {
-    const looking = this.picked.length > 0
+  /** With something to send, this looks for devices and shows a code; without, it does neither. */
+  private async setPicked(files: PickedFile[], text: string | null = null) {
+    const looking = this.ready
     this.picked = files
-    if (!files.length) {
+    this.pickedText = text
+    if (!this.ready) {
       this.devices = []
       this.code = null
       if (looking) await call('quick_share_look_away')
@@ -365,14 +451,14 @@ class QuickShare {
   private async renewCode() {
     try {
       const code = await call<boolean[][]>('quick_share_code')
-      if (this.picked.length) this.code = code
+      if (this.ready) this.code = code
     } catch (e) {
       this.problem = String(e)
     }
   }
 
   private devicesChanged(list: ShareDevice[]) {
-    if (!this.picked.length) return
+    if (!this.ready) return
     this.devices = list
     // Scanning the code is the choice of device.
     const scanned = list.find((d) => d.scanned)
@@ -380,9 +466,9 @@ class QuickShare {
   }
 
   async send(device: ShareDevice) {
-    if (!this.picked.length || this.busy) return
+    if (!this.ready || this.pickedText?.trim() === '' || this.busy) return
     this.starting = true
-    const total = this.picked.reduce((n, f) => n + f.size, 0)
+    const total = this.pickedText === null ? this.picked.reduce((n, f) => n + f.size, 0) : this.about.size
     const need = device.bluetooth ? await call<WifiNeed>('quick_share_wifi_need', { total }).catch(() => 'nothing' as const) : 'nothing'
     const asks = need !== 'nothing'
     if (asks) [this.leaving, this.wifiNeed] = [device, need]
@@ -406,12 +492,14 @@ class QuickShare {
 
   private async sendNow(device: ShareDevice) {
     const files = this.picked.map((f) => ({ name: f.name, size: f.size }))
+    const text = this.pickedText
     this.starting = true
     try {
-      const id = await call<number>('quick_share_send', { name: this.name, device: device.id, paths: this.picked.map((f) => f.path) })
+      const about = text === null ? null : await call<TextAbout>('quick_share_about', { text })
+      const id = await call<number>('quick_share_send', { name: this.name, device: device.id, paths: this.picked.map((f) => f.path), text })
       this.transfer = {
         id, sending: true, device: device.name, deviceId: device.id, sources: [...this.picked], kind: device.kind,
-        files, total: files.reduce((n, f) => n + f.size, 0),
+        files, about, text, total: about?.size ?? files.reduce((n, f) => n + f.size, 0),
         code: null, step: 'connecting', why: '', network: false, wifi: 'nothing', doneBytes: 0, bytesPerSec: 0, saved: [],
       }
     } catch (e) {
@@ -439,12 +527,28 @@ class QuickShare {
     if (device) this.send(device)
   }
 
-  /** After a success: the same files, for another device. */
+  /** After a success: the same again, for another device. */
   sendToAnother() {
     const t = this.transfer
     if (!t?.sending || this.busy) return
     this.transfer = null
-    this.setPicked(t.sources)
+    if (t.about) this.about = t.about
+    this.setPicked(t.sources, t.text)
+  }
+
+  /** "Show" in Recent: a received text once more. */
+  async showText(r: ShareRecord) {
+    const text = r.text
+    if (!text) return
+    const about = await call<TextAbout>('quick_share_about', { text }).catch(() => ({ link: false, title: '', size: 0 }))
+    if (this.busy) {
+      this.problem = 'Another transfer is running.'
+      return
+    }
+    this.transfer = {
+      id: 0, sending: false, device: r.device, deviceId: '', sources: [], kind: 'unknown', files: [], about, text, total: about.size,
+      code: null, step: 'done', why: '', network: false, wifi: 'nothing', doneBytes: 0, bytesPerSec: 0, saved: [],
+    }
   }
 
   dismissTransfer() {
@@ -461,12 +565,13 @@ class QuickShare {
     if (e.type === 'request') {
       this.leaving = null
       this.transfer = {
-        id: e.id, sending: false, device: e.device, deviceId: '', sources: [], kind: e.kind, files: e.files, total: e.total,
+        id: e.id, sending: false, device: e.device, deviceId: '', sources: [], kind: e.kind, files: e.files,
+        about: e.text, text: null, total: e.total,
         code: e.code, step: 'asking', why: '', network: false, wifi: e.wifi, doneBytes: 0, bytesPerSec: 0, saved: [],
       }
       this.endedHere = false
       this.notify(
-        `${e.device} wants to send you ${fileCount(e.files.length)}`,
+        `${e.device} wants to send you ${whatIsSent(this.transfer)}`,
         `Code ${e.code}. Accept only if the other device shows the same code. ${WIFI_NOTICE[e.wifi]}`.trim(),
         e.id,
       )
@@ -490,6 +595,10 @@ class QuickShare {
       case 'saved':
         t.saved.push({ name: e.name, place: e.place })
         break
+      case 'text':
+        t.text = e.text
+        t.about = e.about
+        break
       case 'finished':
         t.step = 'done'
         this.ended(t)
@@ -506,15 +615,17 @@ class QuickShare {
   private ended(t: Transfer) {
     const problem = t.step === 'failed' ? t.why : null
     const record: ShareRecord = {
-      id: crypto.randomUUID(), date: Date.now(), sent: t.sending, device: t.device, files: t.files.map((f) => f.name),
+      id: crypto.randomUUID(), date: Date.now(), sent: t.sending, device: t.device, files: t.about ? [summary(t)] : t.files.map((f) => f.name),
       bytes: t.total, problem, saved: t.saved.map((f) => f.place),
       sources: t.sources.length > MOST_REMEMBERED ? [] : t.sources.map((f) => f.path),
+      text: t.text,
     }
     this.history = [record, ...this.history].slice(0, 50)
     this.saveHistory()
     call('quick_share_clear_notification')
     if (this.endedHere && problem) this.transfer = null
     else if (problem) this.notify('Quick Share stopped', problem)
+    else if (!t.sending && t.about) this.notify(`${t.about.link ? 'Link' : 'Text'} from ${t.device}`, 'Click to see it.')
     else this.notify(t.sending ? `Sent to ${t.device}` : 'Saved to Downloads', fileNames(record.files))
     this.endedHere = false
     if (t.sending && t.step === 'done') this.setPicked([])
@@ -528,7 +639,7 @@ class QuickShare {
   }
 
   private saveHistory() {
-    localStorage.setItem('quickShareHistory', JSON.stringify(this.history))
+    localStorage.setItem('quickShareHistory', JSON.stringify(this.history.map((r) => ({ ...r, text: undefined }))))
   }
 
   // ---- System ----

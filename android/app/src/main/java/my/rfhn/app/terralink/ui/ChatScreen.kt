@@ -844,7 +844,8 @@ private fun MessageBubble(
     }
 }
 
-private fun copyToClipboard(ctx: android.content.Context, text: String) {
+/** Also for Quick Share. */
+internal fun copyToClipboard(ctx: android.content.Context, text: String) {
     ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("TerraLink message", text))
     // Android 13+ shows its own "Copied" confirmation.
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()

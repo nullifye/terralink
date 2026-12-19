@@ -20,6 +20,7 @@ mod qr;
 mod receive;
 mod secure;
 mod send;
+mod text;
 mod ukey;
 mod wire;
 
@@ -34,7 +35,8 @@ pub use mdns::{Announcer, Browser, Found};
 pub use network::{Network, WifiNetwork};
 pub use qr::{qr_squares, QrKey};
 pub use receive::Receiver;
-pub use send::{mime_of, send, OutFile, Sending};
+pub use send::{mime_of, send, Content, OutFile, Sending};
+pub use text::{TextInfo, MAX_TEXT_BYTES};
 pub use wire::{Closer, Link, LinkRead};
 
 use std::{
@@ -59,9 +61,17 @@ pub struct FileInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Receiving: someone wants to send these files. Reply with `Receiver::answer`. `moves`: the
-    /// devices change to a Wi-Fi network of their own once this is accepted.
-    Request { device: Option<String>, kind: DeviceType, code: String, files: Vec<FileInfo>, total: u64, moves: bool },
+    /// Receiving: someone wants to send these files, or this text. Reply with `Receiver::answer`.
+    /// `moves`: the devices change to a Wi-Fi network of their own once this is accepted.
+    Request {
+        device: Option<String>,
+        kind: DeviceType,
+        code: String,
+        files: Vec<FileInfo>,
+        text: Option<TextInfo>,
+        total: u64,
+        moves: bool,
+    },
     /// Sending: connected; the other person is being asked. Both screens show this code.
     Code(String),
     Accepted,
@@ -69,6 +79,8 @@ pub enum Event {
     Progress { done: u64, total: u64, bytes_per_sec: u64 },
     /// Receiving: one file is complete.
     FileSaved { name: String, place: String },
+    /// Receiving: the text. It is kept nowhere else.
+    Text(String),
     Finished,
     Failed(Error),
 }

@@ -10,12 +10,13 @@ import my.rfhn.app.terralink.core.NodeRepository
 import my.rfhn.app.terralink.service.Notifications
 
 /**
- * TerraLink in other apps' share menus. Shows nothing: it hands the files to Quick Share in the
+ * TerraLink in other apps' share menus. Shows nothing: it hands the files or the text to Quick Share in the
  * app's own window, because Android would otherwise open a second one inside the sharing app.
  */
 class ShareActivity : Activity() {
     companion object {
         const val EXTRA_FILES = "files"
+        const val EXTRA_TEXT = "text"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -25,10 +26,14 @@ class ShareActivity : Activity() {
             Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
             else -> emptyList()
         }.filterNotNull()
+        // Some apps add words to a file; then it's the file that counts.
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            ?.takeIf { uris.isEmpty() && intent.action == Intent.ACTION_SEND && it.isNotBlank() }
         val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         // Before the first-run setup is done there is no Quick Share screen to show.
-        if (uris.isNotEmpty() && NodeRepository.hasIdentity()) {
-            open.putExtra(Notifications.EXTRA_SHARE, true).putParcelableArrayListExtra(EXTRA_FILES, ArrayList(uris))
+        if (NodeRepository.hasIdentity()) {
+            if (uris.isNotEmpty()) open.putExtra(Notifications.EXTRA_SHARE, true).putParcelableArrayListExtra(EXTRA_FILES, ArrayList(uris))
+            if (text != null) open.putExtra(Notifications.EXTRA_SHARE, true).putExtra(EXTRA_TEXT, text)
         }
         // Passes on the permission to read them, which this activity loses when it ends.
         val withAccess = Intent(open).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

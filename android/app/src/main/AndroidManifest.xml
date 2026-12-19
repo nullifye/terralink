@@ -85,7 +85,7 @@
             </intent-filter>
         </activity>
 
-        <!-- TerraLink in other apps' share menus: files for Quick Share. No plain text or links, which it can't send. -->
+        <!-- TerraLink in other apps' share menus: files, text and links for Quick Share. -->
         <activity
             android:name=".ui.ShareActivity"
             android:exported="true"
@@ -101,6 +101,7 @@
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="application/*" />
                 <data android:mimeType="font/*" />
+                <data android:mimeType="text/plain" />
                 <data android:mimeType="text/csv" />
                 <data android:mimeType="text/vcard" />
                 <data android:mimeType="text/x-vcard" />

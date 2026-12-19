@@ -4,7 +4,7 @@ import Foundation
 import SystemConfiguration
 import UserNotifications
 
-/// The Quick Share screen: files to and from any nearby device that has it. Separate from
+/// The Quick Share screen: files and copied text to and from any nearby device that has it. Separate from
 /// `AppModel` on purpose: it knows no peers, contacts or chats, and works with the radio stopped.
 @MainActor
 final class QuickShareModel: NSObject, ObservableObject {
@@ -28,7 +28,12 @@ final class QuickShareModel: NSObject, ObservableObject {
         /// Sending: what was picked.
         var sources: [PickedFile] = []
         let kind: QuickShareKind
+        /// Empty for a text.
         let files: [QuickShareFile]
+        /// What may be said of a text before it is accepted; nil for files.
+        var text: QuickShareText?
+        /// The text itself. Receiving: once it is here.
+        var content: String?
         let total: UInt64
         var code: String?
         var step: Step
@@ -84,7 +89,7 @@ final class QuickShareModel: NSObject, ObservableObject {
         var id: URL { url }
     }
 
-    /// Kept apart from chats, on this Mac only.
+    /// Kept apart from chats, on this Mac only. `files` says only what kind of text a text was.
     struct Record: Codable, Identifiable {
         var id = UUID()
         let date: Date
@@ -97,6 +102,10 @@ final class QuickShareModel: NSObject, ObservableObject {
         let saved: [String]
         /// Sent files, as bookmarks: the way to read them again after the app was closed.
         var sources: [Data]?
+        /// Never saved, as copied text is often a password: gone when the app closes.
+        var text: String?
+
+        private enum CodingKeys: String, CodingKey { case id, date, sent, device, files, bytes, problem, saved, sources }
     }
 
     /// The Quick Share screen is showing.
@@ -108,6 +117,8 @@ final class QuickShareModel: NSObject, ObservableObject {
     @Published private(set) var name: String
     @Published private(set) var receivingUntil: Date?
     @Published private(set) var picked: [PickedFile] = []
+    /// A text to send, instead of files.
+    @Published private(set) var pickedText: String?
     @Published private(set) var devices: [QuickShareDevice] = []
     @Published private(set) var code: [[Bool]]?
     @Published private(set) var transfer: Transfer?
@@ -159,8 +170,13 @@ final class QuickShareModel: NSObject, ObservableObject {
         bonjour.onChange = { [weak self] in self?.servicesChanged($0) }
     }
 
-    /// Once the app runs: files from Finder's Services menu, and answers from notifications.
+    /// Once the app runs: files and text from the Services menu, and answers from notifications.
     func setUp() {
+        // This runs again for each new window.
+        if NSApp.servicesProvider == nil {
+            // Left over if the app didn't quit normally.
+            try? FileManager.default.removeItem(at: Self.pictures)
+        }
         NSApp.servicesProvider = self
         Notifier.onQuickShare = { [weak self] action, info in
             guard let self else { return }
@@ -183,9 +199,19 @@ final class QuickShareModel: NSObject, ObservableObject {
         add(urls, replace: true)
     }
 
+    /// "Send Text with TerraLink Quick Share" in any app, with the selected text.
+    @objc func shareText(_ pasteboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        NSApp.activate(ignoringOtherApps: true)
+        open = true
+        pickText(pasteboard.string(forType: .string) ?? "")
+    }
+
     private static var defaultName: String { Host.current().localizedName ?? DeviceInfo.model }
 
     var busy: Bool { transfer?.active == true }
+
+    /// There is something to send.
+    var ready: Bool { !picked.isEmpty || pickedText != nil }
 
     /// Someone is waiting for Accept or Decline.
     var request: Transfer? { transfer.flatMap { !$0.sending && $0.step == .asking ? $0 : nil } }
@@ -289,11 +315,71 @@ final class QuickShareModel: NSObject, ObservableObject {
             }
             files.append(PickedFile(url: url, size: UInt64(size)))
         }
-        setPicked(files)
+        if !files.isEmpty || pickedText == nil { setPicked(files) }
+    }
+
+    /// What was pasted or dropped. Documents often come as text and a picture of it, and pictures
+    /// from web pages with their address: then the text, or the picture, is what was meant.
+    func take(files: [URL], text: String?, picture: Data?) {
+        if !files.isEmpty {
+            add(files)
+        } else if let picture, text.map({ blank($0) || quickShareDescribe(text: $0).link }) ?? true {
+            addPicture(picture)
+        } else {
+            pickText(text ?? "")
+        }
+    }
+
+    /// A copied picture isn't a file yet. It is one until the app quits, so that it can be sent again.
+    private func addPicture(_ data: Data) {
+        guard !busy else {
+            problem = "Another transfer is running."
+            return
+        }
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let file = Self.pictures.appendingPathComponent("Copied picture \(time.string(from: Date())).png")
+        let isPng = data.starts(with: [0x89, 0x50, 0x4E, 0x47])
+        guard let png = isPng ? data : NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]),
+              (try? FileManager.default.createDirectory(at: Self.pictures, withIntermediateDirectories: true)) != nil,
+              (try? png.write(to: file)) != nil else {
+            problem = "The picture couldn't be read."
+            return
+        }
+        add([file])
+    }
+
+    private static let pictures = FileManager.default.temporaryDirectory.appendingPathComponent("Copied pictures")
+
+    /// A copied, dropped or selected text or link. Takes the place of files.
+    func pickText(_ text: String) {
+        guard !busy else {
+            problem = "Another transfer is running."
+            return
+        }
+        guard !blank(text) else {
+            problem = "There is nothing copied that can be sent. Copy some text, a picture or a file first."
+            return
+        }
+        guard !tooLong(text) else { return }
+        transfer = nil
+        setPicked([], text: text)
+    }
+
+    func editText(_ text: String) {
+        if !busy, pickedText != nil, text != pickedText, !tooLong(text) { pickedText = text }
+    }
+
+    private func tooLong(_ text: String) -> Bool {
+        guard text.utf8.count > Int(quickShareMaxText()) else { return false }
+        problem = "The text is too long. Send it as a file instead."
+        return true
     }
 
     /// "Resend" or "Retry" in Recent: back to choosing a device, with the same files.
     func resend(_ r: Record) {
+        if let text = r.text { return pickText(text) }
         let sources = r.sources ?? []
         let urls: [URL] = sources.compactMap {
             var stale = false
@@ -309,7 +395,7 @@ final class QuickShareModel: NSObject, ObservableObject {
         add(urls, replace: true)
     }
 
-    /// Back to the start, without the files.
+    /// Back to the start, with nothing to send.
     func clearPicked() {
         if !busy { setPicked([]) }
     }
@@ -318,10 +404,11 @@ final class QuickShareModel: NSObject, ObservableObject {
         setPicked(picked.filter { $0 != file })
     }
 
-    /// With files to send, this looks for devices and shows a code; without, it does neither.
-    private func setPicked(_ files: [PickedFile]) {
+    /// With something to send, this looks for devices and shows a code; without, it does neither.
+    private func setPicked(_ files: [PickedFile], text: String? = nil) {
         picked = files
-        if files.isEmpty {
+        pickedText = text
+        if !ready {
             bonjour.stopBrowsing()
             announced = []
             services = [:]
@@ -359,7 +446,9 @@ final class QuickShareModel: NSObject, ObservableObject {
     }
 
     func send(to device: QuickShareDevice) {
-        guard let service = services[device.id], !picked.isEmpty, !busy else { return }
+        guard let service = services[device.id], !busy else { return }
+        if let text = pickedText { return sendText(text, to: device, at: service.address) }
+        guard !picked.isEmpty else { return }
         do {
             let id = try share.sendPaths(
                 name: name, to: [service.address], paths: picked.map(\.url.path), scanned: device.scanned
@@ -372,6 +461,20 @@ final class QuickShareModel: NSObject, ObservableObject {
             problem = words(error)
         }
         // A code is for one sending, also so that a failed one isn't tried again by itself.
+        renewCode()
+    }
+
+    private func sendText(_ text: String, to device: QuickShareDevice, at address: String) {
+        guard !blank(text) else { return }
+        do {
+            let id = try share.sendText(name: name, to: [address], bluetooth: nil, text: text, scanned: device.scanned)
+            let about = quickShareDescribe(text: text)
+            transfer = Transfer(id: id, sending: true, device: device.name, deviceId: device.id, kind: device.kind, files: [],
+                                text: about, content: text, total: about.size, step: .connecting, slowWifi: Self.slowWifi())
+            stayAwake()
+        } catch {
+            problem = words(error)
+        }
         renewCode()
     }
 
@@ -388,11 +491,23 @@ final class QuickShareModel: NSObject, ObservableObject {
         if let d = devices.first(where: { $0.id == t.deviceId }) { send(to: d) }
     }
 
-    /// After a success: the same files, for another device.
+    /// After a success: the same again, for another device.
     func sendToAnother() {
         guard let t = transfer, t.sending, !busy else { return }
         transfer = nil
-        setPicked(t.sources)
+        setPicked(t.sources, text: t.content)
+    }
+
+    /// "Show" in Recent: a received text once more.
+    func showText(_ r: Record) {
+        guard !busy else {
+            problem = "Another transfer is running."
+            return
+        }
+        guard let text = r.text else { return }
+        let about = quickShareDescribe(text: text)
+        transfer = Transfer(id: 0, sending: false, device: r.device, kind: .unknown, files: [], text: about, content: text,
+                            total: about.size, step: .done)
     }
 
     func dismissTransfer() {
@@ -402,11 +517,12 @@ final class QuickShareModel: NSObject, ObservableObject {
     // MARK: - Events
 
     private func handle(_ id: UInt64, _ event: QuickShareEvent) {
-        if case .request(let device, let kind, let code, let files, let total) = event {
-            transfer = Transfer(id: id, sending: false, device: device, kind: kind, files: files, total: total,
-                                code: code, step: .asking, slowWifi: Self.slowWifi())
+        if case .request(let device, let kind, let code, let files, let text, let total) = event {
+            let t = Transfer(id: id, sending: false, device: device, kind: kind, files: files, text: text, total: total,
+                             code: code, step: .asking, slowWifi: Self.slowWifi())
+            transfer = t
             endedHere = false
-            notify("\(device) wants to send you \(fileCount(files.count))",
+            notify("\(device) wants to send you \(whatIsSent(t))",
                    "Code \(code). Accept only if the other device shows the same code.", request: id)
             stayAwake()
             return
@@ -423,6 +539,8 @@ final class QuickShareModel: NSObject, ObservableObject {
             (t.doneBytes, t.bytesPerSec) = (done, speed)
         case .fileSaved(let name, let place):
             t.saved.append(SavedFile(name: name, place: place))
+        case .text(let text):
+            t.content = text
         case .finished:
             t.step = .done
         case .failed(let why, let network):
@@ -435,12 +553,12 @@ final class QuickShareModel: NSObject, ObservableObject {
     private func ended(_ t: Transfer) {
         var problem: String?
         if case .failed(let why, _) = t.step { problem = why }
-        let files = t.files.map(\.name)
+        let files = t.text == nil ? t.files.map(\.name) : [summary(t)]
         let sources = t.sources.count > Self.mostRemembered ? [] : t.sources.compactMap {
             try? $0.url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])
         }
         history.insert(Record(date: Date(), sent: t.sending, device: t.device, files: files, bytes: t.total, problem: problem,
-                              saved: t.saved.map(\.place), sources: sources), at: 0)
+                              saved: t.saved.map(\.place), sources: sources, text: t.content), at: 0)
         history = Array(history.prefix(50))
         saveHistory()
         center.removeDeliveredNotifications(withIdentifiers: [Self.notificationId])
@@ -448,6 +566,8 @@ final class QuickShareModel: NSObject, ObservableObject {
             transfer = nil
         } else if let problem {
             notify("Quick Share stopped", problem)
+        } else if !t.sending, let text = t.content {
+            notify("\(quickShareDescribe(text: text).link ? "Link" : "Text") from \(t.device)", "Click to see it.")
         } else {
             notify(t.sending ? "Sent to \(t.device)" : "Saved to Downloads", fileNames(files))
         }
@@ -520,6 +640,7 @@ final class QuickShareModel: NSObject, ObservableObject {
         setPicked([])
         stopReceiving()
         share.shutDown()
+        try? FileManager.default.removeItem(at: Self.pictures)
     }
 
     private func words(_ error: Error) -> String {
@@ -528,8 +649,22 @@ final class QuickShareModel: NSObject, ObservableObject {
     }
 }
 
+private func blank(_ text: String) -> Bool { text.allSatisfy(\.isWhitespace) }
+
 /// "a file" or "3 files".
-func fileCount(_ n: Int) -> String { n == 1 ? "a file" : "\(n) files" }
+private func fileCount(_ n: Int) -> String { n == 1 ? "a file" : "\(n) files" }
+
+/// What someone wants to send: "a link", "some text" or "3 files".
+func whatIsSent(_ t: QuickShareModel.Transfer) -> String {
+    t.text.map { $0.link ? "a link" : "some text" } ?? fileCount(t.files.count)
+}
+
+/// "Link · github.com" or "Text · 240 characters": nothing of what it says.
+func summary(_ t: QuickShareModel.Transfer) -> String {
+    if let about = t.content.map(quickShareDescribe) { return "\(about.link ? "Link" : "Text") · \(about.title)" }
+    // Other apps announce a text by how it starts, which stays off this Mac if it was declined.
+    return t.text.map { $0.link ? "Link · \($0.title)" : "Text" } ?? fileNames(t.files.map(\.name))
+}
 
 /// "a.jpg" or "a.jpg and 2 more".
 func fileNames(_ names: [String]) -> String {

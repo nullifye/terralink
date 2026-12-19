@@ -25,8 +25,8 @@ pub use labels::{BatteryLevel, PeerStatus, RouteKind};
 pub use location::{location_from_you, location_preview, split_location, with_location, LocatedText, SharedLocation};
 pub use node::Node;
 pub use quick_share::{
-    quick_share_service_type, QuickShare, QuickShareAnnouncement, QuickShareBleAdvert, QuickShareBleDevice, QuickShareBluetooth, QuickShareInbox, QuickShareNetwork, QuickShareDevice, QuickShareError, QuickShareEvent,
-    QuickShareEvents, QuickShareFile, QuickShareKind, QuickShareOpenFile, QuickShareSlot, QuickShareStorage,
+    quick_share_describe, quick_share_max_text, quick_share_service_type, QuickShare, QuickShareAnnouncement, QuickShareBleAdvert, QuickShareBleDevice, QuickShareBluetooth, QuickShareInbox, QuickShareNetwork, QuickShareDevice, QuickShareError, QuickShareEvent,
+    QuickShareEvents, QuickShareFile, QuickShareKind, QuickShareOpenFile, QuickShareSlot, QuickShareStorage, QuickShareText,
 };
 
 use arc_swap::ArcSwapOption;

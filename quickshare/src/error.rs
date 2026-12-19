@@ -14,7 +14,9 @@ pub enum Error {
     NotEnoughSpace,
     /// A file over `MAX_FILE_BYTES`.
     TooLarge,
-    /// Text, links, Wi-Fi passwords or apps: only files are supported.
+    /// Text over `MAX_TEXT_BYTES`.
+    TextTooLong,
+    /// Wi-Fi passwords, apps, or files and text together.
     Unsupported,
     /// Another transfer is running.
     Busy,
@@ -56,12 +58,13 @@ impl Error {
             Error::NotEnoughSpace if sending => "The other device doesn't have enough free space.",
             Error::NotEnoughSpace => "Not enough free space on this device.",
             Error::TooLarge => "Files can be up to 4 GB each.",
-            Error::Unsupported if sending => "The other device can't take these files.",
-            Error::Unsupported => "Only files can be received.",
+            Error::TextTooLong => "The text is too long. Send it as a file instead.",
+            Error::Unsupported if sending => "The other device can't take this. If it has TerraLink, update it there.",
+            Error::Unsupported => "Only files and text can be received.",
             Error::Busy => "Another transfer is running.",
             Error::Unreachable => "Couldn't connect. Put both devices on the same Wi-Fi.",
             Error::NoLink => "Couldn't make a Wi-Fi link between the devices. Put both on the same Wi-Fi.",
-            Error::Lost => "The connection was lost. Send the files again.",
+            Error::Lost => "The connection was lost. Send it again.",
             Error::File if sending => "A file couldn't be read.",
             Error::File => "A file couldn't be saved.",
             Error::FileChanged => "A file changed while it was being sent.",

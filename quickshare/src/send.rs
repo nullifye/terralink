@@ -1,4 +1,4 @@
-//! Sending files to a device that was found on the network.
+//! Sending files or text to a device that was found on the network.
 
 use crate::{
     conn::{chunk, Conn, Msg},
@@ -8,6 +8,7 @@ use crate::{
     network::{mediums, metadata, SMALL},
     proto::*,
     qr::QrKey,
+    text::{TextInfo, MAX_TEXT_BYTES},
     ukey,
     wire::{write_frame, Link},
     Control, Event, Events, Meter, MAX_FILE_BYTES,
@@ -54,6 +55,43 @@ impl OutFile {
     }
 }
 
+/// What goes in one transfer.
+pub enum Content {
+    Files(Vec<OutFile>),
+    Text(String),
+}
+
+impl From<Vec<OutFile>> for Content {
+    fn from(files: Vec<OutFile>) -> Self {
+        Self::Files(files)
+    }
+}
+
+impl From<String> for Content {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl Content {
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::Files(f) if f.is_empty() => Err(Error::File),
+            Self::Files(f) if f.iter().any(|f| f.size > MAX_FILE_BYTES) => Err(Error::TooLarge),
+            Self::Text(t) if t.is_empty() => Err(Error::File),
+            Self::Text(t) if t.len() > MAX_TEXT_BYTES => Err(Error::TextTooLong),
+            _ => Ok(()),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        match self {
+            Self::Files(f) => f.iter().map(|f| f.size).fold(0, u64::saturating_add),
+            Self::Text(t) => t.len() as u64,
+        }
+    }
+}
+
 /// A transfer being sent. It carries on if this is dropped.
 pub struct Sending {
     ctl: Arc<Control>,
@@ -71,11 +109,11 @@ pub fn send(
     id: u64,
     to: impl FnOnce() -> Vec<SocketAddr> + Send + 'static,
     profile: Profile,
-    files: Vec<OutFile>,
+    content: impl Into<Content>,
     qr: Option<Arc<QrKey>>,
     events: Arc<dyn Events>,
 ) -> Result<Sending> {
-    send_over(id, move || connect(&to()), profile, files, qr, events)
+    send_over(id, move || connect(&to()), profile, content, qr, events)
 }
 
 /// As `send`, over the connection that `open` makes, on the new thread.
@@ -83,22 +121,18 @@ pub(crate) fn send_over(
     id: u64,
     open: impl FnOnce() -> Result<Link> + Send + 'static,
     profile: Profile,
-    files: Vec<OutFile>,
+    content: impl Into<Content>,
     qr: Option<Arc<QrKey>>,
     events: Arc<dyn Events>,
 ) -> Result<Sending> {
-    if files.is_empty() {
-        return Err(Error::File);
-    }
-    if files.iter().any(|f| f.size > MAX_FILE_BYTES) {
-        return Err(Error::TooLarge);
-    }
+    let content = content.into();
+    content.check()?;
     let ctl = Arc::new(Control::default());
     let c = ctl.clone();
     thread::Builder::new()
         .name("quickshare-send".into())
         .spawn(move || {
-            let result = open().and_then(|link| run(id, link, &profile, files, qr.as_deref(), &*events, &c));
+            let result = open().and_then(|link| run(id, link, &profile, content, qr.as_deref(), &*events, &c));
             events.event(id, result.map_or_else(Event::Failed, |()| Event::Finished));
         })
         .map_err(|_| Error::Internal)?;
@@ -120,14 +154,14 @@ fn run(
     id: u64,
     mut link: Link,
     profile: &Profile,
-    files: Vec<OutFile>,
+    content: Content,
     qr: Option<&QrKey>,
     events: &dyn Events,
     ctl: &Arc<Control>,
 ) -> Result<()> {
     let deadline = Instant::now() + SETUP;
     let close = link.close.clone();
-    let total = files.iter().map(|f| f.size).fold(0, u64::saturating_add);
+    let total = content.total();
     let mediums = if link.bluetooth.is_some() { mediums(total, link.gatt) } else { vec![medium::WIFI_LAN] };
     let metadata = link.bluetooth.as_ref().map(|n| metadata(&**n));
     let setup = (|| -> Result<_> {
@@ -152,7 +186,7 @@ fn run(
 
     let result = conn
         .paired_key(qr.map(|q| q.sign(&keys.auth)))
-        .and_then(|()| transfer(id, &mut conn, files, events, deadline));
+        .and_then(|()| transfer(id, &mut conn, content, events, deadline));
     match result {
         Ok(()) => conn.wait_for_goodbye(GOODBYE),
         Err(e) => {
@@ -162,8 +196,8 @@ fn run(
     }
 }
 
-fn transfer(id: u64, conn: &mut Conn, files: Vec<OutFile>, events: &dyn Events, deadline: Instant) -> Result<()> {
-    // Both sides exchange and dismiss the paired keys before the files are announced.
+fn transfer(id: u64, conn: &mut Conn, content: Content, events: &dyn Events, deadline: Instant) -> Result<()> {
+    // Both sides exchange and dismiss the paired keys before anything is announced.
     let (mut got_key, mut got_result) = (false, false);
     while !(got_key && got_result) {
         let Msg::Share(v1) = conn.next(deadline)? else { continue };
@@ -179,23 +213,15 @@ fn transfer(id: u64, conn: &mut Conn, files: Vec<OutFile>, events: &dyn Events, 
         }
     }
 
-    let files: Vec<(i64, OutFile)> =
-        files.into_iter().map(|f| Ok((random_id()?, f))).collect::<Result<_>>()?;
-    let list = files
-        .iter()
-        .map(|(payload, f)| {
-            Ok(FileMetadata {
-                name: Some(clean_name(&f.name)),
-                file_type: Some(type_of(&f.mime, &f.name)),
-                payload_id: Some(*payload),
-                size: Some(i64::try_from(f.size).map_err(|_| Error::TooLarge)?),
-                mime_type: Some(f.mime.clone()),
-                id: Some(random_id()?),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    conn.share(share::INTRODUCTION, |v| v.introduction = Some(Introduction { files: list, ..Default::default() }))?;
+    match content {
+        Content::Files(files) => send_files(id, conn, files, events),
+        Content::Text(text) => send_text(id, conn, &text, events),
+    }
+}
 
+/// Says what is coming, and waits for a yes.
+fn ask(id: u64, conn: &mut Conn, what: Introduction, events: &dyn Events) -> Result<()> {
+    conn.share(share::INTRODUCTION, |v| v.introduction = Some(what))?;
     let until = Instant::now() + ANSWER;
     let status = loop {
         if let Msg::Share(v1) = conn.next(until)? {
@@ -212,13 +238,66 @@ fn transfer(id: u64, conn: &mut Conn, files: Vec<OutFile>, events: &dyn Events, 
         _ => return Err(Error::Declined),
     }
     events.event(id, Event::Accepted);
+    Ok(())
+}
+
+fn chunk_size(conn: &Conn) -> usize {
+    if conn.is_slow() { CHUNK_SLOW } else { CHUNK }
+}
+
+/// A text is a message of its own, announced like a file. `MAX_TEXT_BYTES` keeps it small.
+fn send_text(id: u64, conn: &mut Conn, text: &str, events: &dyn Events) -> Result<()> {
+    let info = TextInfo::of(text);
+    let payload = random_id()?;
+    let total = i64::try_from(text.len()).map_err(|_| Error::TextTooLong)?;
+    let about = TextMetadata {
+        title: Some(info.title),
+        text_type: Some(if info.link { share::TEXT_LINK } else { share::TEXT_PLAIN }),
+        payload_id: Some(payload),
+        size: Some(total),
+        id: Some(random_id()?),
+    };
+    ask(id, conn, Introduction { texts: vec![about], ..Default::default() }, events)?;
+
+    let mut meter = Meter::new(info.size);
+    let mut offset = 0i64;
+    for block in text.as_bytes().chunks(chunk_size(conn)) {
+        conn.send(&chunk(payload, PAYLOAD_BYTES, total, offset, 0, Some(Bytes::copy_from_slice(block))))?;
+        offset = offset.saturating_add(block.len() as i64);
+        conn.poll(Duration::ZERO)?;
+        if let Some(p) = meter.add(block.len()) {
+            events.event(id, p);
+        }
+    }
+    conn.send(&chunk(payload, PAYLOAD_BYTES, total, total, LAST_CHUNK, None))?;
+    events.event(id, meter.last());
+    Ok(())
+}
+
+fn send_files(id: u64, conn: &mut Conn, files: Vec<OutFile>, events: &dyn Events) -> Result<()> {
+    let files: Vec<(i64, OutFile)> =
+        files.into_iter().map(|f| Ok((random_id()?, f))).collect::<Result<_>>()?;
+    let list = files
+        .iter()
+        .map(|(payload, f)| {
+            Ok(FileMetadata {
+                name: Some(clean_name(&f.name)),
+                file_type: Some(type_of(&f.mime, &f.name)),
+                payload_id: Some(*payload),
+                size: Some(i64::try_from(f.size).map_err(|_| Error::TooLarge)?),
+                mime_type: Some(f.mime.clone()),
+                id: Some(random_id()?),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ask(id, conn, Introduction { files: list, ..Default::default() }, events)?;
 
     let total = files.iter().map(|(_, f)| f.size).fold(0, u64::saturating_add);
     if total > SMALL {
         conn.wait_for_network(total)?;
     }
     let mut meter = Meter::new(total);
-    let size = if conn.is_slow() { CHUNK_SLOW } else { CHUNK };
+    let size = chunk_size(conn);
     for (payload, f) in files {
         let total = i64::try_from(f.size).map_err(|_| Error::TooLarge)?;
         // Read ahead on another thread, so a slow disk and the network don't wait for each other.

@@ -25,7 +25,7 @@
   import QuickShare from './components/QuickShare.svelte'
   import SetupCheck from './components/SetupCheck.svelte'
   import UpdateDialog from './components/UpdateDialog.svelte'
-  import { fileCount, quickShare } from './lib/quickshare.svelte'
+  import { quickShare, whatIsSent } from './lib/quickshare.svelte'
   import { updater } from './lib/updater.svelte'
   import Settings from './components/Settings.svelte'
   import Sidebar from './components/Sidebar.svelte'
@@ -78,7 +78,7 @@
       {/if}
       {#if quickShare.request && !quickShare.open}
         <div class="error">
-          <InfoBar message="{quickShare.request.device} wants to send you {fileCount(quickShare.request.files.length)}">
+          <InfoBar message="{quickShare.request.device} wants to send you {whatIsSent(quickShare.request)}">
             {#snippet actions()}<button class="btn accent" onclick={() => quickShare.show()}>Show</button>{/snippet}
           </InfoBar>
         </div>

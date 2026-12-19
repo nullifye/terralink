@@ -556,6 +556,15 @@ let shareId = 0
 let shareTimer: ReturnType<typeof setInterval> | undefined
 const share = (id: number, type: string, more = {}) => emit('quick-share', { id, type, ...more })
 
+const mockText = 'Meeting point: community hall, Jalan Sungai 3.\nBring water and the small radio.\nMap: https://www.openstreetmap.org/#map=17/3.06870/101.49720'
+let textOffer: string | null = null
+
+/** As in quickshare/src/text.rs. */
+function aboutText(text: string) {
+  const site = /^https?:\/\/([^/\s]+)\S*$/i.exec(text.trim())
+  return { link: !!site, title: site ? site[1].toLowerCase() : `${[...text].length} characters`, size: new TextEncoder().encode(text).length }
+}
+
 /** Not a real code: the right size and corners, the rest at random. */
 function fakeCode(): boolean[][] {
   const n = 33
@@ -589,13 +598,39 @@ function quickShare(cmd: string, a: any): unknown {
       return 'Raf-Surface'
     case 'quick_share_receive': {
       const id = ++shareId
+      // `?gettext` or `?getlink`: a text comes instead of files.
+      const q = new URLSearchParams(location.search)
+      textOffer = q.has('getlink') ? 'https://github.com/nullifye/terralink' : q.has('gettext') ? mockText : null
+      if (textOffer !== null) {
+        const about = aboutText(textOffer)
+        setTimeout(() => share(id, 'request', { device: 'Aina’s Pixel', kind: 'phone', code: '4821', files: [], text: about, total: about.size, wifi: 'nothing' }), 2000)
+        return null
+      }
       setTimeout(() => share(id, 'request', {
+        text: null,
         device: 'Aina’s Pixel', kind: 'phone', code: '4821', files: [{ name: 'Flooded road.mp4', size: 182_000_000 }, { name: 'Map.pdf', size: 2_400_000 }], total: 184_400_000, wifi: new URLSearchParams(location.search).has('wifioff') ? 'turnOn' : 'leave',
       }), 2000)
       return null
     }
+    case 'quick_share_clipboard': {
+      // `?link`, `?picture`, `?files`, `?folder` or `?empty`: what was copied, instead of text.
+      const q = new URLSearchParams(location.search)
+      const file = (name: string, size: number) => ({ path: `C:\\Users\\Raf\\Documents\\${name}`, name, size })
+      if (q.has('picture')) return { files: [file(a.picture, 812_000)], text: '', leftOut: 0 }
+      if (q.has('files')) return { files: [file('Report.docx', 48_200), file('Map.pdf', 2_400_000)], text: '', leftOut: 0 }
+      if (q.has('folder')) return { files: [], text: '', leftOut: 1 }
+      return { files: [], text: q.has('empty') ? '' : q.has('link') ? 'https://github.com/nullifye/terralink' : mockText, leftOut: 0 }
+    }
+    case 'quick_share_about':
+      if (a.text.length > 100 * 1024) throw 'The text is too long. Send it as a file instead.'
+      return aboutText(a.text)
     case 'quick_share_answer':
       if (!a.accept) share(a.id, 'failed', { why: 'You declined.', network: false })
+      else if (textOffer !== null) {
+        const text = textOffer
+        share(a.id, 'accepted')
+        setTimeout(() => { share(a.id, 'text', { text, about: aboutText(text) }); share(a.id, 'finished') }, 400)
+      }
       else moveFiles(a.id, 184_400_000, () => {
         for (const f of ['Flooded road.mp4', 'Map.pdf']) share(a.id, 'saved', { name: f, place: `C:\\Users\\Raf\\Downloads\\${f}` })
       })
@@ -627,7 +662,7 @@ function quickShare(cmd: string, a: any): unknown {
     case 'quick_share_send': {
       const id = ++shareId
       setTimeout(() => share(id, 'code', { code: '0917' }), 800)
-      setTimeout(() => moveFiles(id, 1_310_048_200, () => {}), 3500)
+      setTimeout(() => moveFiles(id, a.text === null ? 1_310_048_200 : a.text.length, () => {}), 3500)
       // `?lost`: the connection breaks on the way.
       if (new URLSearchParams(location.search).has('lost')) {
         setTimeout(() => {

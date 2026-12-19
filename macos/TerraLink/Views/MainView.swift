@@ -281,9 +281,9 @@ struct RadarSidebar: View {
                         .foregroundColor(quickShare.open ? .primary : .accentColor)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Quick Share").font(.headline)
-                        Text(quickShare.busy ? "Sharing files…"
+                        Text(quickShare.busy ? "Sharing…"
                              : quickShare.receivingUntil != nil ? "Visible to nearby devices"
-                             : "Files to and from any nearby device")
+                             : "Files and text, to and from nearby devices")
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }

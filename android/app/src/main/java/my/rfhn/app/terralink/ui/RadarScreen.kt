@@ -175,9 +175,9 @@ fun RadarScreen(onOpen: (Channel) -> Unit, onSettings: () -> Unit, onQuickShare:
                         icon = Icons.Filled.SwapVert, tint = tl.accent,
                         title = "Quick Share",
                         subtitle = when {
-                            share.busy -> "Sharing files…"
+                            share.busy -> "Sharing…"
                             share.receivingUntil != null -> "Visible to nearby devices"
-                            else -> "Files to and from any nearby device"
+                            else -> "Files and text, to and from nearby devices"
                         },
                         onClick = onQuickShare,
                     ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = tl.secondary) }

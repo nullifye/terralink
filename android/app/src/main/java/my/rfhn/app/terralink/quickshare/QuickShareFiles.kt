@@ -99,8 +99,11 @@ object QuickShareFiles {
     /** Null for something that can't be read as a file. */
     fun describe(ctx: Context, uri: Uri): PickedFile? = runCatching {
         ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (!c.moveToFirst() || c.isNull(1)) return null
-            PickedFile(uri, c.getString(0) ?: "file", c.getLong(1))
+            if (!c.moveToFirst()) return null
+            // Some apps don't say how large a copied picture is.
+            val size = if (c.isNull(1)) ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1 else c.getLong(1)
+            if (size < 0) return null
+            PickedFile(uri, c.getString(0) ?: "file", size)
         }
     }.getOrNull()
 
@@ -162,6 +165,10 @@ object QuickShareFiles {
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         return start(ctx, Intent.createChooser(send, null))
     }
+
+    /** The same for a text. */
+    fun sendBuiltIn(ctx: Context, text: String): Boolean =
+        start(ctx, Intent.createChooser(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, text).setType("text/plain"), null))
 
     private fun start(ctx: Context, intent: Intent): Boolean = try {
         ctx.startActivity(intent)

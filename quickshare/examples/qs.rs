@@ -2,6 +2,7 @@
 //!
 //!   cargo run --release --features mdns --example qs -- receive [folder]
 //!   cargo run --release --features mdns --example qs -- send <file>...
+//!   cargo run --release --features mdns --example qs -- send "text:https://example.com"
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::zombie_processes)]
 
 use quickshare::*;
@@ -39,7 +40,7 @@ fn main() {
             std::thread::sleep(Duration::from_secs(20));
         }
         Some("send") if args.len() > 1 => send_files(&args[1..]),
-        _ => eprintln!("usage: qs receive [folder] | qs send <file>..."),
+        _ => eprintln!("usage: qs receive [folder] | qs send <file>... | qs send text:<text>"),
     }
 }
 
@@ -165,9 +166,13 @@ fn send_files(paths: &[String]) {
             }
         }
     };
-    let files = paths.iter().map(|p| OutFile::open(p.as_ref()).unwrap()).collect();
+    // "text:…" sends what follows instead of files.
+    let content: Content = match paths.first().and_then(|p| p.strip_prefix("text:")) {
+        Some(text) => text.to_string().into(),
+        None => paths.iter().map(|p| OutFile::open(p.as_ref()).unwrap()).collect::<Vec<_>>().into(),
+    };
     let (tx, rx) = mpsc::channel();
-    let _s = send(1, move || addrs, profile(), files, Some(qr), Arc::new(Chan(tx))).unwrap();
+    let _s = send(1, move || addrs, profile(), content, Some(qr), Arc::new(Chan(tx))).unwrap();
     for (id, e) in rx {
         show(id, &e);
     }

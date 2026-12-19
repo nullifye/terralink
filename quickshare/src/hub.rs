@@ -6,7 +6,7 @@ use crate::{
     ble::{self, BleAdvert, Seen},
     endpoint_id_of, qr_squares,
     send::{connect, send_over},
-    DeviceType, EndpointInfo, Error, Event, Events, Link, Network, Os, OutFile, Profile, QrKey, Receiver, Result,
+    DeviceType, EndpointInfo, Error, Event, Events, Link, Network, Os, Content, Profile, QrKey, Receiver, Result,
     Sending, Storage,
 };
 use std::{
@@ -76,7 +76,7 @@ struct Receiving {
 
 const BLOCK: u32 = 32;
 
-/// Whether a transfer's id, from a `Hub`, belongs to files sent from this device. Received ones
+/// Whether a transfer's id, from a `Hub`, belongs to something sent from this device. Received ones
 /// count up from 1 within their block.
 pub fn is_sending(id: u64) -> bool {
     id.trailing_zeros() >= BLOCK
@@ -228,7 +228,7 @@ impl Hub {
         name: &str,
         to: Vec<String>,
         bluetooth: Option<ByBluetooth>,
-        files: Vec<OutFile>,
+        content: impl Into<Content>,
         scanned: bool,
     ) -> Result<u64> {
         let profile = Profile::new(name, self.device, self.os)?;
@@ -245,7 +245,7 @@ impl Hub {
                 ble::connect(channel().ok_or(e)?, network)
             })
         };
-        match send_over(block, open, profile, files, qr, events) {
+        match send_over(block, open, profile, content, qr, events) {
             Ok(s) => {
                 state.sending = Some((block, s));
                 Ok(block)

@@ -3,7 +3,8 @@
   import { bytes, fileNames, formatDateTime, minSec } from '../lib/format'
   import { app } from '../lib/app.svelte'
   import { call } from '../lib/api'
-  import { WIFI_NOTICE, fileCount, filesDone, percent, quickShare as share, timeLeft, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
+  import { linkify } from '../lib/links'
+  import { WIFI_NOTICE, filesDone, percent, quickShare as share, summary, timeLeft, whatIsSent, type DeviceKind, type ShareRecord } from '../lib/quickshare.svelte'
   import Dialog from './Dialog.svelte'
   import Icon, { type IconName } from './Icon.svelte'
 
@@ -13,25 +14,40 @@
 
   let renaming = $state(false)
   let newName = $state('')
+  let editing = $state(false)
+  let copied = $state(false)
+
+  /** More of a received text would only make the page slow. */
+  const MAX_SHOWN = 20_000
 
   const t = $derived(share.transfer)
   /** Then devices don't need the same Wi-Fi. */
   const bluetooth = $derived(!!app.bluetooth?.available && app.bluetooth.on)
+  /** A received text, to be shown instead of a list of files. */
+  const received = $derived(t?.step === 'done' && !t.sending && t.about && t.text !== null ? { text: t.text, whole: t.text.trim(), link: t.about.link } : null)
+  // Each text starts with "Copy", and unopened.
+  $effect(() => {
+    void t?.id
+    copied = false
+  })
+  $effect(() => {
+    if (share.pickedText === null) editing = false
+  })
   const title = $derived.by(() => {
-    if (!t) return share.picked.length ? 'Send' : 'Quick Share'
-    if (t.step === 'moving') return t.sending ? 'Sending' : 'Receiving'
+    if (!t) return share.ready ? 'Send' : 'Quick Share'
+    if (t.step === 'moving' && !t.about) return t.sending ? 'Sending' : 'Receiving'
     return t.sending ? 'Send' : 'Receive'
   })
   /** null where there is nothing to go back to: a running transfer goes on when another page is opened. */
   const back = $derived.by(() => {
     if (t) return share.busy ? null : () => share.dismissTransfer()
-    return share.picked.length && !share.busy ? () => share.clearPicked() : null
+    return share.ready && !share.busy ? () => share.clearPicked() : null
   })
 
   // A failure: the first sentence says what happened, the rest what to do.
   const why = $derived.by(() => {
     const [first, ...rest] = (t?.why ?? '').split('. ')
-    const p = t ? percent(t) : 0
+    const p = t && !t.about ? percent(t) : 0
     const more = p > 0 && p < 100 ? `It stopped at ${p}%, so the files have to be sent again from the beginning.` : rest.join('. ')
     return { first: first.replace(/\.$/, ''), more }
   })
@@ -45,6 +61,25 @@
 
   const count = (n: number) => (n === 1 ? '1 file' : `${n} files`)
 
+  /** Ctrl+V, unless it is for a text box. */
+  function onpaste(e: ClipboardEvent) {
+    const at = e.target
+    if (!renaming && !share.busy && !(at instanceof HTMLElement && at.closest('input, textarea'))) share.paste()
+  }
+
+  async function copy(text: string) {
+    await navigator.clipboard.writeText(text)
+    copied = true
+  }
+
+  async function openLink(url: string) {
+    try {
+      await call('open_url', { url: new URL(url).href })
+    } catch {
+      share.problem = "This address can't be opened. Copy it instead."
+    }
+  }
+
   function startRename() {
     newName = share.name
     renaming = true
@@ -56,9 +91,13 @@
   }
 </script>
 
+<svelte:window {onpaste} />
+
 {#snippet rowButton(r: ShareRecord)}
-  {#if r.sent && r.sources?.length}
+  {#if r.sent && (r.sources?.length || r.text)}
     <button class="btn" onclick={() => share.resend(r)}>{r.problem ? 'Retry' : 'Resend'}</button>
+  {:else if r.text}
+    <button class="btn" onclick={() => share.showText(r)}>Show</button>
   {:else if r.saved.length === 1}
     <button class="btn" onclick={() => share.openFile(r.saved[0])}>Open</button>
   {:else if r.saved.length}
@@ -74,27 +113,30 @@
       {/if}
       <div>
         <h1 class="title">{title}</h1>
-        {#if !t && !share.picked.length}
-          <p class="secondary">Works with any phone or computer that has Quick Share. Files never go over the internet.</p>
+        {#if !t && !share.ready}
+          <p class="secondary">Works with any phone or computer that has Quick Share. Nothing goes over the internet.</p>
         {/if}
       </div>
     </header>
 
     {#if t}
       <div class="step">
-        {#if t.step === 'connecting' || t.step === 'asking'}
+        <!-- A text is there at once, so a page for that would only flash by. -->
+        {#if t.step === 'connecting' || t.step === 'asking' || (t.step === 'moving' && t.about)}
           <span class="circle big-circle"><Icon name={kindIcon[t.kind]} size={38} /></span>
-          <h2 class="subtitle">{t.sending ? `Sending to ${t.device}` : `${t.device} wants to send you ${fileCount(t.files.length)}`}</h2>
-          <p class="secondary names">{fileNames(t.files.map((f) => f.name))} · {bytes(t.total)}</p>
+          <h2 class="subtitle">{t.sending ? `Sending to ${t.device}` : `${t.device} wants to send you ${whatIsSent(t)}`}</h2>
+          <p class="secondary names">{t.about ? t.about.title : `${fileNames(t.files.map((f) => f.name))} · ${bytes(t.total)}`}</p>
           {#if t.code}
             <div class="digits-row" role="img" aria-label="Code {t.code}">
               {#each t.code as digit}<span class="card digit">{digit}</span>{/each}
             </div>
             <p>Continue only if the other device shows the same code.</p>
           {/if}
-          {#if t.sending}
+          {#if t.sending || t.step === 'moving'}
             <div class="wait secondary" role="status">
-              <span class="spinner" aria-hidden="true"></span>{t.step === 'connecting' ? 'Connecting…' : 'Waiting for an answer…'}
+              <span class="spinner" aria-hidden="true"></span>{t.step === 'moving'
+                ? t.sending ? 'Sending…' : 'Receiving…'
+                : t.step === 'connecting' ? 'Connecting…' : 'Waiting for an answer…'}
             </div>
             <div class="buttons"><button class="btn" onclick={() => share.cancel()}>Cancel</button></div>
           {:else}
@@ -131,10 +173,20 @@
           </ul>
           <p class="secondary">You can leave this page.</p>
           <div class="buttons"><button class="btn" onclick={() => share.cancel()}>Cancel</button></div>
+        {:else if received}
+          <h2 class="subtitle">{received.link ? 'Link' : 'Text'} from {t.device}</h2>
+          <!-- Line breaks inside would show, as the text keeps its own. A button couldn't wrap like the words around it. -->
+          <div class="card text">{#each linkify(received.whole.slice(0, MAX_SHOWN)) as part}{#if part.url}{@const url = part.url}<a class="link" href={url} onclick={(e) => { e.preventDefault(); openLink(url) }}>{part.text}</a>{:else}{part.text}{/if}{/each}</div>
+          {#if received.whole.length > MAX_SHOWN}<p class="secondary">Only the beginning is shown. Copy takes all of it.</p>{/if}
+          <div class="buttons">
+            {#if received.link}<button class="btn accent" onclick={() => openLink(received.whole)}>Open link</button>{/if}
+            <button class="btn" class:accent={!received.link} onclick={() => copy(received.link ? received.whole : received.text)}>{copied ? 'Copied' : 'Copy'}</button>
+            <button class="btn" onclick={() => share.dismissTransfer()}>Done</button>
+          </div>
         {:else if t.step === 'done'}
           <span class="circle mark ok"><Icon name="tick" size={48} /></span>
           <h2 class="subtitle">{t.sending ? 'Sent' : 'Saved to Downloads'}</h2>
-          <p class="secondary names">{count(t.files.length)} · {bytes(t.total)} · {t.sending ? 'To' : 'From'} {t.device}</p>
+          <p class="secondary names">{t.about ? summary(t) : `${count(t.files.length)} · ${bytes(t.total)}`} · {t.sending ? 'To' : 'From'} {t.device}</p>
           {@const rows = t.sending ? t.files.map((f) => ({ name: f.name, place: '' })) : t.saved}
           {#if rows.length}
             <ul class="card">
@@ -176,7 +228,25 @@
           </div>
         {/if}
       </div>
-    {:else if share.picked.length}
+    {:else if share.ready}
+      {#if share.pickedText !== null}
+        <section class="card picked-text">
+          <div class="head">
+            <span class="kind"><Icon name={share.about.link ? 'link' : 'textLines'} size={20} /></span>
+            <div class="grow">
+              <div class="body-strong ellipsis">{share.about.link ? share.about.title : 'Text'}</div>
+              <div class="caption secondary">{share.about.link ? 'Link' : share.about.title}</div>
+            </div>
+            <button class="subtle now" disabled={share.busy} onclick={() => (editing = !editing)}>{editing ? 'Done' : 'Edit'}</button>
+          </div>
+          {#if editing}
+            <textarea class="textbox" aria-label="Text to send" rows="7" disabled={share.busy}
+              bind:value={() => share.pickedText ?? '', (v) => share.editText(v)}></textarea>
+          {:else}
+            <div class="start">{share.pickedText.trim().slice(0, 1000)}</div>
+          {/if}
+        </section>
+      {:else}
       <ul class="card">
         {#each share.picked as f (f.path)}
           <li>
@@ -190,6 +260,7 @@
           <button class="subtle now" disabled={share.busy || share.choosing} onclick={() => share.chooseFiles()}>Add Files…</button>
         </li>
       </ul>
+      {/if}
       <div class="targets">
         <section class="card near">
           <div class="head">
@@ -232,9 +303,10 @@
           <Icon name="bigUp" size={44} />
           <div class="space"></div>
           <h2 class="subtitle">Send</h2>
-          <p>Drop files here</p>
+          <p>Drop files here, or paste what you copied</p>
           <div class="actions">
             <button class="btn choose" disabled={share.choosing} onclick={() => share.chooseFiles()}>Choose Files…</button>
+            <button class="btn choose" onclick={() => share.paste()}>Paste</button>
           </div>
         </section>
         <section class="tile card">
@@ -429,7 +501,22 @@
   .scan svg { width: 184px; height: 184px; margin-bottom: 10px; border-radius: var(--radius); background: #fff; fill: #000; }
   .scan .dim { opacity: 0.2; }
 
+  .picked-text .head { align-items: center; padding: 10px 8px 10px 14px; }
+  .kind { display: inline-flex; padding: 10px; border-radius: 8px; background: var(--subtle-hover); }
+  .start {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 5;
+    line-clamp: 5;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    margin: 0 16px 14px;
+  }
+  textarea { display: block; box-sizing: border-box; width: calc(100% - 28px); margin: 0 14px 14px; resize: vertical; }
+
   /* A transfer */
+  .text { padding: 16px 18px; font-size: 16px; line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
   .step { display: flex; flex-direction: column; align-items: center; max-width: 440px; text-align: center; }
   .step > .card { align-self: stretch; margin-top: 20px; text-align: left; }
   .step h2 { margin-top: 16px; overflow-wrap: anywhere; }

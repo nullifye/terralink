@@ -1,6 +1,7 @@
 package my.rfhn.app.terralink.quickshare
 
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
@@ -32,6 +33,9 @@ import uniffi.terralink_core.QuickShareEvents
 import uniffi.terralink_core.QuickShareException
 import uniffi.terralink_core.QuickShareFile
 import uniffi.terralink_core.QuickShareKind
+import uniffi.terralink_core.QuickShareText
+import uniffi.terralink_core.quickShareDescribe
+import uniffi.terralink_core.quickShareMaxText
 import uniffi.terralink_core.quickShareServiceType
 
 /** CONNECTING: looking for the way to the other device; ASKING: the receiving person is being asked. */
@@ -49,7 +53,12 @@ data class ShareTransfer(
     /** Sending: what was picked. */
     val sources: List<PickedFile> = emptyList(),
     val kind: QuickShareKind,
+    /** Empty for a text. */
     val files: List<QuickShareFile>,
+    /** What may be said of a text before it is accepted; null for files. */
+    val text: QuickShareText? = null,
+    /** The text itself. Receiving: once it is here. */
+    val content: String? = null,
     val total: Long,
     val step: ShareStep,
     val code: String? = null,
@@ -80,7 +89,7 @@ data class ShareTransfer(
         }
 }
 
-/** Kept apart from chats, on this phone only. */
+/** Kept apart from chats, on this phone only. `files` says only what kind of text a text was. */
 data class ShareRecord(
     val date: Long,
     val sent: Boolean,
@@ -92,6 +101,8 @@ data class ShareRecord(
     val saved: List<String>,
     /** Sent files, to send them again. */
     val sources: List<String>,
+    /** Never saved, as copied text is often a password: gone when the app closes. */
+    val text: String? = null,
 )
 
 data class ShareState(
@@ -101,6 +112,8 @@ data class ShareState(
     /** How long that was when it was last set, for the ring. */
     val receivingFor: Long = 1,
     val picked: List<PickedFile> = emptyList(),
+    /** A text to send, instead of files. */
+    val pickedText: String? = null,
     val devices: List<QuickShareDevice> = emptyList(),
     val code: List<List<Boolean>>? = null,
     val transfer: ShareTransfer? = null,
@@ -111,6 +124,9 @@ data class ShareState(
 ) {
     val busy get() = starting || transfer?.active == true
 
+    /** There is something to send. */
+    val ready get() = picked.isNotEmpty() || pickedText != null
+
     /** Someone is waiting for Accept or Decline. */
     val request get() = transfer?.takeIf { !it.sending && it.step == ShareStep.ASKING }
 
@@ -120,6 +136,25 @@ data class ShareState(
 
 /** "a file" or "3 files". */
 fun fileCount(n: Int) = if (n == 1) "a file" else "$n files"
+
+/** What someone wants to send: "a link", "some text" or "3 files". */
+fun whatIsSent(t: ShareTransfer) = when (t.text?.link) {
+    true -> "a link"
+    false -> "some text"
+    null -> fileCount(t.files.size)
+}
+
+/** "Link · github.com" or "Text · 240 characters": nothing of what it says. */
+fun textLabel(text: String) = quickShareDescribe(text).let { "${if (it.link) "Link" else "Text"} · ${it.title}" }
+
+/** What a transfer was about, in a few words. */
+fun summary(t: ShareTransfer): String = when {
+    t.content != null -> textLabel(t.content)
+    t.text?.link == true -> "Link · ${t.text.title}"
+    // Other apps announce a text by how it starts, which stays off this phone if it was declined.
+    t.text != null -> "Text"
+    else -> fileNames(t.files.map { it.name })
+}
 
 /** "a.jpg" or "a.jpg and 2 more". */
 fun fileNames(names: List<String>): String = when (names.size) {
@@ -142,7 +177,7 @@ fun timeLeft(t: ShareTransfer): String? {
 }
 
 /**
- * Quick Share: files to and from any nearby device that has it. Separate from NodeRepository on
+ * Quick Share: files and copied text to and from any nearby device that has it. Separate from NodeRepository on
  * purpose: it knows no peers, contacts or chats, and works with the radio stopped. The same steps
  * as the Mac's QuickShareModel. Everything here runs on the main thread.
  */
@@ -155,6 +190,8 @@ object QuickShareModel {
     private const val WIFI_FIRST_MS = 3_000L
     private const val KEY_NAME = "name"
     private const val KEY_HISTORY = "history"
+    /** A received text until "Done", because Android may close the app before anyone has seen it. */
+    private const val KEY_UNREAD = "unread"
 
     private lateinit var ctx: Context
     private lateinit var prefs: SharedPreferences
@@ -190,7 +227,7 @@ object QuickShareModel {
     fun init(context: Context) {
         ctx = context.applicationContext
         prefs = ctx.getSharedPreferences("quick_share", Context.MODE_PRIVATE)
-        _state.value = ShareState(name = prefs.getString(KEY_NAME, null) ?: defaultName(), history = loadHistory())
+        _state.value = ShareState(name = prefs.getString(KEY_NAME, null) ?: defaultName(), history = loadHistory(), transfer = loadUnread())
         scope.launch(Dispatchers.IO) { QuickShareWifi.cleanUp(ctx) }
     }
 
@@ -293,10 +330,40 @@ object QuickShareModel {
     /** Chosen on the Quick Share screen: added to the ones already there. */
     fun pick(uris: List<Uri>) = add(uris, replace = false, missing = "A file couldn't be read.")
 
+    /** "Paste": copied files and pictures are addresses to read them from, anything else is text. */
+    fun paste(clip: ClipData?) {
+        val items = (0 until (clip?.itemCount ?: 0)).map { clip!!.getItemAt(it) }
+        val files = fromOthers(items.mapNotNull { it.uri })
+        if (files.isEmpty()) return pickText(items.mapNotNull { it.text ?: it.uri?.toString() }.joinToString("\n"))
+        if (now.busy) return problem("Another transfer is running.")
+        dismissTransfer()
+        pick(files)
+    }
+
+    /** Only what another app may hand out, never this app's own files. */
+    private fun fromOthers(uris: List<Uri>) =
+        uris.filter { it.scheme == "content" && it.authority?.startsWith(ctx.packageName) == false }
+
+    /** A copied text or link, from the clipboard or another app's share menu. Takes the place of files. */
+    fun pickText(text: String) {
+        if (now.busy) return problem("Another transfer is running.")
+        if (text.isBlank()) return problem("There is nothing copied that can be sent. Copy some text, a picture or a file first.")
+        if (tooLong(text)) return
+        dismissTransfer()
+        setPicked(emptyList(), text)
+    }
+
+    fun editText(text: String) {
+        if (!now.busy && now.pickedText != null && !tooLong(text)) _state.update { it.copy(pickedText = text) }
+    }
+
+    private fun tooLong(text: String) = (text.toByteArray().size > quickShareMaxText().toInt()).also {
+        if (it) problem("The text is too long. Send it as a file instead.")
+    }
+
     /** From another app's share menu. */
     fun receiveShared(uris: List<Uri>) {
-        // Only what another app may hand out, never this app's own files.
-        val safe = uris.filter { it.scheme == "content" && it.authority?.startsWith(ctx.packageName) == false }
+        val safe = fromOthers(uris)
         if (now.busy) return problem("Another transfer is running.")
         dismissTransfer()
         if (safe.isEmpty()) problem("A file couldn't be read.") else add(safe, replace = true, missing = "A file couldn't be read.")
@@ -305,6 +372,7 @@ object QuickShareModel {
     /** "Resend" or "Retry" in Recent: back to choosing a device, with the same files. */
     fun resend(r: ShareRecord) {
         if (now.busy) return problem("Another transfer is running.")
+        if (r.text != null) return pickText(r.text)
         dismissTransfer()
         add(r.sources.map(Uri::parse), replace = true, missing = if (r.sources.size == 1) "The file isn't there any more." else "Some of the files aren't there any more.")
     }
@@ -323,21 +391,21 @@ object QuickShareModel {
             if (null in found) problem(missing)
             val (fits, large) = found.filterNotNull().partition { it.size <= QuickShareFiles.MAX_BYTES }
             large.firstOrNull()?.let { problem("${it.name} is too large. Files can be up to 4 GB each.") }
-            if (!now.busy) setPicked(had + fits)
+            if (!now.busy && (fits.isNotEmpty() || now.pickedText == null)) setPicked(had + fits)
         }
     }
 
-    /** Back to the start, without the files. */
+    /** Back to the start, with nothing to send. */
     fun clearPicked() {
         if (!now.busy) setPicked(emptyList())
     }
 
     fun unpick(file: PickedFile) = setPicked(now.picked - file)
 
-    /** With files to send, this looks for devices and shows a code; without, it does neither. */
-    private fun setPicked(files: List<PickedFile>) {
-        _state.update { it.copy(picked = files) }
-        if (files.isEmpty()) {
+    /** With something to send, this looks for devices and shows a code; without, it does neither. */
+    private fun setPicked(files: List<PickedFile>, text: String? = null) {
+        _state.update { it.copy(picked = files, pickedText = text) }
+        if (!now.ready) {
             share.forgetCode()
             announced = emptyList()
             services = emptyMap()
@@ -349,7 +417,7 @@ object QuickShareModel {
     }
 
     private fun look() {
-        if (appVisible && now.picked.isNotEmpty()) {
+        if (appVisible && now.ready) {
             net.search()
             ble.search()
         } else if (net.searching) {
@@ -379,7 +447,7 @@ object QuickShareModel {
 
     /** On the Wi-Fi, by Bluetooth, or both: the same device has the same id. */
     private fun devicesChanged() {
-        if (now.picked.isEmpty()) return
+        if (!now.ready) return
         val seen = announced.mapNotNull { s -> share.nearby(s.name, s.txt)?.let { it to s } }
         services = seen.associate { (d, s) -> d.id to s }
         val all = (ble.found.map { it.device } + seen.map { it.first }).associateBy { it.id }.values
@@ -398,20 +466,34 @@ object QuickShareModel {
         val near = ble.found.firstOrNull { it.device.id == device.id }
         if (to.isEmpty() && near == null) return
         val files = now.picked
-        if (files.isEmpty() || now.busy) return
+        val text = now.pickedText
+        if (if (text != null) text.isBlank() else files.isEmpty()) return
+        if (now.busy) return
+        val link = near?.let { QuickShareLink(ctx, it.bluetooth, it.psm) }
         _state.update { it.copy(starting = true) }
         scope.launch {
             // Online files may have to be fetched first.
-            val open = withContext(Dispatchers.IO) { QuickShareFiles.open(ctx, files) }
-            if (open == null) {
+            val open = if (text != null) emptyList() else withContext(Dispatchers.IO) { QuickShareFiles.open(ctx, files) }
+            if (text != null) {
+                runCatching { share.sendText(now.name, to, link, text, device.scanned) }
+                    .onSuccess { id ->
+                        val about = quickShareDescribe(text)
+                        val t = ShareTransfer(
+                            id, true, device.name, device.id, kind = device.kind, files = emptyList(), text = about, content = text,
+                            total = about.size.toLong(), step = ShareStep.CONNECTING, slowWifi = QuickShareFiles.slowWifi(ctx),
+                        )
+                        _state.update { it.copy(transfer = t) }
+                    }
+                    .onFailure { problem(words(it)) }
+            } else if (open == null) {
                 problem("A file couldn't be read.")
             } else {
-                runCatching { share.sendOpenFiles(now.name, to, near?.let { QuickShareLink(ctx, it.bluetooth, it.psm) }, open, device.scanned) }
+                runCatching { share.sendOpenFiles(now.name, to, link, open, device.scanned) }
                     .onSuccess { id ->
                         val list = open.map { QuickShareFile(it.name, it.size) }
                         val t = ShareTransfer(
-                            id, true, device.name, device.id, files, device.kind, list, list.sumOf { it.size.toLong() },
-                            ShareStep.CONNECTING, slowWifi = QuickShareFiles.slowWifi(ctx),
+                            id, true, device.name, device.id, files, device.kind, list, total = list.sumOf { it.size.toLong() },
+                            step = ShareStep.CONNECTING, slowWifi = QuickShareFiles.slowWifi(ctx),
                         )
                         _state.update { it.copy(transfer = t) }
                     }
@@ -440,16 +522,36 @@ object QuickShareModel {
         now.devices.firstOrNull { it.id == t.deviceId }?.let(::send)
     }
 
-    /** After a success: the same files, for another device. */
+    /** After a success: the same again, for another device. */
     fun sendToAnother() {
         val t = now.transfer?.takeIf { it.sending && !now.busy } ?: return
         dismissTransfer()
-        setPicked(t.sources)
+        setPicked(t.sources, t.content)
     }
 
     fun dismissTransfer() {
-        if (!now.busy) _state.update { it.copy(transfer = null) }
+        if (now.busy) return
+        prefs.edit { remove(KEY_UNREAD) }
+        _state.update { it.copy(transfer = null) }
     }
+
+    /** "Show" in Recent: a received text once more. */
+    fun showText(r: ShareRecord) {
+        if (now.busy) return problem("Another transfer is running.")
+        _state.update { it.copy(transfer = received(r.device, r.text ?: return)) }
+    }
+
+    private fun received(device: String, text: String): ShareTransfer {
+        val about = quickShareDescribe(text)
+        return ShareTransfer(
+            0u, false, device, kind = QuickShareKind.UNKNOWN, files = emptyList(), text = about, content = text,
+            total = about.size.toLong(), step = ShareStep.DONE,
+        )
+    }
+
+    private fun loadUnread(): ShareTransfer? = runCatching {
+        JSONObject(prefs.getString(KEY_UNREAD, null) ?: return null).let { received(it.getString("device"), it.getString("text")) }
+    }.getOrNull()
 
     // ---- Events ----
 
@@ -460,7 +562,7 @@ object QuickShareModel {
         }
         if (e is QuickShareEvent.Request) {
             val t = ShareTransfer(
-                id, false, e.device, kind = e.kind, files = e.files, total = e.total.toLong(), step = ShareStep.ASKING, code = e.code,
+                id, false, e.device, kind = e.kind, files = e.files, text = e.text, total = e.total.toLong(), step = ShareStep.ASKING, code = e.code,
                 slowWifi = QuickShareFiles.slowWifi(ctx),
             )
             endedHere = false
@@ -476,6 +578,7 @@ object QuickShareModel {
             is QuickShareEvent.Accepted -> t.copy(step = ShareStep.MOVING)
             is QuickShareEvent.Progress -> t.copy(doneBytes = e.done.toLong(), bytesPerSec = e.bytesPerSec.toLong())
             is QuickShareEvent.FileSaved -> t.copy(saved = t.saved + SavedFile(e.name, e.place))
+            is QuickShareEvent.Text -> t.copy(content = e.text)
             is QuickShareEvent.Finished -> t.copy(step = ShareStep.DONE)
             is QuickShareEvent.Failed -> t.copy(
                 step = ShareStep.FAILED, network = e.network,
@@ -502,19 +605,25 @@ object QuickShareModel {
 
     private fun ended(t: ShareTransfer) {
         val record = ShareRecord(
-            System.currentTimeMillis(), t.sending, t.device, t.files.map { it.name }, t.total,
-            t.why.takeIf { t.step == ShareStep.FAILED }, t.saved.map { it.place }, t.sources.map { it.uri.toString() },
+            System.currentTimeMillis(), t.sending, t.device, if (t.text != null) listOf(summary(t)) else t.files.map { it.name }, t.total,
+            t.why.takeIf { t.step == ShareStep.FAILED }, t.saved.map { it.place }, t.sources.map { it.uri.toString() }, t.content,
         )
+        if (!t.sending && t.content != null && t.step == ShareStep.DONE) {
+            prefs.edit { putString(KEY_UNREAD, JSONObject().put("device", t.device).put("text", t.content).toString()) }
+        }
         _state.update { it.copy(history = (listOf(record) + it.history).take(MAX_HISTORY)) }
         saveHistory()
         Notifications.cancelShareRequest(ctx)
         if (endedHere && t.step == ShareStep.FAILED) {
             _state.update { it.copy(transfer = null) }
         } else if (!appVisible) {
-            val names = fileNames(t.files.map { it.name })
+            val names = summary(t)
             when {
                 t.step == ShareStep.FAILED -> Notifications.showShareResult(ctx, "Quick Share stopped", t.why)
                 t.sending -> Notifications.showShareResult(ctx, "Sent to ${t.device}", names)
+                t.content != null -> Notifications.showShareResult(
+                    ctx, "${if (quickShareDescribe(t.content).link) "Link" else "Text"} from ${t.device}", "Tap to see it.",
+                )
                 else -> Notifications.showShareResult(ctx, "Saved to Downloads", names)
             }
         }
@@ -524,7 +633,7 @@ object QuickShareModel {
     }
 
     private fun notifyRequest(t: ShareTransfer) =
-        Notifications.showShareRequest(ctx, t.id, "${t.device} wants to send you ${fileCount(t.files.size)}", t.code.orEmpty())
+        Notifications.showShareRequest(ctx, t.id, "${t.device} wants to send you ${whatIsSent(t)}", t.code.orEmpty())
 
     // ---- History ----
 

@@ -201,6 +201,8 @@ fn main() {
             quick_share::quick_share_cancel,
             quick_share::quick_share_pick,
             quick_share::quick_share_describe,
+            quick_share::quick_share_clipboard,
+            quick_share::quick_share_about,
             quick_share::quick_share_shared,
             quick_share::quick_share_look,
             quick_share::quick_share_look_away,
@@ -219,6 +221,7 @@ fn main() {
             share.take_args(app.handle(), &args);
             app.manage(share);
             quick_share::add_to_send_menu();
+            quick_share::forget_pictures();
             tray(app)?;
             alert::start(app.handle().clone());
             system::start(app.handle().clone());

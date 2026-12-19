@@ -146,6 +146,10 @@ class MainActivity : ComponentActivity() {
                 intent.removeExtra(ShareActivity.EXTRA_FILES)
                 QuickShareModel.receiveShared(it)
             }
+            intent.getStringExtra(ShareActivity.EXTRA_TEXT)?.let {
+                intent.removeExtra(ShareActivity.EXTRA_TEXT)
+                QuickShareModel.pickText(it)
+            }
         }
     }
 

@@ -1,9 +1,11 @@
 package my.rfhn.app.terralink.ui
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
@@ -39,6 +41,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -48,8 +51,11 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Laptop
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.PriorityHigh
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Tablet
@@ -59,6 +65,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -115,10 +122,15 @@ import my.rfhn.app.terralink.quickshare.ShareRecord
 import my.rfhn.app.terralink.quickshare.ShareState
 import my.rfhn.app.terralink.quickshare.ShareStep
 import my.rfhn.app.terralink.quickshare.ShareTransfer
-import my.rfhn.app.terralink.quickshare.fileCount
 import my.rfhn.app.terralink.quickshare.fileNames
+import my.rfhn.app.terralink.quickshare.summary
 import my.rfhn.app.terralink.quickshare.timeLeft
+import my.rfhn.app.terralink.quickshare.whatIsSent
 import uniffi.terralink_core.QuickShareKind
+import uniffi.terralink_core.quickShareDescribe
+
+/** More of a received text would only make the page slow. */
+private const val MAX_SHOWN = 20_000
 
 /** White on these reads well in both themes. */
 private val Good = Color(0xFF1F7A38)
@@ -172,9 +184,11 @@ fun QuickShareScreen(onBack: () -> Unit) {
         }
     }
     val choose = { nearby(pickFiles) }
+    // Read only when asked to: Android tells the person each time.
+    val paste = { nearby { QuickShareModel.paste(ctx.getSystemService(ClipboardManager::class.java)?.primaryClip) } }
 
     val t = s.transfer
-    val sending = t == null && s.picked.isNotEmpty()
+    val sending = t == null && s.ready
     val receiving = t == null && !sending && receiveOpen && s.receivingUntil != null
     // A transfer goes on when the screen is left.
     val back: () -> Unit = {
@@ -214,13 +228,14 @@ fun QuickShareScreen(onBack: () -> Unit) {
             when {
                 t != null -> when (t.step) {
                     ShareStep.CONNECTING, ShareStep.ASKING -> AskPage(t)
-                    ShareStep.MOVING -> MovingPage(t)
-                    ShareStep.DONE -> DonePage(t)
+                    // A text is there at once, so a page for that would only flash by.
+                    ShareStep.MOVING -> if (t.text != null) AskPage(t) else MovingPage(t)
+                    ShareStep.DONE -> if (!t.sending && t.content != null) TextPage(t.device, t.content) else DonePage(t)
                     ShareStep.FAILED -> FailedPage(t)
                 }
                 sending -> SendPage(s, choose)
                 receiving -> ReceivePage(s)
-                else -> StartPage(s, choose, receive)
+                else -> StartPage(s, choose, paste, receive)
             }
         }
     }
@@ -229,13 +244,14 @@ fun QuickShareScreen(onBack: () -> Unit) {
 // ---- Start ----
 
 @Composable
-private fun StartPage(s: ShareState, onSend: () -> Unit, onReceive: () -> Unit) {
+private fun StartPage(s: ShareState, onSend: () -> Unit, onPaste: () -> Unit, onReceive: () -> Unit) {
     val ctx = LocalContext.current
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Tile(Icons.Filled.ArrowUpward, Color.White, "Send", "Choose files, then a device", tl.accent, Color.White, Color.White, onSend)
+        Tile(Icons.Filled.ArrowUpward, Color.White, "Send files", "Choose files, then a device", tl.accent, Color.White, Color.White, onSend)
+        Tile(Icons.Filled.ContentPaste, tl.accent, "Paste", "Send copied text, a link, a picture or files", tl.card, tl.text, tl.secondary, onPaste)
         val left = timeLeftVisible(s)
         Tile(
             Icons.Filled.ArrowDownward, tl.accent,
@@ -243,8 +259,8 @@ private fun StartPage(s: ShareState, onSend: () -> Unit, onReceive: () -> Unit) 
             if (left != null) "Visible for ${clock(left)} more minutes" else "Be visible to nearby devices for 10 minutes",
             tl.card, tl.text, tl.secondary, onReceive,
         )
-        Note("Works with any phone or computer that has Quick Share. Files never go over the internet.", Modifier.padding(horizontal = 4.dp))
-        BuiltInLink("Trouble connecting? Use this phone's Quick Share", emptyList())
+        Note("Works with any phone or computer that has Quick Share. Nothing goes over the internet.", Modifier.padding(horizontal = 4.dp))
+        BuiltInLink("Trouble connecting? Use this phone's Quick Share", ShareState())
         if (s.history.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Recent", color = tl.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -263,11 +279,11 @@ private fun StartPage(s: ShareState, onSend: () -> Unit, onReceive: () -> Unit) 
 @Composable
 private fun Tile(icon: ImageVector, tint: Color, title: String, text: String, bg: Color, fg: Color, sub: Color, onClick: () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().heightIn(min = 156.dp).clip(RoundedCornerShape(22.dp)).background(bg).clickable(onClick = onClick).padding(20.dp),
+        Modifier.fillMaxWidth().heightIn(min = 132.dp).clip(RoundedCornerShape(22.dp)).background(bg).clickable(onClick = onClick).padding(20.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Icon(icon, null, tint = tint, modifier = Modifier.size(44.dp))
-        Column(Modifier.padding(top = 18.dp)) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(38.dp))
+        Column(Modifier.padding(top = 14.dp)) {
             Text(title, color = fg, fontSize = 26.sp, fontWeight = FontWeight.Bold)
             Text(text, color = sub, fontSize = 16.sp, fontWeight = FontWeight.Medium)
         }
@@ -292,7 +308,8 @@ private fun RecentRow(ctx: Context, r: ShareRecord) {
             r.problem?.let { Text(it, color = tl.orange, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
         val action: Pair<String, () -> Unit>? = when {
-            r.sent && r.sources.isNotEmpty() -> (if (r.problem == null) "Resend" else "Retry") to { QuickShareModel.resend(r) }
+            r.sent && (r.sources.isNotEmpty() || r.text != null) -> (if (r.problem == null) "Resend" else "Retry") to { QuickShareModel.resend(r) }
+            r.text != null -> "Show" to { QuickShareModel.showText(r) }
             r.saved.size == 1 -> "Open" to { QuickShareModel.openFile(ctx, r.saved[0], r.files.firstOrNull().orEmpty()) }
             r.saved.isNotEmpty() -> "Show" to { QuickShareModel.showFiles(ctx, r.saved) }
             else -> null
@@ -317,7 +334,8 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Card(Modifier.fillMaxWidth()) {
+        val text = s.pickedText
+        if (text != null) TextCard(text, s.busy) else Card(Modifier.fillMaxWidth()) {
             Row(Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Thumbnails(s.picked)
                 Spacer(Modifier.width(14.dp))
@@ -361,7 +379,7 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
                     Row(verticalAlignment = Alignment.Top) {
                         row.forEach { d ->
                             Column(
-                                Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled = !s.busy) { QuickShareModel.send(d) }.padding(4.dp),
+                                Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled = !s.busy && text?.isBlank() != true) { QuickShareModel.send(d) }.padding(4.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 DeviceCircle(d.kind, 72.dp)
@@ -383,7 +401,7 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
                     QrCode(code, Modifier.size(212.dp).alpha(if (s.busy) 0.2f else 1f))
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("Phone not listed?", color = tl.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                        Note("Scan this with its camera and the files start by themselves.", center = true)
+                        Note(if (text != null) "Scan this with its camera to get the text." else "Scan this with its camera and the files start by themselves.", center = true)
                     }
                 }
             }
@@ -393,7 +411,42 @@ private fun SendPage(s: ShareState, onAdd: () -> Unit) {
             else "Both devices need the same Wi-Fi.",
             Modifier.fillMaxWidth(), center = true,
         )
-        if (!s.busy) BuiltInLink("Trouble connecting? Use this phone's Quick Share", s.picked)
+        if (!s.busy) BuiltInLink("Trouble connecting? Use this phone's Quick Share", s)
+    }
+}
+
+/** The text to send: how it starts, and all of it to change. */
+@Composable
+private fun TextCard(text: String, busy: Boolean) {
+    var editing by rememberSaveable { mutableStateOf(false) }
+    val about = remember(text) { quickShareDescribe(text) }
+    Card(Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)).background(tl.card2), contentAlignment = Alignment.Center) {
+                Icon(if (about.link) Icons.Filled.Link else Icons.Filled.Notes, null, tint = tl.secondary, modifier = Modifier.size(22.dp))
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (about.link) about.title else "Text", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Text(if (about.link) "Link" else about.title, color = tl.secondary, fontSize = 14.sp)
+            }
+            TextButton(onClick = { editing = !editing }, enabled = !busy) { Text(if (editing) "Done" else "Edit", fontSize = 16.sp) }
+        }
+        if (editing) {
+            OutlinedTextField(
+                text, QuickShareModel::editText, Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                enabled = !busy, minLines = 3, maxLines = 10,
+            )
+        } else {
+            RowDivider(14.dp)
+            Text(
+                text.trim().take(1_000), color = tl.text, fontSize = 15.sp, lineHeight = 21.sp, maxLines = 5, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(14.dp),
+            )
+        }
     }
 }
 
@@ -445,12 +498,18 @@ private fun QrCode(squares: List<List<Boolean>>, modifier: Modifier) {
 
 /** The phone's own Quick Share can also connect without a shared Wi-Fi. */
 @Composable
-private fun BuiltInLink(text: String, files: List<PickedFile>) {
+private fun BuiltInLink(text: String, s: ShareState) {
     val ctx = LocalContext.current
     val canReceive = remember { QuickShareFiles.builtInCanReceive(ctx) }
-    if (files.isEmpty() && !canReceive) return
+    if (!s.ready && !canReceive) return
     TextButton(
-        onClick = { if (files.isEmpty()) QuickShareFiles.receiveBuiltIn(ctx) else QuickShareFiles.sendBuiltIn(ctx, files) },
+        onClick = {
+            when {
+                s.pickedText != null -> QuickShareFiles.sendBuiltIn(ctx, s.pickedText)
+                s.picked.isNotEmpty() -> QuickShareFiles.sendBuiltIn(ctx, s.picked)
+                else -> QuickShareFiles.receiveBuiltIn(ctx)
+            }
+        },
         modifier = Modifier.fillMaxWidth(),
     ) { Text(text, fontSize = 14.sp) }
 }
@@ -490,7 +549,7 @@ private fun ReceivePage(s: ShareState) {
         Card(Modifier.fillMaxWidth().padding(top = 14.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("On the other device", color = tl.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Text("Share a file, choose Quick Share and pick this name. You'll be asked before anything is saved.", color = tl.text, fontSize = 15.sp, lineHeight = 22.sp)
+                Text("Share a file or text, choose Quick Share and pick this name. You'll be asked before anything is saved.", color = tl.text, fontSize = 15.sp, lineHeight = 22.sp)
                 Note("Seeing this phone twice? Turn off visibility in the phone's Quick Share settings.")
             }
         }
@@ -544,11 +603,17 @@ private fun AskPage(t: ShareTransfer) {
     val ctx = LocalContext.current
     Steps(
         buttons = {
-            if (t.sending) {
+            val moving = t.step == ShareStep.MOVING
+            if (t.sending || moving) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = tl.secondary)
                     Spacer(Modifier.width(10.dp))
-                    Text(if (t.step == ShareStep.CONNECTING) "Connecting…" else "Waiting for an answer…", color = tl.secondary, fontSize = 16.sp)
+                    val status = when {
+                        moving -> if (t.sending) "Sending…" else "Receiving…"
+                        t.step == ShareStep.CONNECTING -> "Connecting…"
+                        else -> "Waiting for an answer…"
+                    }
+                    Text(status, color = tl.secondary, fontSize = 16.sp)
                 }
                 BigButton("Cancel", ButtonLook.PLAIN, onClick = QuickShareModel::cancel)
             } else {
@@ -559,9 +624,9 @@ private fun AskPage(t: ShareTransfer) {
     ) {
         Spacer(Modifier.height(14.dp))
         DeviceCircle(t.kind, 92.dp)
-        BigTitle(if (t.sending) "Sending to ${t.device}" else "${t.device} wants to send you ${fileCount(t.files.size)}")
+        BigTitle(if (t.sending) "Sending to ${t.device}" else "${t.device} wants to send you ${whatIsSent(t)}")
         Text(
-            "${fileNames(t.files.map { it.name })} · ${bytes(ctx, t.total)}", color = tl.secondary, fontSize = 16.sp, textAlign = TextAlign.Center,
+            t.text?.title ?: "${fileNames(t.files.map { it.name })} · ${bytes(ctx, t.total)}", color = tl.secondary, fontSize = 16.sp, textAlign = TextAlign.Center,
             maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp),
         )
         t.code?.let { code ->
@@ -633,7 +698,7 @@ private fun DonePage(t: ShareTransfer) {
         BigMark(Icons.Filled.Check, Good)
         BigTitle(if (t.sending) "Sent" else "Saved to Downloads")
         Text(
-            "${if (t.files.size == 1) "1 file" else "${t.files.size} files"} · ${bytes(ctx, t.total)} · ${if (t.sending) "To" else "From"} ${t.device}",
+            "${if (t.text != null) summary(t) else "${if (t.files.size == 1) "1 file" else "${t.files.size} files"} · ${bytes(ctx, t.total)}"} · ${if (t.sending) "To" else "From"} ${t.device}",
             color = tl.secondary, fontSize = 16.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp),
         )
         val names = if (t.sending) t.files.map { it.name } else t.saved.map { it.name }
@@ -645,6 +710,32 @@ private fun DonePage(t: ShareTransfer) {
     }
 }
 
+/** A received text or link: nothing is copied or opened before the person says so. */
+@Composable
+private fun TextPage(device: String, text: String) {
+    val ctx = LocalContext.current
+    val link = remember(text) { quickShareDescribe(text).link }
+    Steps(
+        buttons = {
+            if (link) {
+                BigButton("Open link", ButtonLook.MAIN) { openLink(ctx, Uri.parse(text.trim()).normalizeScheme().toString()) }
+            }
+            BigButton("Copy", if (link) ButtonLook.SOFT else ButtonLook.MAIN) { copyToClipboard(ctx, if (link) text.trim() else text) }
+            BigButton("Done", ButtonLook.PLAIN, onClick = QuickShareModel::dismissTransfer)
+        },
+    ) {
+        BigTitle("${if (link) "Link" else "Text"} from $device")
+        val color = tl.accent
+        val shown = remember(text, color) { linkify(text.trim().take(MAX_SHOWN), color) { openLink(ctx, it) }.text }
+        Card(Modifier.fillMaxWidth().padding(top = 22.dp)) {
+            SelectionContainer { Text(shown, color = tl.text, fontSize = 17.sp, lineHeight = 25.sp, modifier = Modifier.padding(18.dp)) }
+        }
+        if (text.trim().length > MAX_SHOWN) {
+            Note("Only the beginning is shown. Copy takes all of it.", Modifier.padding(top = 8.dp), center = true)
+        }
+    }
+}
+
 @Composable
 private fun FailedPage(t: ShareTransfer) {
     val ctx = LocalContext.current
@@ -652,7 +743,9 @@ private fun FailedPage(t: ShareTransfer) {
         buttons = {
             if (t.sending) BigButton("Try again", ButtonLook.MAIN, onClick = QuickShareModel::retry)
             if (t.sending && t.network) {
-                BigButton("Use this phone's Quick Share", ButtonLook.SOFT) { QuickShareFiles.sendBuiltIn(ctx, t.sources) }
+                BigButton("Use this phone's Quick Share", ButtonLook.SOFT) {
+                    if (t.content != null) QuickShareFiles.sendBuiltIn(ctx, t.content) else QuickShareFiles.sendBuiltIn(ctx, t.sources)
+                }
             }
             if (!t.sending) BigButton("Done", ButtonLook.MAIN, onClick = QuickShareModel::dismissTransfer)
         },
@@ -663,7 +756,7 @@ private fun FailedPage(t: ShareTransfer) {
         BigTitle(t.why.substringBefore(". ").removeSuffix("."))
         val more = listOfNotNull(
             t.why.substringAfter(". ", "").ifEmpty { null },
-            if (t.percent in 1..99) "It stopped at ${t.percent}%, so the files have to be sent again from the beginning." else null,
+            if (t.text == null && t.percent in 1..99) "It stopped at ${t.percent}%, so the files have to be sent again from the beginning." else null,
         )
         if (more.isNotEmpty()) {
             Text(more.last(), color = tl.text, fontSize = 16.sp, lineHeight = 23.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
@@ -692,7 +785,7 @@ fun QuickShareBanner(modifier: Modifier = Modifier, onShow: () -> Unit) {
             Icon(symbol(t.kind), null, tint = tl.text, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp))
             Text(
-                "${t.device} wants to send you ${fileCount(t.files.size)}", color = tl.text, fontSize = 14.sp,
+                "${t.device} wants to send you ${whatIsSent(t)}", color = tl.text, fontSize = 14.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))

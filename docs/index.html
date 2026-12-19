@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TerraLink · Off-grid encrypted messenger</title>
-<meta name="description" content="Off-grid encrypted messenger for Android, macOS and Windows: chat, voice calls and emergency broadcasts over a local Wi-Fi, Bluetooth and LoRa mesh, with no internet or servers.">
+<meta name="description" content="Off-grid encrypted messenger for Android, macOS and Windows: chat, voice calls, SOS and emergency broadcasts over a local Wi-Fi, Bluetooth and LoRa mesh, plus Quick Share for files, pictures and copied text, with no internet or servers.">
 <meta property="og:title" content="TerraLink: talk when the network is down">
-<meta property="og:description" content="Encrypted chat, voice calls, walkie-talkie and emergency broadcasts over a local Wi-Fi/Bluetooth mesh. No internet, no servers, no accounts.">
+<meta property="og:description" content="Encrypted chat, voice calls, walkie-talkie, SOS and emergency broadcasts over a local Wi-Fi/Bluetooth mesh, and Quick Share with nearby devices. No internet, no servers, no accounts.">
 <meta property="og:image" content="https://nullifye.github.io/terralink/assets/icon-512.png">
 <meta property="og:type" content="website">
 <meta name="theme-color" content="#008781">
@@ -337,10 +337,10 @@
           Wi-Fi, messages and calls travel over Bluetooth between phones and Macs, and switch back the moment Wi-Fi returns.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-share"/></svg></div>
         <h3>Quick Share</h3>
-        <p>Send and receive files with any nearby device that uses Google's Quick Share, even phones without
-          TerraLink, with no peer or contact needed. Nothing is saved until you accept and compare a 4-digit code.
-          Phones and Windows PCs can share without a shared Wi-Fi: they agree over Bluetooth, then move the files
-          over a temporary Wi-Fi network. Files up to 4 GB each.</p></div>
+        <p>Send files up to 4 GB each, pictures, copied text and links to any nearby device with Google's Quick
+          Share, even phones without TerraLink. Copy something, tap <b>Paste</b> and pick a device. Nothing arrives
+          until the other person compares a 4-digit code and accepts. A phone can share with another phone or
+          a Windows PC without a shared Wi-Fi: the two make their own for large files.</p></div>
       <div class="card"><div class="icon"><svg><use href="#i-shield"/></svg></div>
         <h3>Spam protection</h3>
         <p>Block a peer for yourself while still relaying their traffic for others. Trusted Peers Only mode turns
@@ -429,6 +429,9 @@
             size, but not what it says. You can stop holding mail for others in Settings.</li>
           <li><strong>Read receipts are your choice.</strong> Turn them off and nobody sees when you've read their
             messages.</li>
+          <li><strong>Copied text stays between the two devices.</strong> Quick Share reads your clipboard only when
+            you paste. Before the other person accepts, they see only how long a text is, or a link's website, and
+            its history never keeps the text.</li>
           <li><strong>Internet is optional.</strong> The only online request is the update check, which you can turn off.</li>
         </ul>
       </div>
@@ -450,6 +453,9 @@
           <li><strong>Quick Share on a Mac needs a shared Wi-Fi.</strong> Mac apps can't send the Bluetooth signal it
             uses, so both devices need the same Wi-Fi, or the Mac joins the phone's hotspot. A Windows PC asks before leaving its
             Wi-Fi for a temporary network, and goes back afterwards.</li>
+          <li><strong>Quick Share needs a tap on both sides.</strong> The other device must be set to receive and has
+            to accept each time, so it isn't a clipboard that syncs by itself. Text and links need TerraLink 1.1.0 or
+            later, or Google's Quick Share, on the other device.</li>
           <li><strong>Range depends on the radio.</strong> Each hop is limited by Wi-Fi, Bluetooth or LoRa
             coverage; every extra device that joins can relay and extend the mesh.</li>
         </ul>

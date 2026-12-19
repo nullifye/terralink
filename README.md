@@ -3,11 +3,13 @@
 Zero-internet peer-to-peer text and voice messaging, group chats, multi-hop mesh relay, a mailbox for people who are
 away, and full-duplex / push-to-talk voice (1:1 and group, up to 3 hops) over local
 wireless networks (shared Wi-Fi/LAN, mobile hotspot, Android Wi-Fi Direct group), with Bluetooth LE links when there
-is no Wi-Fi and Meshtastic LoRa radios for kilometre range. See [PRD.md](PRD.md).
+is no Wi-Fi and Meshtastic LoRa radios for kilometre range. People you trust can make each other's devices sound with
+[Ring and SOS](#ring-and-sos-from-110), and [Quick Share](#quick-share-from-100) sends files and whatever you copied to any
+nearby device, with or without TerraLink. See [PRD.md](PRD.md).
 
 ```
-core-rust/   Rust engine shared by both apps (UniFFI bindings + real-time C audio ABI)
-quickshare/  Quick Share file sharing, separate from the messenger (no TerraLink identity, peers or ports)
+core-rust/   Rust engine shared by all three apps (UniFFI bindings + real-time C audio ABI)
+quickshare/  Quick Share: files, text and links, separate from the messenger (no TerraLink identity, peers or ports)
 android/     Kotlin + Jetpack Compose app, AAudio C++ bridge, foreground service
 macos/       Swift + SwiftUI app (macOS 12+), AVAudioEngine, CoreBluetooth
 windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly, Svelte UI in Windows 11 style
@@ -374,32 +376,53 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
 
 ## Quick Share (from 1.0.0)
 
-A **Quick Share** button on the main screen sends and receives files with any nearby device that speaks Google's
-Quick Share: Android phones without TerraLink, PCs with Google's Quick Share app, and other TerraLink apps. It is
-separate from the messenger: it needs no TerraLink peer or contact, works with the radio stopped, and uses none of
-TerraLink's identity keys, trusted or blocked lists, message database or ports. Others see this device's name, which
-can be changed on the Quick Share screen. The screen has the same layout, wording and steps on Android, the Mac and
-Windows.
+A **Quick Share** button on the main screen sends files, pictures, copied text and links to any nearby device that speaks
+Google's Quick Share, and receives them: Android phones without TerraLink, PCs with Google's Quick Share app, and other
+TerraLink apps. It is separate from the messenger: it needs no TerraLink peer or contact, works with the radio stopped,
+and uses none of TerraLink's identity keys, trusted or blocked lists, message database or ports. Others see this
+device's name, which can be changed on the Quick Share screen. The screen has the same steps and wording on Android, the
+Mac and Windows.
 
+- **Send:** choose, drop, paste or share something, then pick a device, or let a phone scan the QR code. On a Mac the QR
+  code is the reliable way to reach a phone, because a phone only shows up after a Bluetooth signal that Mac apps can't
+  send.
 - **Receive** is off by default. Turning it on makes this device visible for 10 minutes (up to an hour with *Add 10
   minutes*), or until it is turned off. Anyone on the same Wi-Fi or within Bluetooth range can then see its name.
-- **Nothing is saved before you accept.** The Accept screen shows the device's name, the files, their total size and a
-  4-digit code to compare with the other screen. Files go to Downloads; names are cleaned, existing files are never
-  overwritten, and free space is checked first. Up to 1,000 files of up to 4 GB each. An interrupted transfer is deleted
-  and must be sent again.
-- **Send:** pick files, then pick a device, or let a phone scan the QR code. On a Mac the QR code is the reliable way to
-  reach a phone, because a phone only shows up after a Bluetooth signal that Mac apps can't send.
+- **Nothing arrives before you accept.** The Accept screen shows the device's name, what it wants to send and a 4-digit
+  code to compare with the other screen. Files go to Downloads; names are cleaned, existing files are never overwritten,
+  and free space is checked first. Up to 1,000 files of up to 4 GB each. An interrupted transfer is deleted and must be
+  sent again.
 - **Speed:** files move in 64 KB chunks with reading, encryption and sending overlapping. A short history (file, device
   name, result) is kept apart from chats and can be cleared.
 - **Encryption:** the UKEY2 key exchange and Quick Share's own encryption, as Google's apps use.
   `quickshare/` is MIT licensed and follows Google's Apache-2.0 sources; see
   [quickshare/NOTICE.md](quickshare/NOTICE.md).
 
+### Copy and paste (from 1.1.0)
+
+One **Paste** button takes whatever was copied. On the Mac and Windows, ⌘V and Ctrl+V on the Quick Share screen do the same.
+
+| Copied | Sent as | On the other device |
+|---|---|---|
+| Files of any type | The files, up to 4 GB each | In Downloads |
+| A picture or screenshot | On the Mac and Windows a PNG named *Copied picture* with the date and time; on Android the picture file as it was copied | In Downloads |
+| A link | Text, up to 100 KB | Shown with **Open link** and **Copy** |
+| Other text | Text, up to 100 KB | Shown with **Copy** |
+
+- **From other apps:** Android's share menu; on the Mac *Send with TerraLink Quick Share* (files) and *Send Text with
+  TerraLink Quick Share* in the Services menu, or drop it on the screen; on Windows, Explorer's *Send to* menu, or drop files.
+- **Edit** changes a text before it is sent. Text copied out of a document loses its formatting: to keep it, copy the file.
+- **Nothing is copied or opened by itself** on the receiving device. In another Quick Share app, that app decides.
+- **Copied text is often a password,** so before Accept the other person sees only its length, or a link's website. Recent
+  keeps the same, never the text, and it isn't written to the log or Downloads. Android keeps a received text in the
+  app's private storage until *Done*, because it may close the app before anyone has read it.
+- The clipboard is read only when you paste. A pasted picture is a temporary file until the app quits, so it can be sent again.
+
 ### Without a shared Wi-Fi (Android 10+ and Windows)
 
 1. The devices find each other and agree over Bluetooth LE: keys, the 4-digit code and Accept, before any Wi-Fi changes.
    Windows has no public API for BLE L2CAP channels, so a PC talks to phones over Bluetooth GATT instead.
-2. Files up to 128 KB in total stay on Bluetooth. Larger ones move to a temporary password-protected Wi-Fi network
+2. Text, links, and files up to 128 KB in total stay on Bluetooth. Larger ones move to a temporary password-protected Wi-Fi network
    that one of the devices makes, with the name and password sent over the encrypted Bluetooth connection. Up to 1 MB
    still goes over Bluetooth if no network is ready; anything larger stops with a clear message if none is ready within
    30 seconds, instead of crawling over Bluetooth.
@@ -430,7 +453,10 @@ the built-in visibility.
 - A phone using its built-in Quick Share must be visible to **Everyone**; *Contacts* and *Your devices* need a Google
   account.
 - Google can change its protocol at any time, which could break this until TerraLink is updated.
-- Not included: text and links (files only), resuming a transfer, iPhone and AirDrop.
+- Files and text can't go together in one sending, and folders can't be sent.
+- TerraLink 1.0.0 can receive files and pictures, but not text or links.
+- Many Android file managers can't copy a file for other apps: use their share menu instead.
+- Not included: a clipboard that syncs by itself, resuming a transfer, iPhone and AirDrop.
 
 ## Reaching 5 km
 

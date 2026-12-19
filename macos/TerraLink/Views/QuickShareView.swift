@@ -17,7 +17,12 @@ struct QuickShareView: View {
             .frame(maxWidth: .infinity)
         }
         .overlay { if dropping { DropHint().padding(10) } }
-        .onDrop(of: [.fileURL], isTargeted: $dropping, perform: drop)
+        .onDrop(of: sendable, isTargeted: $dropping) { items in
+            take(items, for: share)
+            return true
+        }
+        // ⌘V and Edit › Paste. During a transfer there is nothing to paste into.
+        .background(PasteCatcher(enabled: !share.busy, share: share))
         .alert("Quick Share", isPresented: Binding(get: { share.problem != nil }, set: { if !$0 { share.problem = nil } })) {
             Button("OK") { share.problem = nil }
         } message: {
@@ -31,14 +36,15 @@ struct QuickShareView: View {
             Group {
                 switch t.step {
                 case .connecting, .asking: AskPage(t: t)
-                case .moving: MovingPage(t: t)
-                case .done: DonePage(t: t)
+                // A text is there at once, so a page for that would only flash by.
+                case .moving: if t.text != nil { AskPage(t: t) } else { MovingPage(t: t) }
+                case .done: if !t.sending, let text = t.content { TextPage(device: t.device, text: text) } else { DonePage(t: t) }
                 case .failed(let why, let network): FailedPage(t: t, why: why, network: network)
                 }
             }
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity)
-        } else if !share.picked.isEmpty {
+        } else if share.ready {
             SendPage()
         } else {
             StartPage()
@@ -55,15 +61,15 @@ struct QuickShareView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.title.bold())
-                if share.transfer == nil && share.picked.isEmpty {
-                    Text("Works with any phone or computer that has Quick Share. Files never go over the internet.").note()
+                if share.transfer == nil && !share.ready {
+                    Text("Works with any phone or computer that has Quick Share. Nothing goes over the internet.").note()
                 }
             }
         }
     }
 
     private var title: String {
-        guard let t = share.transfer else { return share.picked.isEmpty ? "Quick Share" : "Send" }
+        guard let t = share.transfer else { return share.ready ? "Send" : "Quick Share" }
         if t.step == .moving { return t.sending ? "Sending" : "Receiving" }
         return t.sending ? "Send" : "Receive"
     }
@@ -74,24 +80,89 @@ struct QuickShareView: View {
             if t.active { return nil }
             return { share.dismissTransfer() }
         }
-        if share.picked.isEmpty { return nil }
+        if !share.ready { return nil }
         return { share.clearPicked() }
     }
+}
 
-    private func drop(_ items: [NSItemProvider]) -> Bool {
-        Task { @MainActor in
-            var urls: [URL] = []
-            for item in items {
-                if let url = await fileURL(item) { urls.append(url) }
-            }
-            share.add(urls)
+/// What can be pasted or dropped.
+private let sendable: [UTType] = [.fileURL, .url, .utf8PlainText, .image]
+
+/// Pasted or dropped: each item can come in several forms.
+private func take(_ items: [NSItemProvider], for share: QuickShareModel) {
+    Task { @MainActor in
+        var urls: [URL] = []
+        for item in items {
+            if let url = await load(URL.self, from: item) { urls.append(url) }
         }
-        return true
+        let files = urls.filter(\.isFileURL)
+        var text = urls.first?.absoluteString
+        var picture: Data?
+        if files.isEmpty {
+            for item in items {
+                if text == nil { text = await load(String.self, from: item) }
+                if picture == nil { picture = await loadPicture(item) }
+            }
+        }
+        share.take(files: files, text: text, picture: picture)
+    }
+}
+
+private func load<T: _ObjectiveCBridgeable>(_ type: T.Type, from item: NSItemProvider) async -> T?
+    where T._ObjectiveCType: NSItemProviderReading {
+    guard item.canLoadObject(ofClass: type) else { return nil }
+    return await withCheckedContinuation { done in
+        _ = item.loadObject(ofClass: type) { value, _ in done.resume(returning: value) }
+    }
+}
+
+private func loadPicture(_ item: NSItemProvider) async -> Data? {
+    let types = item.registeredTypeIdentifiers.filter { UTType($0)?.conforms(to: .image) == true }
+    guard let type = types.first(where: { $0 == UTType.png.identifier }) ?? types.first else { return nil }
+    return await withCheckedContinuation { done in
+        _ = item.loadDataRepresentation(forTypeIdentifier: type) { data, _ in done.resume(returning: data) }
+    }
+}
+
+/// Gets Paste when nothing else in the window wants it, such as a text field. It sits behind the
+/// window in the order AppKit asks, so it doesn't need, or take away, the keyboard focus.
+private struct PasteCatcher: NSViewRepresentable {
+    let enabled: Bool
+    let share: QuickShareModel
+
+    func makeNSView(context: Context) -> Catcher { Catcher() }
+
+    func updateNSView(_ view: Catcher, context: Context) {
+        view.last.enabled = enabled
+        view.last.share = share
     }
 
-    private func fileURL(_ item: NSItemProvider) async -> URL? {
-        await withCheckedContinuation { done in
-            _ = item.loadObject(ofClass: URL.self) { url, _ in done.resume(returning: url) }
+    final class Catcher: NSView {
+        let last = Last()
+
+        override func viewWillMove(toWindow new: NSWindow?) {
+            super.viewWillMove(toWindow: new)
+            if let window, window.nextResponder === last { window.nextResponder = last.nextResponder }
+            last.nextResponder = nil
+            if let new {
+                last.nextResponder = new.nextResponder
+                new.nextResponder = last
+            }
+        }
+    }
+
+    final class Last: NSResponder, NSMenuItemValidation {
+        var enabled = false
+        weak var share: QuickShareModel?
+
+        @objc func paste(_ sender: Any?) {
+            let from = NSPasteboard.general
+            let files = from.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+            share?.take(files: files, text: from.string(forType: .string), picture: from.data(forType: .png) ?? from.data(forType: .tiff))
+        }
+
+        func validateMenuItem(_ item: NSMenuItem) -> Bool {
+            item.action != #selector(paste(_:)) || enabled && NSPasteboard.general.availableType(from: [.fileURL, .string, .png, .tiff]) != nil
         }
     }
 }
@@ -143,10 +214,13 @@ private struct SendTile: View {
             Image(systemName: "arrow.up").font(.system(size: 34, weight: .semibold))
             Spacer(minLength: 12)
             Text("Send").font(.title2.bold())
-            Text("Drop files here")
-            Button("Choose Files…") { share.chooseFiles() }
-                .buttonStyle(Big(look: .onColor, small: true))
-                .padding(.top, 8)
+            Text("Drop files here, or paste what you copied")
+            HStack(spacing: 8) {
+                Button("Choose Files…") { share.chooseFiles() }.buttonStyle(Big(look: .onColor, small: true))
+                // The system's own button: macOS asks for permission when an app reads what was copied in another way.
+                PasteButton(supportedContentTypes: sendable) { take($0, for: share) }
+            }
+            .padding(.top, 8)
         }
         .foregroundColor(.white)
         .padding(20)
@@ -255,8 +329,10 @@ private struct RecentRow: View {
                 if let p = r.problem { Text(p).font(.callout).foregroundColor(.orange).lineLimit(2) }
             }
             Spacer(minLength: 8)
-            if r.sent, r.sources?.isEmpty == false {
+            if r.sent, r.sources?.isEmpty == false || r.text != nil {
                 button(r.problem == nil ? "Resend" : "Retry") { share.resend(r) }
+            } else if r.text != nil {
+                button("Show") { share.showText(r) }
             } else if r.saved.count == 1 {
                 button("Open") { share.openFile(r.saved[0]) }
             } else if !r.saved.isEmpty {
@@ -278,6 +354,15 @@ private struct SendPage: View {
     @EnvironmentObject private var share: QuickShareModel
 
     var body: some View {
+        if let text = share.pickedText { TextCard(text: text) } else { files }
+        HStack(alignment: .top, spacing: 16) {
+            devices
+            if let code = share.code { scan(code) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var files: some View {
         Card {
             Rows(items: share.picked) { f in
                 HStack(spacing: 12) {
@@ -301,11 +386,6 @@ private struct SendPage: View {
             }
             .padding(14)
         }
-        HStack(alignment: .top, spacing: 16) {
-            devices
-            if let code = share.code { scan(code) }
-        }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var devices: some View {
@@ -356,6 +436,43 @@ private struct SendPage: View {
     }
 }
 
+/// The text to send: how it starts, and all of it to change.
+private struct TextCard: View {
+    @EnvironmentObject private var share: QuickShareModel
+    let text: String
+    @State private var editing = false
+
+    var body: some View {
+        let about = quickShareDescribe(text: text)
+        Card {
+            HStack(spacing: 12) {
+                Image(systemName: about.link ? "link" : "text.alignleft")
+                    .font(.title3)
+                    .foregroundColor(.secondary)
+                    .frame(width: 40, height: 40)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(about.link ? about.title : "Text").fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Text(about.link ? "Link" : about.title).font(.callout).foregroundColor(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button(editing ? "Done" : "Edit") { editing.toggle() }.buttonStyle(.plain).foregroundColor(.accentColor)
+            }
+            .padding(14)
+            Divider()
+            if editing {
+                TextEditor(text: Binding(get: { text }, set: { share.editText($0) }))
+                    .font(.body)
+                    .frame(height: 150)
+                    .padding(10)
+                    .accessibilityLabel("Text to send")
+            } else {
+                Text(start(of: text.trimmingCharacters(in: .whitespacesAndNewlines), 1_000)).lineLimit(5).padding(14)
+            }
+        }
+    }
+}
+
 /// Always dark on white, with the empty border that scanners need.
 private struct QrCode: View {
     let squares: [[Bool]]
@@ -389,8 +506,8 @@ private struct AskPage: View {
     var body: some View {
         VStack(spacing: 0) {
             DeviceCircle(kind: t.kind, side: 84)
-            BigTitle(t.sending ? "Sending to \(t.device)" : "\(t.device) wants to send you \(fileCount(t.files.count))")
-            Text("\(fileNames(t.files.map(\.name))) · \(size(t.total))")
+            BigTitle(t.sending ? "Sending to \(t.device)" : "\(t.device) wants to send you \(whatIsSent(t))")
+            Text(t.text?.title ?? "\(fileNames(t.files.map(\.name))) · \(size(t.total))")
                 .foregroundColor(.secondary).multilineTextAlignment(.center).lineLimit(3).padding(.top, 6)
             if let code = t.code {
                 HStack(spacing: 10) {
@@ -407,10 +524,10 @@ private struct AskPage: View {
                 Text("Continue only if the other device shows the same code.").multilineTextAlignment(.center).padding(.top, 14)
             }
             Group {
-                if t.sending {
+                if t.sending || t.step == .moving {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(t.step == .connecting ? "Connecting…" : "Waiting for an answer…").foregroundColor(.secondary)
+                        Text(status).foregroundColor(.secondary)
                     }
                     Button("Cancel") { share.cancel() }.buttonStyle(Big(look: .plain)).padding(.top, 14)
                 } else {
@@ -421,6 +538,14 @@ private struct AskPage: View {
                 }
             }
             .padding(.top, 26)
+        }
+    }
+
+    private var status: String {
+        switch t.step {
+        case .moving: return t.sending ? "Sending…" : "Receiving…"
+        case .connecting: return "Connecting…"
+        default: return "Waiting for an answer…"
         }
     }
 }
@@ -465,7 +590,7 @@ private struct DonePage: View {
         VStack(spacing: 0) {
             BigMark(symbol: "checkmark", color: good)
             BigTitle(t.sending ? "Sent" : "Saved to Downloads")
-            Text("\(count(t.files.count)) · \(size(t.total)) · \(t.sending ? "To" : "From") \(t.device)")
+            Text("\(t.text == nil ? "\(count(t.files.count)) · \(size(t.total))" : summary(t)) · \(t.sending ? "To" : "From") \(t.device)")
                 .foregroundColor(.secondary).multilineTextAlignment(.center).padding(.top, 6)
             FileList(names: t.sending ? t.files.map(\.name) : t.saved.map(\.name)) { i in
                 if !t.sending, t.saved.indices.contains(i) {
@@ -484,6 +609,48 @@ private struct DonePage: View {
             }
             .padding(.top, 22)
         }
+    }
+}
+
+/// A received text or link: nothing is copied or opened before the person says so.
+private struct TextPage: View {
+    @EnvironmentObject private var share: QuickShareModel
+    let device: String
+    let text: String
+    @State private var copied = false
+    /// More would only make the page slow.
+    private let most = 20_000
+
+    var body: some View {
+        let link = quickShareDescribe(text: text).link
+        let whole = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = start(of: whole, most)
+        VStack(spacing: 0) {
+            BigTitle("\(link ? "Link" : "Text") from \(device)")
+            Card {
+                Text(MessageLinks.detect(shown).text).font(.title3).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).padding(18)
+            }
+            .padding(.top, 20)
+            if shown.count < whole.count {
+                Text("Only the beginning is shown. Copy takes all of it.").note().padding(.top, 8)
+            }
+            HStack(spacing: 10) {
+                Button(copied ? "Copied" : "Copy") {
+                    MessageLinks.copy(link ? whole : text)
+                    copied = true
+                }
+                .buttonStyle(Big(look: link ? .soft : .main))
+                if link { Button("Open link") { open(whole) }.buttonStyle(Big(look: .main)) }
+            }
+            .padding(.top, 22)
+            Button("Done") { share.dismissTransfer() }.buttonStyle(Big(look: .plain)).keyboardShortcut(.cancelAction).padding(.top, 10)
+        }
+    }
+
+    private func open(_ address: String) {
+        if let url = URL(string: address), NSWorkspace.shared.open(url) { return }
+        share.problem = "This address can't be opened. Copy it instead."
     }
 }
 
@@ -530,7 +697,7 @@ private struct FailedPage: View {
 
     private var more: String? {
         let percent = Int(t.part * 100)
-        if 1..<100 ~= percent { return "It stopped at \(percent)%, so the files have to be sent again from the beginning." }
+        if t.text == nil, 1..<100 ~= percent { return "It stopped at \(percent)%, so the files have to be sent again from the beginning." }
         return why.range(of: ". ").map { String(why[$0.upperBound...]) }
     }
 }
@@ -545,7 +712,7 @@ struct QuickShareBanner: View {
         if !share.open, let t = share.request {
             HStack(spacing: 10) {
                 Image(systemName: t.kind.symbol)
-                Text("\(t.device) wants to send you \(fileCount(t.files.count))").lineLimit(1)
+                Text("\(t.device) wants to send you \(whatIsSent(t))").lineLimit(1)
                 Button("Show") { share.open = true }.buttonStyle(.borderedProminent)
             }
             .padding(10)
@@ -713,3 +880,5 @@ private func count(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
 private func size(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
 }
+
+private func start(of text: String, _ most: Int) -> String { String(text.prefix(most)) }

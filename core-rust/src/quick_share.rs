@@ -4,7 +4,7 @@
 
 use quickshare::{
     ByBluetooth, DeviceType, Error, Event, Events, Folder, Gatt, Hub, Link, Nearby, NearbyBluetooth, Network, Os,
-    OutFile, Sink, Storage, WifiNetwork,
+    OutFile, Sink, Storage, TextInfo, WifiNetwork,
 };
 use std::{
     fs::File,
@@ -55,6 +55,20 @@ pub struct QuickShareFile {
     pub size: u64,
 }
 
+/// What may be said of a text before it is accepted. See `TextInfo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickShareText {
+    pub link: bool,
+    pub title: String,
+    pub size: u64,
+}
+
+impl From<TextInfo> for QuickShareText {
+    fn from(t: TextInfo) -> Self {
+        Self { link: t.link, title: t.title, size: t.size }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QuickShareDevice {
     pub id: String,
@@ -72,11 +86,19 @@ pub struct QuickShareAnnouncement {
 
 #[derive(Clone, Debug)]
 pub enum QuickShareEvent {
-    Request { device: String, kind: QuickShareKind, code: String, files: Vec<QuickShareFile>, total: u64 },
+    Request {
+        device: String,
+        kind: QuickShareKind,
+        code: String,
+        files: Vec<QuickShareFile>,
+        text: Option<QuickShareText>,
+        total: u64,
+    },
     Code { code: String },
     Accepted,
     Progress { done: u64, total: u64, bytes_per_sec: u64 },
     FileSaved { name: String, place: String },
+    Text { text: String },
     Finished,
     Failed { why: String, network: bool },
 }
@@ -342,11 +364,12 @@ impl Events for Forward {
         self.0.on_event(
             id,
             match event {
-                Event::Request { device, kind, code, files, total, .. } => QuickShareEvent::Request {
+                Event::Request { device, kind, code, files, text, total, .. } => QuickShareEvent::Request {
                     device: device.filter(|d| !d.is_empty()).unwrap_or_else(|| "Unnamed device".into()),
                     kind: kind.into(),
                     code,
                     files: files.into_iter().map(|f| QuickShareFile { name: f.name, size: f.size }).collect(),
+                    text: text.map(Into::into),
                     total,
                 },
                 Event::Code(code) => QuickShareEvent::Code { code },
@@ -355,6 +378,7 @@ impl Events for Forward {
                     QuickShareEvent::Progress { done, total, bytes_per_sec }
                 }
                 Event::FileSaved { name, place } => QuickShareEvent::FileSaved { name, place },
+                Event::Text(text) => QuickShareEvent::Text { text },
                 Event::Finished => QuickShareEvent::Finished,
                 Event::Failed(e) => QuickShareEvent::Failed { network: e.is_network(), why: e.explain(quickshare::is_sending(id)).into() },
             },
@@ -461,7 +485,8 @@ impl QuickShare {
         paths: Vec<String>,
         scanned: bool,
     ) -> Result<u64, QuickShareError> {
-        let files = paths.iter().map(|p| OutFile::open(p.as_ref())).collect::<Result<_, _>>().map_err(failed(true))?;
+        let files: Vec<_> =
+            paths.iter().map(|p| OutFile::open(p.as_ref())).collect::<Result<_, _>>().map_err(failed(true))?;
         self.hub.send(&name, to, None, files, scanned).map_err(failed(true))
     }
 
@@ -476,7 +501,7 @@ impl QuickShare {
     ) -> Result<u64, QuickShareError> {
         // All of them first, so that none stays open when one is bad.
         let open: Vec<_> = files.into_iter().map(|f| (owned(f.fd), f.name, f.size)).collect();
-        let files = open
+        let files: Vec<_> = open
             .into_iter()
             .map(|(file, name, size)| {
                 let data: Box<dyn io::Read + Send> = Box::new(file.ok_or(Error::File)?);
@@ -484,24 +509,45 @@ impl QuickShare {
             })
             .collect::<Result<_, _>>()
             .map_err(failed(true))?;
-        let bluetooth = bluetooth.map(|b| {
-            let b: Arc<dyn QuickShareBluetooth> = Arc::from(b);
-            let network = Arc::new(AppNetwork(b.clone()));
-            let open = move || {
-                if !b.by_gatt() {
-                    return channel(b.open_channel());
-                }
-                let inbox = Arc::new(QuickShareInbox::new());
-                match b.open_gatt(inbox.clone()) {
-                    0 => None,
-                    max => gatt(&inbox, max, b, true),
-                }
-            };
-            let by: ByBluetooth = (Box::new(open), network);
-            by
-        });
-        self.hub.send(&name, to, bluetooth, files, scanned).map_err(failed(true))
+        self.hub.send(&name, to, bluetooth.map(by_bluetooth), files, scanned).map_err(failed(true))
     }
+
+    /// Copied text or a link.
+    pub fn send_text(
+        &self,
+        name: String,
+        to: Vec<String>,
+        bluetooth: Option<Box<dyn QuickShareBluetooth>>,
+        text: String,
+        scanned: bool,
+    ) -> Result<u64, QuickShareError> {
+        self.hub.send(&name, to, bluetooth.map(by_bluetooth), text, scanned).map_err(failed(true))
+    }
+}
+
+/// The way to a device through the app's Bluetooth.
+fn by_bluetooth(b: Box<dyn QuickShareBluetooth>) -> ByBluetooth {
+    let b: Arc<dyn QuickShareBluetooth> = Arc::from(b);
+    let network = Arc::new(AppNetwork(b.clone()));
+    let open = move || {
+        if !b.by_gatt() {
+            return channel(b.open_channel());
+        }
+        let inbox = Arc::new(QuickShareInbox::new());
+        match b.open_gatt(inbox.clone()) {
+            0 => None,
+            max => gatt(&inbox, max, b, true),
+        }
+    };
+    (Box::new(open), network)
+}
+
+pub fn quick_share_describe(text: String) -> QuickShareText {
+    TextInfo::of(&text).into()
+}
+
+pub fn quick_share_max_text() -> u32 {
+    u32::try_from(quickshare::MAX_TEXT_BYTES).unwrap_or(u32::MAX)
 }
 
 pub fn quick_share_service_type() -> String {

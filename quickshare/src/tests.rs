@@ -79,6 +79,12 @@ fn out(name: &str, data: Vec<u8>) -> OutFile {
     OutFile { name: name.into(), mime: mime_of(name).into(), size: data.len() as u64, data: Box::new(io::Cursor::new(data)) }
 }
 
+impl From<OutFile> for Content {
+    fn from(file: OutFile) -> Self {
+        Self::Files(vec![file])
+    }
+}
+
 fn receiver(dir: &TempDir) -> (Receiver, SocketAddr, mpsc::Receiver<Event>) {
     receiver_with(Arc::new(Folder::new(&dir.0)))
 }
@@ -90,7 +96,7 @@ fn receiver_with(storage: Arc<dyn Storage>) -> (Receiver, SocketAddr, mpsc::Rece
     (r, addr, rx)
 }
 
-fn send_to(addr: SocketAddr, files: Vec<OutFile>) -> (Sending, mpsc::Receiver<Event>) {
+fn send_to(addr: SocketAddr, files: impl Into<Content>) -> (Sending, mpsc::Receiver<Event>) {
     let (ev, rx) = chan();
     (send(1, move || vec![addr], profile("Sender"), files, None, ev).unwrap(), rx)
 }
@@ -235,7 +241,7 @@ fn sends_and_receives() {
     let big: Vec<u8> = (0..5_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
     let (_s, tx) = send_to(addr, vec![out("a.txt", b"hello".to_vec()), out("empty.bin", vec![]), out("big.bin", big.clone())]);
 
-    let Event::Request { device, kind, code, files, total, moves } = until(&rx, is_request) else { panic!() };
+    let Event::Request { device, kind, code, files, text: None, total, moves } = until(&rx, is_request) else { panic!() };
     assert!(!moves, "they share a network");
     assert_eq!((device.as_deref(), kind, total), (Some("Sender"), DeviceType::Laptop, 5_000_005));
     assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a.txt", "empty.bin", "big.bin"]);
@@ -576,6 +582,16 @@ impl Rogue {
         self.frame(&chunk(random_id().unwrap(), PAYLOAD_BYTES, b.len() as i64, 0, 1, Some(b.into())));
     }
 
+    fn offer(&mut self, texts: Vec<TextMetadata>) {
+        self.share(&ShareFrame::with(share::INTRODUCTION, |v| {
+            v.introduction = Some(Introduction { texts, ..Default::default() });
+        }));
+    }
+
+    fn text(id: i64, size: i64) -> TextMetadata {
+        TextMetadata { title: Some("Hi \u{202E}there\n".into()), payload_id: Some(id), size: Some(size), ..Default::default() }
+    }
+
     fn introduce(&mut self, files: Vec<FileMetadata>) {
         self.share(&ShareFrame::with(share::INTRODUCTION, |v| {
             v.introduction = Some(Introduction { files, ..Default::default() });
@@ -645,15 +661,148 @@ fn rogue_file_offers() {
 }
 
 #[test]
-fn text_is_refused() {
+fn wifi_passwords_apps_and_mixtures_are_refused() {
     let dir = TempDir::new();
     let (_r, addr, rx) = receiver(&dir);
-    let mut x = Rogue::connect(addr);
-    x.share(&ShareFrame::with(share::INTRODUCTION, |v| {
-        v.introduction = Some(Introduction { texts: vec![OtherMetadata {}], ..Default::default() });
-    }));
-    x.closed();
+    for offer in [
+        Introduction { wifi: vec![OtherMetadata {}], ..Default::default() },
+        Introduction { apps: vec![OtherMetadata {}], ..Default::default() },
+        Introduction { texts: vec![Rogue::text(1, 1)], files: vec![Rogue::file(2, "a", 1)], ..Default::default() },
+        Introduction { texts: (1..=11).map(|i| Rogue::text(i, 1)).collect(), ..Default::default() },
+    ] {
+        let mut x = Rogue::connect(addr);
+        x.share(&ShareFrame::with(share::INTRODUCTION, |v| v.introduction = Some(offer)));
+        x.closed();
+    }
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn text_info_tells_links_from_text_and_gives_nothing_away() {
+    let of = |t: &str| {
+        let i = TextInfo::of(t);
+        (i.link, i.title)
+    };
+    for (text, site) in [
+        ("https://github.com/nullifye/terralink", "github.com"),
+        (" HTTP://Example.com:8080?q=secret \n", "example.com"),
+        ("https://google.com@evil.example/login", "evil.example"),
+        ("https://evil.example\\@google.com", "evil.example"),
+        ("http://192.168.0.7/x", "192.168.0.7"),
+    ] {
+        assert_eq!(of(text), (true, site.into()), "{text}");
+    }
+    for text in [
+        "hunter2", "see https://example.com", "https://", "https:///x", "javascript://x/%0aalert(1)", "file:///etc/passwd",
+        "https://example.com\nhttps://example.org", "https://exa\u{202E}mple.com", "example.com",
+    ] {
+        let (link, title) = of(text);
+        assert!(!link && title == format!("{} characters", text.chars().count()), "{text}: {title}");
+    }
+    // As phones announce it: cut, with the mark for that.
+    assert_eq!(crate::text::link_title("https://www.example.com/share/1…"), "www.example.com");
+    assert_eq!(crate::text::link_title("A page"), "A page");
+    assert_eq!(of("é"), (false, "1 character".into()));
+    assert_eq!(TextInfo::of("é").size, 2);
+}
+
+#[test]
+fn text_arrives_exactly_and_is_not_saved() {
+    let dir = TempDir::new();
+    let (r, addr, rx) = receiver(&dir);
+    let long = "Apa khabar? السلام عليكم 👩‍👩‍👧\r\n\t".repeat(1700);
+    assert!(long.len() > 64 * 1024 && long.len() <= MAX_TEXT_BYTES);
+    for (i, text) in ["hunter2", "https://example.com/a?b=c", "\u{feff} tab\tand\0nul ", &long].into_iter().enumerate() {
+        let (_s, tx) = send_to(addr, text.to_string());
+        let asked = until(&rx, is_request);
+        assert!(!format!("{asked:?}").contains(text), "the question gives the text away");
+        let Event::Request { files, text: Some(info), total, code, .. } = asked else { panic!() };
+        assert_eq!((files.len(), total, &info), (0, text.len() as u64, &TextInfo::of(text)));
+        assert_eq!(until(&tx, |e| matches!(e, Event::Code(_))), Event::Code(code));
+        r.answer(i as u64 + 1, true);
+        assert_eq!(until(&rx, |e| matches!(e, Event::Text(_))), Event::Text(text.into()));
+        assert_eq!((ended(&rx), ended(&tx)), (Event::Finished, Event::Finished));
+    }
+    assert!(dir.names().is_empty());
+}
+
+#[test]
+fn declined_or_cancelled_text_is_not_shown() {
+    let dir = TempDir::new();
+    let (r, addr, rx) = receiver(&dir);
+    let (_s, tx) = send_to(addr, "secret".to_string());
+    until(&rx, is_request);
+    r.answer(1, false);
+    // Nothing but the end may follow.
+    assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), Event::Failed(Error::Declined));
+    assert_eq!(ended(&tx), Event::Failed(Error::Declined));
+    let (s, tx) = send_to(addr, "secret".to_string());
+    until(&rx, is_request);
+    s.cancel();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), Event::Failed(Error::PeerCancelled));
+    assert_eq!(ended(&tx), Event::Failed(Error::Cancelled));
+}
+
+#[test]
+fn text_limits() {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+    let try_it = |t: String| send(1, move || vec![addr], profile("x"), t, None, chan().0).err();
+    assert_eq!(try_it("a".repeat(MAX_TEXT_BYTES + 1)), Some(Error::TextTooLong));
+    assert_eq!(try_it(String::new()), Some(Error::File));
+    assert!(!moves_to_wifi(MAX_TEXT_BYTES as u64));
+}
+
+#[test]
+fn rogue_text_offers() {
+    let dir = TempDir::new();
+    let (r, addr, rx) = receiver(&dir);
+    // Refused without bothering anyone.
+    for texts in [
+        vec![TextMetadata::default()],
+        vec![Rogue::text(1, 0)],
+        vec![Rogue::text(1, -1)],
+        vec![Rogue::text(1, 1), Rogue::text(1, 1)],
+        vec![Rogue::text(1, 600_000), Rogue::text(2, 600_000)],
+    ] {
+        let mut x = Rogue::connect(addr);
+        x.offer(texts);
+        x.closed();
+    }
+    assert!(rx.try_recv().is_err(), "no question was asked");
+    // Text before a yes.
+    let mut x = Rogue::connect(addr);
+    x.offer(vec![Rogue::text(1, 3)]);
+    let Event::Request { text: Some(info), .. } = until(&rx, is_request) else { panic!() };
+    assert_eq!(info, TextInfo { link: false, title: "Hi there".into(), size: 3 });
+    x.frame(&chunk(1, PAYLOAD_BYTES, 3, 0, 1, Some(vec![b'a'; 3].into())));
+    assert!(matches!(ended(&rx), Event::Failed(Error::Protocol(_))));
+
+    // After a yes: more than announced, at the wrong place, too little, or another text.
+    let mut id = 6;
+    for (text, offset, flags, body) in [(1, 0, 0, vec![b'a'; 4]), (1, 1, 0, vec![b'a']), (1, 0, 1, vec![b'a']), (2, 0, 1, vec![b'a'])] {
+        id += 1;
+        let mut x = Rogue::connect(addr);
+        x.offer(vec![Rogue::text(1, 3)]);
+        until(&rx, is_request);
+        r.answer(id, true);
+        until(&rx, |e| *e == Event::Accepted);
+        x.frame(&chunk(text, PAYLOAD_BYTES, 3, offset, flags, Some(body.into())));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), Event::Failed(Error::Protocol(_))));
+    }
+
+    // Two at once, the last one first, and one of them isn't proper text.
+    let mut x = Rogue::connect(addr);
+    x.offer(vec![Rogue::text(1, 2), Rogue::text(2, 1)]);
+    let Event::Request { text: Some(info), .. } = until(&rx, is_request) else { panic!() };
+    assert_eq!((info.title.as_str(), info.size), ("2 texts", 3));
+    r.answer(id + 1, true);
+    until(&rx, |e| *e == Event::Accepted);
+    x.frame(&chunk(2, PAYLOAD_BYTES, 1, 0, 1, Some(vec![0xff].into())));
+    x.frame(&chunk(1, PAYLOAD_BYTES, 2, 0, 0, Some(b"ok".to_vec().into())));
+    x.frame(&chunk(1, PAYLOAD_BYTES, 2, 2, 1, None));
+    assert_eq!(until(&rx, |e| matches!(e, Event::Text(_))), Event::Text("ok\n\u{fffd}".into()));
+    assert_eq!(ended(&rx), Event::Finished);
+    assert!(dir.names().is_empty());
 }
 
 /// A small repeatable random generator.
@@ -934,16 +1083,16 @@ mod bluetooth {
     }
 
     /// Sends one file from a device that is only connected by Bluetooth, up to the yes.
-    fn send_one(air: Air, file: OutFile) -> Sent {
+    fn send_one(air: Air, file: impl Into<Content>) -> Sent {
         send_through(pair(), air, file)
     }
 
-    fn send_through(links: (Link, Link), air: Air, file: OutFile) -> Sent {
+    fn send_through(links: (Link, Link), air: Air, file: impl Into<Content>) -> Sent {
         let air = Arc::new(air);
         send_between(links, air.clone(), air, file)
     }
 
-    fn send_between((here, there): (Link, Link), from: Arc<Air>, air: Arc<Air>, file: OutFile) -> Sent {
+    fn send_between((here, there): (Link, Link), from: Arc<Air>, air: Arc<Air>, file: impl Into<Content>) -> Sent {
         let dir = TempDir::new();
         let (r, _, rx) = receiver(&dir);
         r.bluetooth_advert(77).unwrap();
@@ -951,7 +1100,7 @@ mod bluetooth {
         let (ev, tx) = chan();
         let net = from.clone();
         let open = move || ble::connect(here, net);
-        crate::send::send_over(1, open, profile("Sender"), vec![file], None, ev).unwrap();
+        crate::send::send_over(1, open, profile("Sender"), file, None, ev).unwrap();
         let Event::Request { total, moves, .. } = until(&rx, is_request) else { panic!() };
         assert_eq!(moves, total > SMALL);
         r.answer(1, true);
@@ -995,6 +1144,17 @@ mod bluetooth {
         let (here, there) = gatt_ends(a, b);
         let there = thread::spawn(move || Link::gatt(there, false).unwrap());
         (Link::gatt(here, true).unwrap(), there.join().unwrap())
+    }
+
+    #[test]
+    fn text_stays_on_bluetooth() {
+        for links in [pair(), gatt_pair(100, 20)] {
+            let text = "kopi ☕ ".repeat(2_000);
+            let s = send_through(links, Air::default(), text.clone());
+            assert_eq!(until(&s.rx, |e| matches!(e, Event::Text(_))), Event::Text(text));
+            assert_eq!((ended(&s.rx), ended(&s.tx)), (Event::Finished, Event::Finished));
+            assert!(s.air.joined.lock().unwrap().is_empty() && s.dir.names().is_empty());
+        }
     }
 
     #[test]
