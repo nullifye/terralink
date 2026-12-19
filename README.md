@@ -398,6 +398,9 @@ Mac and Windows.
   code to compare with the other screen. Files go to Downloads; names are cleaned, existing files are never overwritten,
   and free space is checked first. Up to 1,000 files of up to 4 GB each. An interrupted transfer is deleted and must be
   sent again.
+- **Retry:** when sending fails, *Try again* sends the same items to the same device, or goes back to the device list if it
+  is no longer visible. Later, *Retry* in Recent selects them again so you can choose a device. Both start from the
+  beginning. A text can be retried only until the app closes, because it is never saved.
 - **Speed:** files move in 64 KB chunks with reading, encryption and sending overlapping. A short history (file, device
   name, result) is kept apart from chats and can be cleared.
 - **Encryption:** the UKEY2 key exchange and Quick Share's own encryption, as Google's apps use.
