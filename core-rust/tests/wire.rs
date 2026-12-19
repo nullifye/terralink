@@ -115,7 +115,8 @@ impl Links {
 
 #[test]
 fn a_neighbours_claims_have_limits() {
-    let dir = std::env::temp_dir().join(format!("tl-wire-{}-{:?}", std::process::id(), std::time::SystemTime::now()));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("tl-wire-{}-{nanos:x}", std::process::id()));
     let node = Node::start(
         NodeConfig {
             display_name: "Middle".into(),
