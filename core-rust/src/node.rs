@@ -55,7 +55,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     runtime::{Builder, Handle},
     sync::{broadcast, mpsc, oneshot, watch, Notify},
-    time::{interval, sleep, timeout, timeout_at, MissedTickBehavior},
+    time::{interval, sleep, sleep_until, timeout, timeout_at, MissedTickBehavior},
 };
 use uuid::Uuid;
 
@@ -5562,11 +5562,21 @@ async fn alerts_loop(inner: Arc<Inner>) {
 
 async fn maintenance_loop(inner: Arc<Inner>) {
     let mut interval_rx = inner.interval_watch();
+    let mut next = tokio::time::Instant::now() + inner.beacon_interval();
     loop {
         tokio::select! {
-            _ = sleep(inner.beacon_interval()) => inner.tick(),
+            // At a set time: counting anew after every kick, a busy device never got here.
+            _ = sleep_until(next) => {
+                inner.tick();
+                next = tokio::time::Instant::now() + inner.beacon_interval();
+            }
             _ = inner.outbox_kick.notified() => inner.run_outbox(),
-            r = interval_rx.changed() => { if r.is_err() { return; } }
+            r = interval_rx.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                next = next.min(tokio::time::Instant::now() + inner.beacon_interval());
+            }
         }
     }
 }
@@ -6194,6 +6204,29 @@ mod tests {
         assert_eq!(a.traffic().0, 1, "with nobody else to back it up, A sends it to B");
         a.inner.handle_envelope(Envelope { ttl: 5, ..late }, Some(r.peer_id().into()));
         assert_eq!(a.traffic().0, 1, "B has the direct one from R");
+    }
+
+    /// Devices coming and going, and messages, wake the loop that also tells neighbours "I'm here". A
+    /// Bluetooth neighbour that doesn't hear it gives the link up.
+    #[test]
+    fn a_busy_device_still_greets_its_neighbours() {
+        let (a, b) = (node("BusyA"), node("BusyB"));
+        a.set_beacon_interval(2);
+        b.register_external_peer("127.0.0.1", a.port()).unwrap();
+        until("they meet", || a.list_peers().iter().any(|p| p.peer_id == b.peer_id()));
+        let greeted = || a.inner.links.traffic.announce_bytes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        let (before, mut times) = (greeted(), 0);
+        let mut last = before;
+        for _ in 0..35 {
+            a.inner.outbox_kick.notify_one();
+            std::thread::sleep(Duration::from_millis(200));
+            if greeted() != last {
+                last = greeted();
+                times += 1;
+            }
+        }
+        assert!((2..=4).contains(&times), "{times} times in 7 s");
     }
 
     #[test]
