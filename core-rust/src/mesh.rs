@@ -953,6 +953,8 @@ fn ip_fresh_within(e: &PeerEntry, now: Instant, window: Duration) -> bool {
 /// A Bluetooth link stays until IP has reached its neighbour for this long without a gap. Quick
 /// Share's own Wi-Fi can last seconds, and a new Bluetooth link takes a minute or more.
 const KEEP_BLE: Duration = Duration::from_secs(120);
+/// A neighbour heard over IP this recently is still there, such as during a call.
+const IP_JUST_HEARD: Duration = Duration::from_secs(2);
 
 /// A whole list goes out at least this often, even when every update arrived.
 const FULL_LIST_EVERY: u32 = 12;
@@ -1527,17 +1529,17 @@ impl RoutingTable {
                             changed |= close_ble.is_some();
                         }
                     }
-                    // IP works: Bluetooth isn't needed.
-                    DirectLink::Ble(b) if fresh(e) => {
-                        if e.ble != Some(b) {
-                            close_ble = Some(b);
-                        }
-                    }
                     DirectLink::Ble(b) => {
                         if e.ble != Some(b) {
                             // A replaced link is closed by the caller, which chose between them.
                             e.ble = Some(b);
                             changed = true;
+                            // A device opens a link when IP doesn't reach the other one. If we still
+                            // count on IP, its Wi-Fi has just gone, and it knows first. If IP does
+                            // work, the next traffic says so, and the link closes after KEEP_BLE.
+                            if e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) >= IP_JUST_HEARD) {
+                                e.ip_seen = None;
+                            }
                         }
                     }
                     DirectLink::Lora { radio, node } => {
@@ -2245,10 +2247,41 @@ mod tests {
         assert_eq!(t.ble_link(&b), Some(3));
         assert_eq!(ip(&mut t, 120).close_ble, Some(3));
         let now = now + Duration::from_secs(120);
-        // While IP works, a new Bluetooth link is refused.
-        assert!(!t.ble_wanted(&b[..8]));
-        assert_eq!(ble(&mut t, &b, 4, now).close_ble, Some(4));
-        assert_eq!(t.ble_link(&b), None);
+        assert!(!t.ble_wanted(&b[..8]), "not while IP works");
+        // The neighbour may open one all the same. IP was heard a moment ago, so it stays in use.
+        assert_eq!(ble(&mut t, &b, 4, now).close_ble, None);
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+    }
+
+    /// Its Wi-Fi went off. It knows at once; here that took until IP had been quiet for a minute,
+    /// and its links were refused for as long.
+    #[test]
+    fn a_neighbour_that_lost_its_wifi_is_reached_over_its_new_link() {
+        let (a, b) = (pid('a'), pid('b'));
+        let start = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        t.set_ip_window(Duration::from_secs(600));
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let ip = |t: &mut RoutingTable, secs: u64| {
+            t.upsert_link(&b, "N", &DeviceMeta::default(), &PeerStatus::default(), DirectLink::Ip(addr(2)), at(secs))
+        };
+        for secs in (0..=200).step_by(5) {
+            ip(&mut t, secs);
+        }
+        let u = ble(&mut t, &b, 3, at(203));
+        assert_eq!(u.close_ble, None);
+        assert_eq!(u.info.unwrap().link_kind, LinkKind::Bluetooth);
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Ble(3)));
+        // It was wrong: IP works. The link still goes only after that has lasted, and what arrives
+        // on it meanwhile changes nothing.
+        assert_eq!(ip(&mut t, 205).close_ble, None);
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        ble(&mut t, &b, 3, at(210));
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        for secs in (210..325).step_by(5) {
+            assert_eq!(ip(&mut t, secs).close_ble, None, "{secs} s");
+        }
+        assert_eq!(ip(&mut t, 325).close_ble, Some(3));
     }
 
     /// Quick Share between two devices without a network: its own Wi-Fi is there for a moment.

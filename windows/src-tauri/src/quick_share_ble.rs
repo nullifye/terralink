@@ -316,6 +316,8 @@ type Open = Arc<Mutex<HashMap<String, Sender<Vec<u8>>>>>;
 pub struct Host {
     provider: GattServiceProvider,
     params: GattServiceProviderAdvertisingParameters,
+    /// Windows still says "started" after it was told to stop.
+    hidden: AtomicBool,
     open: Open,
     _characteristics: Vec<GattLocalCharacteristic>,
 }
@@ -438,7 +440,7 @@ impl Host {
                 _ => thread::sleep(Duration::from_millis(50)),
             }
         }
-        Ok(Ok(Self { provider, params, open, _characteristics: vec![full, from, to] }))
+        Ok(Ok(Self { provider, params, hidden: AtomicBool::new(false), open, _characteristics: vec![full, from, to] }))
     }
 }
 
@@ -448,11 +450,13 @@ impl Host {
         if self.on_air() {
             return Ok(());
         }
+        self.hidden.store(false, Ordering::SeqCst);
         self.provider.StartAdvertisingWithParameters(&self.params)
     }
 
     pub fn on_air(&self) -> bool {
-        self.provider.AdvertisementStatus() == Ok(GattServiceProviderAdvertisementStatus::Started)
+        !self.hidden.load(Ordering::SeqCst)
+            && self.provider.AdvertisementStatus() == Ok(GattServiceProviderAdvertisementStatus::Started)
     }
 
     /// A device is connected and says something.
@@ -462,6 +466,7 @@ impl Host {
 
     /// Nobody new can connect, but open connections go on.
     pub fn hide(&self) {
+        self.hidden.store(true, Ordering::SeqCst);
         let _ = self.provider.StopAdvertising();
     }
 }
