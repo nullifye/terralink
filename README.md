@@ -376,7 +376,11 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
   session encrypts everything). Each device advertises its channel number (PSM) in the BLE beacon, which grew from 11
   to 13 bytes. Builds before 0.4.6 ignore the extra bytes, so they still exchange addresses but can't form links.
 - **Platforms:** Android 10 or later and macOS 12 or later. Android 8 and 9 stay Wi-Fi only. Windows has no public
-  API for BLE L2CAP channels, so a PC only uses Bluetooth to find devices and reaches them over the network.
+  API for BLE L2CAP channels, so phones and Macs connect to a PC through Bluetooth GATT instead (from 1.2.1 on both
+  devices). Two PCs can't link to each other, but a phone or Mac between them passes messages on. A PC whose Bluetooth
+  can't announce itself only finds devices this way and reaches them over the network.
+- **While a PC receives with Quick Share,** it may take turns announcing itself for Quick Share (10 s) and for TerraLink
+  (6 s), because not every adapter can do both at once. Devices then take a little longer to find it.
 - The platform only moves bytes. Framing, identification, spam limits, encryption, routing and the outbox are the same
   Rust code as over TCP.
 

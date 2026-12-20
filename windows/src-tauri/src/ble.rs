@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(p, [1, 0, 0, 0, 0, 0, 0, 0xa3, 0xf9, 0xc2, 0xe1, 0, 0, 1]);
         let a = decode(&p).unwrap();
         assert!(a.links && a.ip.is_none() && a.psm == 0);
-        // Before 1.3.0 nobody reads the last byte: without an address, there is nothing for them.
+        // Before 1.2.1 nobody reads the last byte: without an address, there is nothing for them.
         assert_eq!(decode(&p[..13]), None);
         let both = decode(&encode(Some("10.0.0.7"), 45001, "a3f9c2e1", true).unwrap()).unwrap();
         assert!(both.links && both.ip.as_deref() == Some("10.0.0.7"));

@@ -7,7 +7,7 @@ private let log = Logger(subsystem: "my.rfhn.app.terralink", category: "ble")
 /// Cross-platform BLE beacon: out-of-band IP/port exchange plus the channel for Bluetooth links.
 ///
 /// Payload (13 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2], and on
-/// PCs a 14th: [flags]. Flag 1: a PC that takes links through GATT instead (`PcLink`), from 1.3.0.
+/// PCs a 14th: [flags]. Flag 1: a PC that takes links through GATT instead (`PcLink`), from 1.2.1.
 /// * With no IP the address is 0.0.0.0:0; a PSM of 0 means no Bluetooth links.
 /// * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
 /// * Android advertises it as Service Data on the 16-bit UUID 0x4460.

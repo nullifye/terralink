@@ -30,7 +30,7 @@ import androidx.core.content.ContextCompat
  * BLE beacon for out-of-band IP/port exchange (shared format with macOS):
  * payload = [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2], and on PCs [flags].
  * The PSM (0 = none) lets peers open a Bluetooth link; with no IP the address is 0.0.0.0:0.
- * Flag 1: a PC that takes links through GATT instead (see PcLink), from 1.3.0.
+ * Flag 1: a PC that takes links through GATT instead (see PcLink), from 1.2.1.
  * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
  * Android advertises it as Service Data on UUID 0x4460; macOS advertises the
  * Local Name "T" + base64url(payload). Both forms are parsed here.
