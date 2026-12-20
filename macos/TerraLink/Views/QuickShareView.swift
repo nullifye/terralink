@@ -324,7 +324,7 @@ private struct RecentRow: View {
                 .accessibilityLabel(r.sent ? "Sent" : "Received")
             VStack(alignment: .leading, spacing: 1) {
                 Text(fileNames(r.files)).lineLimit(1).truncationMode(.middle)
-                Text("\(r.sent ? "To" : "From") \(r.device) · \(r.date.formatted(date: .abbreviated, time: .shortened))")
+                Text("\(r.sent ? "To" : "From") \(r.device) · \(PeerTelemetry.dateTime(r.date))")
                     .font(.callout).foregroundColor(.secondary).lineLimit(1)
                 if let p = r.problem { Text(p).font(.callout).foregroundColor(.orange).lineLimit(2) }
             }

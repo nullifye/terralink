@@ -635,7 +635,6 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
 }
 
 private val timeFmt: DateFormat = DateFormat.getTimeInstance(DateFormat.SHORT)
-private val dateTimeFmt: DateFormat = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
 
 /** Replaces the top bar while searching this conversation. */
 @Composable
@@ -705,7 +704,7 @@ private fun SearchResults(
                         if (m.isOutgoing) "You" else m.senderName, color = tl.text, fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    Text(dateTimeFmt.format(Date(m.timestampEpoch.toLong() * 1000)), color = tl.secondary, fontSize = 12.sp)
+                    Text(PeerTelemetry.dateTime(m.timestampEpoch), color = tl.secondary, fontSize = 12.sp)
                 }
                 Text(
                     matchExcerpt(m.text, query.trim(), tl.accent), color = if (emergency) tl.text else tl.text.copy(alpha = 0.85f),

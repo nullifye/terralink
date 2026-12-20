@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import my.rfhn.app.terralink.core.Dates
 import uniffi.terralink_core.BatteryLevel
 import uniffi.terralink_core.PeerInfo
 import uniffi.terralink_core.RouteKind
@@ -33,8 +34,6 @@ import uniffi.terralink_core.SoundMode
 import uniffi.terralink_core.batteryLevel
 import uniffi.terralink_core.soundIsQuiet
 import uniffi.terralink_core.soundLabel
-import java.text.DateFormat
-import java.util.Date
 
 /**
  * Platform bits of peer telemetry. The rules and labels themselves (route kind, can call,
@@ -59,12 +58,11 @@ object PeerTelemetry {
         BatteryLevel.UNKNOWN -> tl.secondary
     }
 
-    /** "Just now", "5 min ago" … from the core; older than a day, the date in this phone's format. */
+    /** "Just now", "5 min ago" … from the core; older than a day, the date. */
     fun relativeTime(epochSecs: ULong, nowMillis: Long = System.currentTimeMillis()): String =
         uniffi.terralink_core.relativeTime(epochSecs, (nowMillis / 1000).toULong()) ?: dateTime(epochSecs)
 
-    fun dateTime(epochSecs: ULong): String =
-        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(epochSecs.toLong() * 1000))
+    fun dateTime(epochSecs: ULong): String = Dates.dateTime(epochSecs.toLong() * 1000)
 }
 
 /** Shown only when the peer probably won't hear an alert (vibrate, silent, DND, volume 0). */

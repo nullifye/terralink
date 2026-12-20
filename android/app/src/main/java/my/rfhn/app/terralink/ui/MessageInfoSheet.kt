@@ -25,16 +25,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import my.rfhn.app.terralink.core.Dates
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.ChatMessage
 import uniffi.terralink_core.MemberReceipt
 import uniffi.terralink_core.MessageInfo
-import java.text.DateFormat
-import java.util.Date
 
-private val infoTimeFmt: DateFormat = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM)
-
-private fun infoTime(epochSecs: ULong): String = infoTimeFmt.format(Date(epochSecs.toLong() * 1000))
+private fun infoTime(epochSecs: ULong): String = Dates.dateTime(epochSecs.toLong() * 1000, seconds = true)
 
 /** The rows that have a value, in order: label to value (an empty value is a label-only row). */
 private fun infoRows(i: MessageInfo): List<Pair<String, String>> = buildList {
@@ -52,11 +49,9 @@ private fun infoRows(i: MessageInfo): List<Pair<String, String>> = buildList {
     if (holders > 0) add((if (holders == 1) "Kept in 1 mailbox" else "Kept in $holders mailboxes") to "")
 }
 
-private val memberTimeFmt: DateFormat = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-
 /** What a member did with an own group message, and when. */
 private fun memberState(r: MemberReceipt): String {
-    val time = (r.readAt ?: r.deliveredAt)?.let { memberTimeFmt.format(Date(it.toLong() * 1000)) }
+    val time = (r.readAt ?: r.deliveredAt)?.let(PeerTelemetry::dateTime)
     return when {
         r.readAt != null -> "Read $time"
         r.deliveredAt != null -> "Delivered $time"

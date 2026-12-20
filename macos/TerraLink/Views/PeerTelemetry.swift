@@ -36,17 +36,25 @@ enum PeerTelemetry {
         (["End-to-end encrypted", p.status.chatDetail]).filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// "Just now", "5 min ago" … from the core; older than a day, the date in this Mac's format.
+    /// "Just now", "5 min ago" … from the core; older than a day, the date.
     static func relativeTime(_ epoch: UInt64, now: Date = Date()) -> String {
         TerraLink.relativeTime(epoch: epoch, nowEpoch: UInt64(max(0, now.timeIntervalSince1970))) ?? dateTime(epoch)
     }
 
-    static func dateTime(_ epoch: UInt64) -> String {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+    static func dateTime(_ epoch: UInt64) -> String { dateTime(Date(timeIntervalSince1970: TimeInterval(epoch))) }
+
+    /// "20/12/2026, 9:05 PM": DD/MM/YYYY in any language, with the time as this Mac shows it.
+    static func dateTime(_ date: Date) -> String {
+        "\(day.string(from: date)), \(DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short))"
     }
+
+    private static let day: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.dateFormat = "dd/MM/yyyy"
+        return f
+    }()
 }
 
 /// Shown only when the peer probably won't hear an alert (vibrate, silent, DND, volume 0). With

@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
-import android.text.format.DateUtils
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -114,6 +113,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import my.rfhn.app.terralink.core.Dates
 import my.rfhn.app.terralink.quickshare.PickedFile
 import my.rfhn.app.terralink.quickshare.QuickShareBle
 import my.rfhn.app.terralink.quickshare.QuickShareFiles
@@ -304,7 +304,7 @@ private fun RecentRow(ctx: Context, r: ShareRecord) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(fileNames(r.files), color = tl.text, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-            Text("${if (r.sent) "To" else "From"} ${r.device} · ${dateText(ctx, r.date)}", color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${if (r.sent) "To" else "From"} ${r.device} · ${Dates.dateTime(r.date)}", color = tl.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             r.problem?.let { Text(it, color = tl.orange, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
         val action: Pair<String, () -> Unit>? = when {
@@ -904,9 +904,6 @@ private fun timeLeftVisible(s: ShareState): Long? {
 
 /** "8:42" */
 private fun clock(ms: Long): String = ((ms + 999) / 1_000).let { "${it / 60}:${"${it % 60}".padStart(2, '0')}" }
-
-private fun dateText(ctx: Context, date: Long): String =
-    DateUtils.formatDateTime(ctx, date, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH)
 
 private fun symbol(kind: QuickShareKind): ImageVector = when (kind) {
     QuickShareKind.PHONE -> Icons.Filled.Smartphone

@@ -599,19 +599,12 @@ private struct SearchResultRow: View {
     let message: ChatMessage
     let query: String
 
-    private static let dateFormat: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f
-    }()
-
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(message.isOutgoing ? "You" : message.senderName).fontWeight(.semibold)
                 Spacer()
-                Text(Self.dateFormat.string(from: Date(timeIntervalSince1970: TimeInterval(message.timestampEpoch))))
+                Text(PeerTelemetry.dateTime(message.timestampEpoch))
                     .foregroundColor(.secondary)
             }
             .font(.caption)

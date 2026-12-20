@@ -8,9 +8,6 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * What happened to the background service: starts, swipes from Recents, stops, blocked starts and
@@ -103,7 +100,7 @@ object ServiceLog {
         return if (detail.isEmpty()) label else "$label: $detail"
     }
 
-    fun time(epochMs: Long): String = SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault()).format(Date(epochMs))
+    fun time(epochMs: Long): String = Dates.dateTime(epochMs, seconds = true)
 
     /** "2 h 5 min", "3 min", "12 s". */
     fun span(ms: Long): String {

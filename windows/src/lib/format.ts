@@ -3,10 +3,11 @@
 import type { BatteryLevel, GroupReceipts, Message, PeerInfo, RouteKind, VoiceInfo } from './types'
 
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
-const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+// DD/MM/YYYY in any language; the time stays as Windows shows it.
+const date = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
 
 export const formatTime = (epoch: number) => time.format(new Date(epoch * 1000))
-export const formatDateTime = (epoch: number) => dateTime.format(new Date(epoch * 1000))
+export const formatDateTime = (epoch: number) => `${date.format(new Date(epoch * 1000))}, ${formatTime(epoch)}`
 
 /** Who has an own group message, in words. */
 export function receiptsLabel(r: GroupReceipts): string {
