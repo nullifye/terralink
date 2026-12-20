@@ -282,7 +282,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
         }
     }
     // The day's label covers the top of the list.
-    val belowLabel = with(LocalDensity.current) { 32.dp.roundToPx() }
+    val belowLabel = with(LocalDensity.current) { 20.dp.roundToPx() }
     fun open(result: ChatMessage) {
         closeSearch()
         scope.launch {
@@ -673,11 +673,12 @@ private fun rememberToday(): Pair<LocalDate, ZoneId> {
 private fun DayLabel(text: String) {
     Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
         Text(
-            text, color = tl.secondary, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+            text, color = tl.secondary, fontSize = 11.sp, lineHeight = 14.sp, letterSpacing = 0.sp, fontWeight = FontWeight.Medium,
+            // The page's own colour with an outline, so it doesn't look like a bubble.
             modifier = Modifier
-                .background(tl.card2, RoundedCornerShape(50))
-                .border(0.5.dp, tl.separator, RoundedCornerShape(50))
-                .padding(horizontal = 10.dp, vertical = 3.dp)
+                .background(tl.bg, RoundedCornerShape(50))
+                .border(1.dp, tl.separator, RoundedCornerShape(50))
+                .padding(horizontal = 8.dp, vertical = 2.dp)
                 .semantics { heading() },
         )
     }
