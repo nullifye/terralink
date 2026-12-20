@@ -790,6 +790,8 @@ struct PeerEntry {
     addr: Option<SocketAddr>,
     /// When IP traffic last arrived from this neighbour.
     ip_seen: Option<Instant>,
+    /// Since when it has done so without a gap.
+    ip_since: Option<Instant>,
     /// Open Bluetooth link to this neighbour (used while IP does not reach it).
     ble: Option<u32>,
     /// (radio, Meshtastic node) this peer was heard on: used while nothing faster reaches it.
@@ -825,6 +827,7 @@ impl PeerEntry {
             name,
             addr,
             ip_seen: None,
+            ip_since: None,
             ble: None,
             lora: None,
             lora_seen: None,
@@ -946,6 +949,10 @@ fn ip_fresh_within(e: &PeerEntry, now: Instant, window: Duration) -> bool {
     let window = window.max(peer_beacon(e) * 2 + Duration::from_secs(5));
     e.addr.is_some() && e.ip_seen.is_some_and(|t| now.saturating_duration_since(t) <= window)
 }
+
+/// A Bluetooth link stays until IP has reached its neighbour for this long without a gap. Quick
+/// Share's own Wi-Fi can last seconds, and a new Bluetooth link takes a minute or more.
+const KEEP_BLE: Duration = Duration::from_secs(120);
 
 /// A whole list goes out at least this often, even when every update arrived.
 const FULL_LIST_EVERY: u32 = 12;
@@ -1511,10 +1518,13 @@ impl RoutingTable {
                             e.addr = Some(addr);
                             changed = true;
                         }
+                        if !fresh(e) {
+                            e.ip_since = Some(now);
+                        }
                         e.ip_seen = Some(now);
-                        if let Some(b) = e.ble.take() {
-                            close_ble = Some(b);
-                            changed = true;
+                        if e.ip_since.is_some_and(|t| now.saturating_duration_since(t) >= KEEP_BLE) {
+                            close_ble = e.ble.take();
+                            changed |= close_ble.is_some();
                         }
                     }
                     // IP works: Bluetooth isn't needed.
@@ -1549,6 +1559,7 @@ impl RoutingTable {
                     DirectLink::Ip(addr) => {
                         e.addr = Some(addr);
                         e.ip_seen = Some(now);
+                        e.ip_since = Some(now);
                     }
                     DirectLink::Ble(b) => {
                         e.addr = None;
@@ -1579,6 +1590,7 @@ impl RoutingTable {
                     DirectLink::Ip(addr) => {
                         e.addr = Some(addr);
                         e.ip_seen = Some(now);
+                        e.ip_since = Some(now);
                     }
                     DirectLink::Ble(b) => e.ble = Some(b),
                     DirectLink::Lora { radio, node } => {
@@ -1607,11 +1619,15 @@ impl RoutingTable {
 
     /// Traffic arrived from a direct neighbour (`ip`: over IP rather than Bluetooth).
     pub fn touch_direct(&mut self, id: &str, ip: bool, now: Instant) {
+        let ip_window = self.ip_window;
         if let Some(e) = self.peers.get_mut(id) {
             if e.via.is_none() {
                 e.last_seen = now;
                 e.last_seen_epoch = now_epoch();
                 if ip && e.addr.is_some() {
+                    if !ip_fresh_within(e, now, ip_window) {
+                        e.ip_since = Some(now);
+                    }
                     e.ip_seen = Some(now);
                 }
             }
@@ -2214,15 +2230,49 @@ mod tests {
         let now = Instant::now();
         let mut t = RoutingTable::new(&a);
         ble(&mut t, &b, 3, now);
-        let u = t.upsert_link(&b, "N", &DeviceMeta::default(), &PeerStatus::default(), DirectLink::Ip(addr(2)), now);
-        assert_eq!(u.close_ble, Some(3));
-        assert!(!u.is_new);
+        let ip = |t: &mut RoutingTable, secs: u64| {
+            let at = now + Duration::from_secs(secs);
+            t.upsert_link(&b, "N", &DeviceMeta::default(), &PeerStatus::default(), DirectLink::Ip(addr(2)), at)
+        };
+        let u = ip(&mut t, 0);
+        assert!(!u.is_new && u.close_ble.is_none());
         assert_eq!(u.info.unwrap().link_kind, LinkKind::Ip);
-        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))), "IP carries the traffic at once");
+        // The Bluetooth link goes once IP has lasted.
+        for secs in (5..120).step_by(5) {
+            assert_eq!(ip(&mut t, secs).close_ble, None, "{secs} s");
+        }
+        assert_eq!(t.ble_link(&b), Some(3));
+        assert_eq!(ip(&mut t, 120).close_ble, Some(3));
+        let now = now + Duration::from_secs(120);
         // While IP works, a new Bluetooth link is refused.
         assert!(!t.ble_wanted(&b[..8]));
         assert_eq!(ble(&mut t, &b, 4, now).close_ble, Some(4));
         assert_eq!(t.ble_link(&b), None);
+    }
+
+    /// Quick Share between two devices without a network: its own Wi-Fi is there for a moment.
+    #[test]
+    fn a_short_wifi_does_not_cost_the_bluetooth_link() {
+        let (a, b) = (pid('a'), pid('b'));
+        let start = Instant::now();
+        let mut t = RoutingTable::new(&a);
+        t.set_ip_window(Duration::from_secs(10));
+        ble(&mut t, &b, 3, start);
+        let ip = |t: &mut RoutingTable, secs: u64| {
+            let at = start + Duration::from_secs(secs);
+            t.upsert_link(&b, "N", &DeviceMeta::default(), &PeerStatus::default(), DirectLink::Ip(addr(2)), at)
+        };
+        assert_eq!(ip(&mut t, 1).close_ble, None);
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Tcp(addr(2))));
+        // That Wi-Fi is gone again: the link is still there and takes over at once.
+        let info = t.ip_unroutable(&[], start + Duration::from_secs(3));
+        assert_eq!(info.first().map(|i| i.link_kind), Some(LinkKind::Bluetooth));
+        assert_eq!(t.direct_link(&b), Some(LinkTarget::Ble(3)));
+        assert!(!t.ble_wanted(&b[..8]));
+        // The next one counts from its own start, however long ago the first was.
+        assert_eq!(ip(&mut t, 300).close_ble, None);
+        assert_eq!(t.ble_link(&b), Some(3));
     }
 
     #[test]

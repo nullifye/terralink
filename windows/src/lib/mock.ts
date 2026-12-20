@@ -514,11 +514,11 @@ export function invoke(cmd: string, a: any): unknown {
       emit('ring-state', { peerId: a.peerId, state: 'Stopped', label: 'Stopped' })
       return null
     case 'bluetooth_state':
-      return { available: true, on: true, scanning: true, advertising: true, listenOnly: false }
+      return { available: true, on: true, scanning: true, advertising: true, listenOnly: false, links: true }
     case 'setup_status':
       return {
         network: { mode: 'Wi-Fi', address: '192.168.1.14' },
-        bluetooth: { available: true, on: true, scanning: true, advertising: true, listenOnly: false },
+        bluetooth: { available: true, on: true, scanning: true, advertising: true, listenOnly: false, links: true },
         firewall: 'missing', microphone: true, location: false, notifications: true,
       }
     case 'update_check':

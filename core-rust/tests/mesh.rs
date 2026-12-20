@@ -663,13 +663,14 @@ fn bluetooth_link_carries_chat_relay_and_hands_over_to_ip() {
     // Builds before 0.6.0 can't call over Bluetooth.
     assert_eq!(a.start_call(b.peer_id(), CallMode::FullDuplex), Err(TerraLinkError::VoiceNeedsWifi));
 
-    // IP reaches B: the Bluetooth link closes and B stays reachable over IP.
+    // IP reaches B and is used at once. The Bluetooth link stays for a while, should IP go again
+    // (the routing table's tests cover when it closes).
     a.register_external_peer("127.0.0.1", b.port()).unwrap();
-    wait_until("Bluetooth link closed", Duration::from_secs(10), || radio.open_links() == 0);
     wait_until("A reaches B over IP", Duration::from_secs(10), || {
         peer_kind(&a, b.peer_id()) == Some((1, LinkKind::Ip))
     });
     assert!(!a.link_wanted(&b.peer_id()[..8]), "IP works");
+    assert!(radio.open_links() > 0, "kept in reserve");
 }
 
 /// A tone frame, and the energy of what one node plays back.
@@ -744,9 +745,8 @@ fn bluetooth_link_carries_a_call() {
     let rt = radio.realtime.lock().unwrap().clone();
     assert!(rt.contains(&(0, 1, true)) && rt.contains(&(1, 1, true)), "asked for low latency: {rt:?}");
 
-    // Wi-Fi arrives mid-call: the Bluetooth link closes and voice carries on over UDP.
+    // Wi-Fi arrives mid-call: voice carries on over UDP.
     a.register_external_peer("127.0.0.1", b.port()).unwrap();
-    wait_until("Bluetooth link closed", Duration::from_secs(10), || radio.open_links() == 0);
     wait_until("both on Wi-Fi", Duration::from_secs(10), || {
         a.call_stats().is_some_and(|s| s.transport == "Wi-Fi") && b.call_stats().is_some_and(|s| s.transport == "Wi-Fi")
     });

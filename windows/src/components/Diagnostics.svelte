@@ -67,7 +67,7 @@
     <div class="summary caption secondary">
       <span><Icon name="wifi" size={14} /> {diag.networkMode || 'Unknown network'}</span>
       <span><Icon name="radar" size={14} /> Beacons every {diag.beaconIntervalSecs} s{diag.fastBeacons ? ' (fast for now)' : ''}</span>
-      <span><Icon name="bluetooth" size={14} /> Bluetooth: {app.bluetooth?.advertising ? 'beacon on' : app.bluetooth?.scanning ? 'listening' : 'off'}</span>
+      <span><Icon name="bluetooth" size={14} /> Bluetooth: {app.bluetooth?.advertising ? 'beacon on' : app.bluetooth?.scanning ? 'listening' : 'off'}, {diag.bluetoothLinks} {diag.bluetoothLinks === 1 ? 'link' : 'links'}</span>
     </div>
     <h3 class="caption body-strong">Nearby ({present.length})</h3>
     <div class="card list">

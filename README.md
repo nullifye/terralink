@@ -370,7 +370,7 @@ over Bluetooth LE. The status pill reads **Bluetooth only**, and such peers show
   can't keep up. While a call uses a link, Android asks for a fast connection interval; a Mac does too when the
   other device opened the link. Both devices need 0.6.0 or later; with an older one the hint reads *Bluetooth calls
   need TerraLink 0.6.0 or later on both devices*. From 0.7.0, calls also cross Bluetooth relays (see Calls).
-- **Fallback only:** a Bluetooth link opens only when IP doesn't reach the peer, and closes as soon as Wi-Fi does.
+- **Fallback only:** a Bluetooth link opens only when IP doesn't reach the peer, and closes once Wi-Fi has for 2 minutes.
   Up to 6 links at a time.
 - **No pairing:** links are BLE L2CAP channels (connection-oriented, unencrypted at the Bluetooth layer; the Noise
   session encrypts everything). Each device advertises its channel number (PSM) in the BLE beacon, which grew from 11

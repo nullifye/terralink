@@ -88,8 +88,9 @@ pub fn start(app: AppHandle) {
         .expect("system monitor thread");
 }
 
+/// Looks at the network, battery and sound again soon.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn wake() {
+pub fn wake() {
     if let Some(tx) = WAKE.get() {
         let _ = tx.send(());
     }
@@ -157,7 +158,12 @@ fn classify(ifs: &[(String, String, bool, bool)]) -> Connectivity {
 }
 
 pub fn connectivity() -> Connectivity {
-    classify(&interfaces())
+    let mut now = classify(&interfaces());
+    if now.address.is_none() && crate::ble::state().links {
+        // As the phone and Mac call it.
+        now.mode = "Bluetooth only".into();
+    }
+    now
 }
 
 #[cfg(not(windows))]

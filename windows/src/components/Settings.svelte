@@ -68,8 +68,9 @@
     const b = app.bluetooth
     if (!b?.available) return 'No Bluetooth LE on this PC'
     if (!b.on) return 'Bluetooth is off'
+    if (b.advertising && b.links) return 'Finding nearby devices; without Wi-Fi, messages go over Bluetooth'
     if (b.advertising) return 'Finding nearby devices; they can find this PC'
-    if (b.listenOnly) return 'Finding nearby devices (this adapter can\'t send a beacon)'
+    if (b.listenOnly) return 'Finding nearby devices (this PC\'s Bluetooth can\'t announce it, so messages need a network)'
     return b.scanning ? 'Finding nearby devices' : 'Starts with the radio'
   })
 </script>

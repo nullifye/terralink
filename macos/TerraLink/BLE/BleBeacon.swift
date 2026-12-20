@@ -6,7 +6,8 @@ private let log = Logger(subsystem: "my.rfhn.app.terralink", category: "ble")
 
 /// Cross-platform BLE beacon: out-of-band IP/port exchange plus the channel for Bluetooth links.
 ///
-/// Payload (13 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2]
+/// Payload (13 bytes): [version=1][IPv4 ×4][port BE ×2][PeerID prefix ×4][L2CAP PSM BE ×2], and on
+/// PCs a 14th: [flags]. Flag 1: a PC that takes links through GATT instead (`PcLink`), from 1.3.0.
 /// * With no IP the address is 0.0.0.0:0; a PSM of 0 means no Bluetooth links.
 /// * Builds before 0.4.6 sent 11 bytes and ignore the PSM.
 /// * Android advertises it as Service Data on the 16-bit UUID 0x4460.
@@ -15,12 +16,15 @@ private let log = Logger(subsystem: "my.rfhn.app.terralink", category: "ble")
 enum BeaconCodec {
     static let serviceUUID = CBUUID(string: "4460")
     static let version: UInt8 = 1
+    private static let flagPcLinks: UInt8 = 1
 
     struct Advert {
         var ip: String?
         var port: UInt16
         var prefix: [UInt8]
         var psm: UInt16
+        /// A PC that takes Bluetooth links.
+        var pcLinks: Bool
     }
 
     /// Nil when there is nothing to advertise (no IP and no Bluetooth link channel).
@@ -57,12 +61,14 @@ enum BeaconCodec {
         let port = UInt16(b[5]) << 8 | UInt16(b[6])
         let hasIp = port > 0 && b[1] != 0
         let psm: UInt16 = b.count >= 13 ? UInt16(b[11]) << 8 | UInt16(b[12]) : 0
-        guard hasIp || psm != 0 else { return nil }
+        let pcLinks = b.count >= 14 && b[13] & flagPcLinks != 0
+        guard hasIp || psm != 0 || pcLinks else { return nil }
         return Advert(
             ip: hasIp ? "\(b[1]).\(b[2]).\(b[3]).\(b[4])" : nil,
             port: hasIp ? port : 0,
             prefix: Array(b[7..<11]),
-            psm: psm
+            psm: psm,
+            pcLinks: pcLinks
         )
     }
 
@@ -120,9 +126,11 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     private var lastRssi: [String: Date] = [:]
     /// PeerID prefix → (first sighting, last attempt).
     private var sightings: [String: (first: Date, attempt: Date)] = [:]
-    /// Peripherals being dialled or carrying a link, with the PSM to open.
+    /// Peripherals being dialled or carrying a link, with the PSM to open (0 = a PC).
     private var dialing: [UUID: (peripheral: CBPeripheral, psm: CBL2CAPPSM)] = [:]
     private var linked: [UUID: CBPeripheral] = [:]
+    /// PCs being dialled or linked.
+    private var pcs: [UUID: PcLink] = [:]
 
     override init() {
         super.init()
@@ -165,6 +173,7 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
             self.unpublish()
             self.advertisement = nil
             self.links.closeAll()
+            self.dropPcs()
             for p in self.dialing.values.map(\.peripheral) + Array(self.linked.values) {
                 self.central?.cancelPeripheralConnection(p)
             }
@@ -208,6 +217,7 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
         guard on else {
             // The radio went away with every connection.
             links.closeAll()
+            dropPcs()
             dialing.removeAll()
             linked.removeAll()
             return
@@ -280,7 +290,7 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
             lastRssi[hex] = Date()
             onRssi?(hex, Int16(rssi))
         }
-        if beacon.psm != 0 {
+        if beacon.psm != 0 || beacon.pcLinks {
             maybeDial(peripheral, prefix: hex, psm: CBL2CAPPSM(beacon.psm), bothHaveIp: beacon.ip != nil && ip != nil)
         }
         guard let ip = beacon.ip else { return }
@@ -303,7 +313,8 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
         defer { sightings[prefix] = s }
         if now.timeIntervalSince(s.attempt) < Self.retryInterval { return }
         let ownHex = ownPrefix.map { String(format: "%02x", $0) }.joined()
-        if ownHex > prefix, now.timeIntervalSince(s.first) < Self.deferInterval { return }
+        // A PC never dials: no need to let it go first.
+        if psm != 0, ownHex > prefix, now.timeIntervalSince(s.first) < Self.deferInterval { return }
         if bothHaveIp, now.timeIntervalSince(s.first) < Self.ipGrace { return }
         guard linkWanted(idPrefix: prefix) else {
             // Reachable already: count the peer as new when it is next wanted.
@@ -311,12 +322,13 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
             return
         }
         s.attempt = now
-        log.info("dialing \(prefix, privacy: .public) on PSM \(psm)")
+        log.info("dialing \(prefix, privacy: .public) on \(psm == 0 ? "a PC" : "PSM \(psm)", privacy: .public)")
         dialing[p.identifier] = (p, psm)
         central?.connect(p, options: nil)
         let id = p.identifier
         queue.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
             guard let self, let d = self.dialing.removeValue(forKey: id) else { return }
+            self.pcs.removeValue(forKey: id)?.disconnected()
             self.central?.cancelPeripheralConnection(d.peripheral)
         }
     }
@@ -324,6 +336,10 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard let d = dialing[peripheral.identifier] else {
             if linked[peripheral.identifier] == nil { central.cancelPeripheralConnection(peripheral) }
+            return
+        }
+        guard d.psm != 0 else {
+            openPc(peripheral)
             return
         }
         peripheral.delegate = self
@@ -338,6 +354,34 @@ final class BleBeacon: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDe
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         dialing[peripheral.identifier] = nil
         linked[peripheral.identifier] = nil
+        pcs.removeValue(forKey: peripheral.identifier)?.disconnected()
+    }
+
+    /// Connected to a PC: `PcLink` does the rest, and is the peripheral's delegate from here.
+    private func openPc(_ p: CBPeripheral) {
+        let id = p.identifier
+        let pc = PcLink(p, queue: queue, owner: links)
+        pcs[id] = pc
+        pc.onOpen = { [weak self] in
+            guard let self, self.dialing.removeValue(forKey: id) != nil else { return false }
+            self.linked[id] = p
+            return true
+        }
+        pc.onEnd = { [weak self] in
+            guard let self else { return }
+            self.pcs[id] = nil
+            self.dialing[id] = nil
+            self.linked[id] = nil
+            self.central?.cancelPeripheralConnection(p)
+        }
+        pc.start()
+    }
+
+    /// Their connections are gone or about to be.
+    private func dropPcs() {
+        let all = Array(pcs.values)
+        pcs.removeAll()
+        all.forEach { $0.disconnected() }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {

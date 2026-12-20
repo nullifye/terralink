@@ -40,6 +40,8 @@ pub struct BluetoothState {
     pub advertising: bool,
     /// The adapter can't advertise (no peripheral role): this PC only listens.
     pub listen_only: bool,
+    /// Phones and Macs can connect to this PC and exchange messages without a network.
+    pub links: bool,
 }
 
 /// The first 4 bytes of a hex PeerID.
@@ -243,6 +245,8 @@ mod imp {
 
     fn emit_state(b: &Beacon) {
         let _ = b.app.emit("bluetooth", b.state.clone());
+        // Without a network, the status says whether Bluetooth still carries messages.
+        crate::system::wake();
     }
 
     pub fn state() -> BluetoothState {
@@ -346,6 +350,7 @@ mod imp {
             b.link_service = None;
             b.characteristics.clear();
             b.advertised = None;
+            b.state.links = false;
             b.state.scanning = false;
             b.state.advertising = false;
         }
@@ -425,6 +430,7 @@ mod imp {
             }
         }
         let links = b.link_service.is_some() || !b.characteristics.is_empty();
+        b.state.links = links;
         let payload = b.wanted.as_ref().and_then(|(ip, port, id)| encode(ip.as_deref(), *port, id, links));
         if payload == b.advertised {
             return;
@@ -450,7 +456,9 @@ mod imp {
                 b.state.advertising = true;
             }
             Err(e) => {
-                // Older Windows (before 10 2004) has no service data on a provider.
+                // Older Windows (before 10 2004) has no service data on a provider. Nobody can find
+                // this PC to connect to it, then.
+                b.state.links = false;
                 eprintln!("ble: advertising failed: {e}");
                 b.state.listen_only = true;
             }

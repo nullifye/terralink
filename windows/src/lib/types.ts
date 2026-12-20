@@ -319,6 +319,8 @@ export interface BluetoothState {
   scanning: boolean
   advertising: boolean
   listenOnly: boolean
+  /** Phones and Macs can connect to this PC and exchange messages without a network. */
+  links: boolean
 }
 
 export interface SetupStatus {

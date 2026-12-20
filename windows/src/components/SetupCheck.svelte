@@ -36,7 +36,9 @@
         optional: true,
         detail: s.network.address
           ? `${s.network.mode} · ${s.network.address}`
-          : 'No Wi-Fi or LAN: join the same Wi-Fi, a phone\'s hotspot, or turn on Mobile hotspot here.',
+          : b.links
+            ? 'No Wi-Fi or LAN: messages and calls go over Bluetooth only, to phones and Macs nearby.'
+            : 'No Wi-Fi or LAN: join the same Wi-Fi, a phone\'s hotspot, or turn on Mobile hotspot here.',
         fix: ['Open network settings', 'ms-settings:network-status'],
       },
       {
@@ -51,12 +53,14 @@
         ready: b.available && b.on,
         optional: true,
         detail: !b.available
-          ? 'No Bluetooth LE on this PC: devices are found over the network only.'
+          ? 'No Bluetooth LE on this PC: devices are found and reached over the network only.'
           : !b.on
-            ? 'Bluetooth is off: turn it on to find nearby devices and use a LoRa radio.'
+            ? 'Bluetooth is off: turn it on to find nearby devices, message them without Wi-Fi and use a LoRa radio.'
             : b.listenOnly
-              ? 'Finds nearby devices. This adapter can\'t send a beacon, so others find this PC over the network.'
-              : 'Finds nearby devices and lets them find this PC.',
+              ? 'Finds nearby devices. This PC\'s Bluetooth can\'t announce it, so messages need Wi-Fi or a LAN.'
+              : b.links
+                ? 'Finds nearby devices, and carries messages and calls to phones and Macs without Wi-Fi.'
+                : 'Finds nearby devices and lets them find this PC.',
         fix: ['Open Bluetooth settings', 'ms-settings:bluetooth'],
       },
       {
