@@ -13,6 +13,7 @@ struct ChatView: View {
     /// A message to bring into view (a search result), and one to highlight briefly.
     @State private var scrollTarget: String?
     @State private var highlighted: String?
+    @State private var today = Date()
     /// "Share my location" (Emergency Channel): the fix waits above the field until Send.
     @State private var share: LocationShare = .idle
     @State private var locating: Task<Void, Never>?
@@ -125,51 +126,57 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8, pinnedViews: [.sectionHeaders]) {
                         if model.hasEarlier[channel.key] == true {
                             Button("Show earlier messages") {
                                 // Keep the message that was at the top in view.
                                 if let first = model.loadEarlier(channel) {
-                                    DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) }
+                                    DispatchQueue.main.async { proxy.scrollTo(first, anchor: Self.belowLabel) }
                                 }
                             }
                             .buttonStyle(.link)
                             .frame(maxWidth: .infinity)
                             .padding(.bottom, 4)
                         }
-                        ForEach(messages, id: \.messageId) { msg in
-                            Group {
-                                if let record = msg.call {
-                                    CallNotice(message: msg, record: record, peerName: peerName,
-                                               highlighted: highlighted == msg.messageId)
-                                        .contextMenu {
-                                            Button { infoFor = MessageRef(id: msg.messageId) } label: {
-                                                Label("Info", systemImage: "info.circle")
-                                            }
-                                            Button(role: .destructive) { deleting = msg } label: {
-                                                Label("Delete", systemImage: "trash")
+                        ForEach(MessageDay.split(messages)) { day in
+                            Section {
+                                ForEach(day.messages, id: \.messageId) { msg in
+                                    Group {
+                                        if let record = msg.call {
+                                            CallNotice(message: msg, record: record, peerName: peerName,
+                                                       highlighted: highlighted == msg.messageId)
+                                                .contextMenu {
+                                                    Button { infoFor = MessageRef(id: msg.messageId) } label: {
+                                                        Label("Info", systemImage: "info.circle")
+                                                    }
+                                                    Button(role: .destructive) { deleting = msg } label: {
+                                                        Label("Delete", systemImage: "trash")
+                                                    }
+                                                }
+                                        } else {
+                                            HStack(alignment: .bottom, spacing: 8) {
+                                                // In a group, the sender's avatar sits beside the bubble's last line (never our own).
+                                                if msg.groupId != nil && !msg.isOutgoing {
+                                                    SenderAvatar(avatar: model.avatar(of: msg.senderId), name: msg.senderName)
+                                                }
+                                                MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
+                                                              highlighted: highlighted == msg.messageId,
+                                                              showStatus: msg.groupId == nil,
+                                                              onAction: { action in
+                                                                  switch action {
+                                                                  case .info: infoFor = MessageRef(id: msg.messageId)
+                                                                  case .delete: deleting = msg
+                                                                  case .cancelSending: cancelling = msg
+                                                                  }
+                                                              })
                                             }
                                         }
-                                } else {
-                                    HStack(alignment: .bottom, spacing: 8) {
-                                        // In a group, the sender's avatar sits beside the bubble's last line (never our own).
-                                        if msg.groupId != nil && !msg.isOutgoing {
-                                            SenderAvatar(avatar: model.avatar(of: msg.senderId), name: msg.senderName)
-                                        }
-                                        MessageBubble(message: msg, showSender: channel == .emergency || !msg.isOutgoing,
-                                                      highlighted: highlighted == msg.messageId,
-                                                      showStatus: msg.groupId == nil,
-                                                      onAction: { action in
-                                                          switch action {
-                                                          case .info: infoFor = MessageRef(id: msg.messageId)
-                                                          case .delete: deleting = msg
-                                                          case .cancelSending: cancelling = msg
-                                                          }
-                                                      })
                                     }
+                                    .id(msg.messageId)
                                 }
+                            } header: {
+                                DayLabel(text: day.label(today: today))
                             }
-                            .id(msg.messageId)
                         }
                     }
                     .padding(14)
@@ -177,6 +184,8 @@ struct ChatView: View {
                     Color.clear.frame(height: 1).id(Self.bottomID)
                 }
             }
+            // At midnight (or after sleep, or a clock change) "Today" becomes "Yesterday".
+            .onReceive(Self.dayChanges) { _ in today = Date() }
             // Only a new last message scrolls down: loading earlier ones keeps the place.
             .onChange(of: messages.last?.messageId) { _ in
                 guard scrollTarget == nil else { return }
@@ -185,6 +194,7 @@ struct ChatView: View {
                 }
             }
             .onAppear {
+                today = Date()
                 if let target = scrollTarget {
                     show(target, proxy)
                 } else {
@@ -213,6 +223,12 @@ struct ChatView: View {
     }
 
     private static let bottomID = "chat-bottom"
+    private static let dayChanges = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+        .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange),
+               NotificationCenter.default.publisher(for: .NSSystemClockDidChange))
+        .receive(on: RunLoop.main)
+    /// Near the top, but clear of the day's label that floats there.
+    private static let belowLabel = UnitPoint(x: 0.5, y: 0.1)
 
     /// Opens at the newest message. The lazy list measures rows as they come into view, so the
     /// first jump can land short of the end: it goes again once those rows are laid out.

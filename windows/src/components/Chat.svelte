@@ -8,7 +8,7 @@
   import { tick } from 'svelte'
   import { call } from '../lib/api'
   import { app } from '../lib/app.svelte'
-  import { chatSubtitle, coordinates, formatDateTime } from '../lib/format'
+  import { chatSubtitle, coordinates, dayLabel, daysOf, formatDateTime } from '../lib/format'
   import { initials } from '../lib/meshLayout'
   import type { Fix, Message } from '../lib/types'
   import { EMERGENCY, groupIdOf } from '../lib/types'
@@ -64,6 +64,19 @@
       run: () => app.deleteChat(channelKey),
     }
   }
+
+  // ---- Days ----
+  const days = $derived(daysOf(messages))
+  /** Moves on each minute, so "Today" becomes "Yesterday" at midnight in an open chat. */
+  let now = $state(Date.now())
+  $effect(() => {
+    const timer = setInterval(() => (now = Date.now()), 60_000)
+    return () => clearInterval(timer)
+  })
+  // A message may come just after midnight, before the minute is up.
+  $effect(() => {
+    if (messages.length) now = Date.now()
+  })
 
   // ---- Scrolling ----
   let list: HTMLDivElement | undefined = $state()
@@ -327,24 +340,30 @@
           {emergency ? 'No broadcasts yet. Messages here reach every TerraLink device in the mesh.' : groupId ? `No messages in ${name} yet.` : `No messages with ${name} yet.`}
         </div>
       {/if}
-      {#each messages as m (m.messageId)}
-        <div data-id={m.messageId}>
-          {#if m.call}
-            <CallNotice message={m} record={m.call} peerName={name || 'Peer'} highlighted={highlighted === m.messageId} />
-          {:else}
-            <div class="row">
-              <!-- In a group, the sender's avatar sits beside the bubble's last line (never our own). -->
-              {#if groupId && !m.isOutgoing}
-                <ProfileAvatar value={app.peers[m.senderId]?.avatar || app.knownPeer(m.senderId)?.avatar} size={36}>
-                  <span class="avatar sender" title={m.senderName}>{initials(m.senderName)}</span>
-                </ProfileAvatar>
+      {#each days as day (day.key)}
+        <section>
+          <!-- Stays at the top while the day's messages scroll under it. -->
+          <h3 class="day"><span>{dayLabel(day.epoch, now)}</span></h3>
+          {#each day.messages as m (m.messageId)}
+            <div data-id={m.messageId}>
+              {#if m.call}
+                <CallNotice message={m} record={m.call} peerName={name || 'Peer'} highlighted={highlighted === m.messageId} />
+              {:else}
+                <div class="row">
+                  <!-- In a group, the sender's avatar sits beside the bubble's last line (never our own). -->
+                  {#if groupId && !m.isOutgoing}
+                    <ProfileAvatar value={app.peers[m.senderId]?.avatar || app.knownPeer(m.senderId)?.avatar} size={36}>
+                      <span class="avatar sender" title={m.senderName}>{initials(m.senderName)}</span>
+                    </ProfileAvatar>
+                  {/if}
+                  <div class="cell">
+                    <MessageBubble message={m} showSender={emergency || !!groupId || !m.isOutgoing} highlighted={highlighted === m.messageId} />
+                  </div>
+                </div>
               {/if}
-              <div class="cell">
-                <MessageBubble message={m} showSender={emergency || !!groupId || !m.isOutgoing} highlighted={highlighted === m.messageId} />
-              </div>
             </div>
-          {/if}
-        </div>
+          {/each}
+        </section>
       {/each}
     </div>
   {/if}
@@ -433,6 +452,28 @@
     flex-direction: column;
     gap: 10px;
     padding: 16px 20px;
+  }
+  section { display: flex; flex-direction: column; gap: 10px; }
+  /* Brought to the top, a message stops below the day's label. */
+  section > div { scroll-margin-top: 36px; }
+  .day {
+    position: sticky;
+    top: -8px;
+    z-index: 1;
+    margin: 0;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .day span {
+    padding: 2px 10px;
+    border: 1px solid var(--divider);
+    border-radius: 999px;
+    background: var(--flyout);
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 16px;
   }
   .row { display: flex; align-items: flex-end; gap: 8px; }
   .cell { flex: 1; min-width: 0; }

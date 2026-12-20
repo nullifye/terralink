@@ -135,6 +135,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import my.rfhn.app.terralink.core.position
+import my.rfhn.app.terralink.core.daysOf
+import my.rfhn.app.terralink.core.Dates
+import java.time.ZoneId
+import java.time.LocalDate
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.platform.LocalDensity
 import my.rfhn.app.terralink.core.Channel
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.DeliveryStatus
@@ -238,16 +248,18 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
         NodeRepository.loadChannel(channel)
         onDispose { if (NodeRepository.openChannelKey == channel.key) NodeRepository.openChannelKey = null }
     }
+    val (today, zone) = rememberToday()
+    val days = remember(messages, zone) { daysOf(messages, zone) }
     val header = if (earlier) 1 else 0
     // Follow the newest message, but not when older pages are added above.
     LaunchedEffect(messages.lastOrNull()?.messageId) {
-        if (messages.isNotEmpty() && scrollTarget == null) listState.animateScrollToItem(header + messages.size - 1)
+        if (messages.isNotEmpty() && scrollTarget == null) listState.animateScrollToItem(header + days.position(messages.size - 1))
     }
     LaunchedEffect(scrollTarget, messages) {
         val (id, offset) = scrollTarget ?: return@LaunchedEffect
         val i = messages.indexOfFirst { it.messageId == id }
         if (i < 0) return@LaunchedEffect
-        listState.scrollToItem(header + i, offset)
+        listState.scrollToItem(header + days.position(i), offset)
         scrollTarget = null
     }
     LaunchedEffect(highlighted) {
@@ -269,13 +281,15 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
             loadingEarlier = false
         }
     }
+    // The day's label covers the top of the list.
+    val belowLabel = with(LocalDensity.current) { 32.dp.roundToPx() }
     fun open(result: ChatMessage) {
         closeSearch()
         scope.launch {
             val inList = messages.any { it.messageId == result.messageId } ||
                 withContext(Dispatchers.Default) { NodeRepository.jumpTo(channel, result.messageId) }
             if (inList) {
-                scrollTarget = result.messageId to 0
+                scrollTarget = result.messageId to -belowLabel
                 highlighted = result.messageId
             }
         }
@@ -602,35 +616,70 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                         }
                     }
                 }
-                items(messages, key = { it.messageId }) { m ->
-                    val record = m.call
-                    val lit = highlighted == m.messageId
-                    if (record != null) {
-                        // In a group the entry names the call's host.
-                        val who = if (groupId != null) m.senderName
-                        else peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer"
-                        CallNotice(m, record, who, group = groupId != null, highlighted = lit)
-                    } else {
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            // In a group, the sender's avatar sits beside their bubble (never our own).
-                            if (groupId != null && !m.isOutgoing) {
-                                val avatar = peers[m.senderId]?.avatar?.takeIf { it.toInt() != 0 }
-                                    ?: known.firstOrNull { it.peerId == m.senderId }?.avatar ?: 0u
-                                ProfileAvatar(avatar, 34.dp) { InitialAvatar(m.senderName, 34.dp) }
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            // Group messages count the members who have them (GroupMark).
-                            Box(Modifier.weight(1f)) {
-                                MessageBubble(
-                                    m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null,
-                                    onInfo = { infoId = m.messageId }, onDelete = { deleting = m },
-                                )
+                for (day in days) {
+                    // Stays at the top while its messages scroll under it.
+                    stickyHeader(key = day.key, contentType = "day") { DayLabel(Dates.dayLabel(day.date, today)) }
+                    items(day.messages, key = { it.messageId }) { m ->
+                        val record = m.call
+                        val lit = highlighted == m.messageId
+                        if (record != null) {
+                            // In a group the entry names the call's host.
+                            val who = if (groupId != null) m.senderName
+                            else peer?.displayName ?: peerId?.let(NodeRepository::peerName) ?: "Peer"
+                            CallNotice(m, record, who, group = groupId != null, highlighted = lit)
+                        } else {
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                // In a group, the sender's avatar sits beside their bubble (never our own).
+                                if (groupId != null && !m.isOutgoing) {
+                                    val avatar = peers[m.senderId]?.avatar?.takeIf { it.toInt() != 0 }
+                                        ?: known.firstOrNull { it.peerId == m.senderId }?.avatar ?: 0u
+                                    ProfileAvatar(avatar, 34.dp) { InitialAvatar(m.senderName, 34.dp) }
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                // Group messages count the members who have them (GroupMark).
+                                Box(Modifier.weight(1f)) {
+                                    MessageBubble(
+                                        m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null,
+                                        onInfo = { infoId = m.messageId }, onDelete = { deleting = m },
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/** The day and time zone now. They change at midnight, or when this phone's clock is changed, while the chat is open. */
+@Composable
+private fun rememberToday(): Pair<LocalDate, ZoneId> {
+    var now by remember { mutableStateOf(ZoneId.systemDefault().let { LocalDate.now(it) to it }) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                now = ZoneId.systemDefault().let { LocalDate.now(it) to it }
+                delay(60_000 - System.currentTimeMillis() % 60_000)
+            }
+        }
+    }
+    return now
+}
+
+/** "Today", "Yesterday" or the date, above the messages of that day. */
+@Composable
+private fun DayLabel(text: String) {
+    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+        Text(
+            text, color = tl.secondary, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .background(tl.card2, RoundedCornerShape(50))
+                .border(0.5.dp, tl.separator, RoundedCornerShape(50))
+                .padding(horizontal = 10.dp, vertical = 3.dp)
+                .semantics { heading() },
+        )
     }
 }
 

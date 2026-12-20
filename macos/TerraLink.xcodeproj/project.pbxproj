@@ -43,6 +43,7 @@
 		C449861DAD5772CF412B2358 /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2DFE05B115FBDE8857BB5B6 /* CallView.swift */; };
 		C4D9D16D75B6B51E34E43C29 /* SetupCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDA4E469224245FEDB208C2 /* SetupCheckView.swift */; };
 		D6B26900769D5D332F375411 /* UpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DE42F2605D43A4DE31FF954 /* UpdateViews.swift */; };
+		E04E7F1FC12BCCD485C4C839 /* MessageDays.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34798DCE6B2235BA29325614 /* MessageDays.swift */; };
 		E5DA654E7DBBC1ECAB14BC79 /* QuickShareModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 895817DD84F642240951C12D /* QuickShareModel.swift */; };
 		E97B9E0F56268124E7298144 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62E811F95447D681DC819D39 /* AppModel.swift */; };
 		EFAAAA7949395775F8E8E753 /* LocationProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BC499684D2C6BF39478E418 /* LocationProvider.swift */; };
@@ -58,6 +59,7 @@
 		1F396FBA451CCDCBC9BA3902 /* MessageLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageLinks.swift; sourceTree = "<group>"; };
 		2B68ACA6FE6351C83BD52E7B /* LoraRadio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoraRadio.swift; sourceTree = "<group>"; };
 		32319CC4842A5D7257DCA97B /* Ringback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ringback.swift; sourceTree = "<group>"; };
+		34798DCE6B2235BA29325614 /* MessageDays.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageDays.swift; sourceTree = "<group>"; };
 		3A91661F942FF87AEFAA9C77 /* LongRangeSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LongRangeSettings.swift; sourceTree = "<group>"; };
 		41C375FA7D9B7752E7E8FE3C /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		473B395765516A5F62EDED5E /* TerraLink.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TerraLink.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -139,6 +141,7 @@
 				62E811F95447D681DC819D39 /* AppModel.swift */,
 				1039A3D659CAC5BD5DEEB97C /* DeviceTelemetry.swift */,
 				9BC499684D2C6BF39478E418 /* LocationProvider.swift */,
+				34798DCE6B2235BA29325614 /* MessageDays.swift */,
 				E325387BC1A043695C613549 /* Notifier.swift */,
 				1F0B6A2840601EFFD5CF4DA7 /* QuickShareBonjour.swift */,
 				895817DD84F642240951C12D /* QuickShareModel.swift */,
@@ -353,6 +356,7 @@
 				6ACC8FE0B158F4118FA958C7 /* MacAudioEngine.swift in Sources */,
 				8F19676EB599635DDCA9D4F9 /* MainView.swift in Sources */,
 				F8A1E2783E335C9BF170254E /* MeshMapView.swift in Sources */,
+				E04E7F1FC12BCCD485C4C839 /* MessageDays.swift in Sources */,
 				85A6C1E761156A4A41D9A191 /* MessageLinks.swift in Sources */,
 				0CC1C5527D4FC3CD6AE518B6 /* Notifier.swift in Sources */,
 				6DABC6406620023E3171A32A /* OnboardingView.swift in Sources */,

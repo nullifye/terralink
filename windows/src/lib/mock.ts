@@ -147,6 +147,10 @@ const groups: GroupInfo[] = [
 const relief = groups[0].groupId
 const watch = groups[1].groupId
 history[relief] = [
+  msg({ groupId: relief, senderId: aina.peerId, senderName: aina.displayName, isOutgoing: false, hops: 1, timestampEpoch: now() - 4 * 86400, body: 'Group for the flood relief team. Keep it short, please.' }),
+  msg({ groupId: relief, timestampEpoch: now() - 4 * 86400 + 90, body: 'Understood.', receipts: { members: 3, delivered: 3, read: 3 } }),
+  msg({ groupId: relief, senderId: peers[2].peerId, senderName: 'Siti', isOutgoing: false, hops: 2, timestampEpoch: now() - 86400, body: 'The school hall is open. Keys are with the caretaker.' }),
+  msg({ groupId: relief, timestampEpoch: now() - 86400 + 60, body: 'Good, we will meet there tomorrow.', receipts: { members: 3, delivered: 3, read: 3 } }),
   msg({ groupId: relief, timestampEpoch: now() - 3000, body: 'Team: meet at the school hall at 5.', receipts: { members: 3, delivered: 3, read: 3 } }),
   msg({ groupId: relief, timestampEpoch: now() - 2900, body: 'Bring torches.', receipts: { members: 3, delivered: 3, read: 1 } }),
   msg({ groupId: relief, senderId: aina.peerId, senderName: aina.displayName, isOutgoing: false, hops: 1, timestampEpoch: now() - 2700, body: 'Bringing the generator fuel.' }),

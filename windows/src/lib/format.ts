@@ -13,6 +13,39 @@ export const formatDateTime = (epoch: number) => `${date.format(new Date(epoch *
 /** With seconds, for Message info. */
 export const formatDateTimeSeconds = (epoch: number) => `${date.format(new Date(epoch * 1000))}, ${timeSeconds.format(new Date(epoch * 1000))}`
 
+const longDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+
+/** The label above a day's messages: "Today", "Yesterday" or "29 December 2026", in English like the
+ *  rest of the app. `now` is the time in ms. */
+export function dayLabel(epoch: number, now: number): string {
+  const day = new Date(epoch * 1000)
+  const today = new Date(now)
+  if (day.toDateString() === today.toDateString()) return 'Today'
+  if (day.toDateString() === new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1).toDateString()) return 'Yesterday'
+  return longDate.format(day)
+}
+
+/** `list` split where the day changes, in its own order. A message held up around midnight can
+ *  bring a day back, so keys count how often a day has come. */
+export function daysOf(list: Message[]): { key: string; epoch: number; messages: Message[] }[] {
+  const days: { key: string; epoch: number; messages: Message[] }[] = []
+  const seen = new Map<number, number>()
+  let from = 0
+  let to = 0
+  for (const m of list) {
+    if (m.timestampEpoch < from || m.timestampEpoch >= to) {
+      const d = new Date(m.timestampEpoch * 1000)
+      from = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000
+      to = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() / 1000
+      const times = (seen.get(from) ?? 0) + 1
+      seen.set(from, times)
+      days.push({ key: `${from}-${times}`, epoch: m.timestampEpoch, messages: [] })
+    }
+    days[days.length - 1].messages.push(m)
+  }
+  return days
+}
+
 /** Who has an own group message, in words. */
 export function receiptsLabel(r: GroupReceipts): string {
   if (r.read >= r.members) return 'Read by everyone'

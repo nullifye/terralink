@@ -227,6 +227,8 @@ publishes the release, and the apps find it on their next check.
   hops it took, the link it arrived on (for example *Bluetooth via Aisyah's phone* or *Wi-Fi, direct*), the signal
   of that link for Bluetooth and LoRa, the send attempts, and whether another device kept it and handed it over. For
   your own group messages it lists who has the message and who read it.
+- **Days:** a label above each day's messages reads *Today*, *Yesterday* or the date, such as *29 December 2026*. The
+  label of the day you are looking at stays at the top while you scroll.
 - **Late messages** go where they belong by the time they were sent, not at the end of the chat.
 
 ## Voice messages
