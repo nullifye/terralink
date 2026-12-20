@@ -52,7 +52,7 @@ impl Queue {
 }
 
 #[cfg(windows)]
-pub use imp::{close_all, log, serve, start};
+pub use imp::{close_all, finish, log, serve, start};
 
 #[cfg(windows)]
 mod imp {
@@ -91,6 +91,8 @@ mod imp {
         queue: Mutex<Queue>,
         wake: Condvar,
         closed: AtomicBool,
+        /// Packets and bytes that arrived.
+        received: [AtomicU32; 2],
         /// The connection is gone, so there is nobody to say goodbye to.
         gone: AtomicBool,
     }
@@ -98,6 +100,8 @@ mod imp {
     static LINKS: LazyLock<Mutex<HashMap<u32, Arc<Link>>>> = LazyLock::new(Mutex::default);
     /// Ids aren't used again while the app runs.
     static NEXT: AtomicU32 = AtomicU32::new(1);
+    /// Links whose writer still runs.
+    static WRITERS: AtomicU32 = AtomicU32::new(0);
 
     /// Into bluetooth-links.log in the data folder, which starts anew with the app. It stays on this PC.
     pub fn log(line: String) {
@@ -168,6 +172,16 @@ mod imp {
         let ids: Vec<u32> = lock(&LINKS).keys().copied().collect();
         for id in ids {
             close(id, true, why);
+        }
+    }
+
+    /// The app quits: closes every link and waits a moment, so that the other devices are told.
+    /// They would keep a dead link for most of a minute otherwise.
+    pub fn finish() {
+        close_all("TerraLink quits");
+        let until = Instant::now() + Duration::from_secs(1);
+        while WRITERS.load(Ordering::Acquire) > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -252,7 +266,11 @@ mod imp {
                 }
                 open(session, device, max_packet, answers.clone())?;
             }
-            (LinkPacket::Data { bytes }, Some(l)) => terralink_core::link_data(l.id, bytes),
+            (LinkPacket::Data { bytes }, Some(l)) => {
+                l.received[0].fetch_add(1, Ordering::Relaxed);
+                l.received[1].fetch_add(bytes.len() as u32, Ordering::Relaxed);
+                terralink_core::link_data(l.id, bytes);
+            }
             (LinkPacket::Close, Some(l)) => {
                 l.gone.store(true, Ordering::Release);
                 close(l.id, true, "the device closed it");
@@ -280,6 +298,7 @@ mod imp {
             queue: Mutex::default(),
             wake: Condvar::new(),
             closed: AtomicBool::new(false),
+            received: Default::default(),
             gone: AtomicBool::new(false),
         });
         lock(&LINKS).insert(id, link.clone());
@@ -294,9 +313,13 @@ mod imp {
         }))?;
         // The core says hello at once, and must know the link before any bytes from it.
         terralink_core::link_opened(id, false);
+        WRITERS.fetch_add(1, Ordering::AcqRel);
         thread::Builder::new()
             .name(format!("terralink-link-{id}"))
-            .spawn(move || write(&link, &session, &answers))
+            .spawn(move || {
+                write(&link, &session, &answers);
+                WRITERS.fetch_sub(1, Ordering::AcqRel);
+            })
             .expect("link thread");
         Ok(())
     }
@@ -383,7 +406,7 @@ mod imp {
                 return;
             }
             log(format!(
-                "link {}: sent {} packets, {} bytes in {:.0} s; {:.0} ms each, longest {} ms; {} voice frames dropped so far",
+                "link {}: sent {} packets, {} bytes in {:.0} s; {:.0} ms each, longest {} ms; {} voice frames dropped so far; received {} packets, {} bytes so far",
                 link.id,
                 self.packets,
                 self.bytes,
@@ -391,6 +414,8 @@ mod imp {
                 self.total.as_secs_f32() * 1000.0 / self.packets as f32,
                 self.longest.as_millis(),
                 lock(&link.queue).voice_dropped,
+                link.received[0].load(Ordering::Relaxed),
+                link.received[1].load(Ordering::Relaxed),
             ));
         }
     }

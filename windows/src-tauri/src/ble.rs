@@ -309,6 +309,7 @@ mod imp {
     }
 
     pub fn stop() {
+        crate::ble_links::finish();
         let mut g = BEACON.lock().unwrap();
         if let Some(b) = g.as_mut() {
             b.wanted = None;

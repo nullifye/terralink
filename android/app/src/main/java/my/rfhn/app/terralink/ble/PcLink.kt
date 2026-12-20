@@ -10,6 +10,8 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import uniffi.terralink_core.LinkPacket
@@ -37,6 +39,11 @@ class PcLink private constructor() : BleLinks.Pipe {
         private const val ANSWER_MS = 10_000L
         private const val CLOSE_MS = 2_000L
         private const val REPORT_MS = 30_000L
+        /** This much within [BUSY_MS] is more than messages: ask for a fast connection… */
+        private const val BUSY_BYTES = 1_000
+        private const val BUSY_MS = 2_000L
+        /** …until the link has been less busy for this long. */
+        private const val CALM_MS = 5_000L
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         /** Connects (blocking). Null if the PC can't be reached or has no such service. */
@@ -189,7 +196,10 @@ class PcLink private constructor() : BleLinks.Pipe {
         val packet = inbox.take()
         if (packet.isEmpty()) return null
         return when (val p = packets.read(packet)) {
-            is LinkPacket.Data -> p.bytes
+            is LinkPacket.Data -> {
+                moved(packet.size)
+                p.bytes
+            }
             is LinkPacket.Open -> ByteArray(0)
             is LinkPacket.Close -> null
             is LinkPacket.Broken -> {
@@ -211,6 +221,7 @@ class PcLink private constructor() : BleLinks.Pipe {
             val t = SystemClock.elapsedRealtime()
             if (closing.get() || !send(p)) throw IOException("the PC didn't confirm a packet")
             val took = SystemClock.elapsedRealtime() - t
+            moved(p.size)
             count++
             bytes += p.size
             total += took
@@ -227,12 +238,46 @@ class PcLink private constructor() : BleLinks.Pipe {
         }
     }
 
+    // Windows leaves the connection slow (about 250 ms per packet instead of 35), and only this
+    // side can ask for better. Fast costs battery, so only while it is needed.
+    private val handler = Handler(Looper.getMainLooper())
+    private val calm = Runnable { speed { busy = false } }
+    /** Its own lock: `send` holds the link's while it waits for the PC. */
+    private val speedLock = Any()
+    private var inCall = false
+    private var busy = false
+    private var fast = false
+    private var windowStart = 0L
+    private var windowBytes = 0
+
+    /** Bytes went either way. */
+    private fun moved(n: Int) = speed {
+        val now = SystemClock.elapsedRealtime()
+        if (now - windowStart > BUSY_MS) {
+            windowStart = now
+            windowBytes = 0
+        }
+        windowBytes += n
+        if (windowBytes >= BUSY_BYTES) {
+            busy = true
+            handler.removeCallbacks(calm)
+            handler.postDelayed(calm, CALM_MS)
+        }
+    }
+
     /** During a call: a short connection interval. */
-    fun setFast(on: Boolean) {
-        runCatching {
-            gatt?.requestConnectionPriority(
-                if (on) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED,
-            )
+    fun setFast(on: Boolean) = speed { inCall = on }
+
+    private fun speed(change: () -> Unit) = synchronized(speedLock) {
+        change()
+        val on = inCall || busy
+        if (on != fast) {
+            fast = on
+            runCatching {
+                gatt?.requestConnectionPriority(
+                    if (on) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED,
+                )
+            }
         }
     }
 
@@ -253,6 +298,7 @@ class PcLink private constructor() : BleLinks.Pipe {
     private fun disconnect() {
         val g = gatt
         gatt = null
+        handler.removeCallbacks(calm)
         end()
         if (g == null) return
         runCatching { g.disconnect() }

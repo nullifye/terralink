@@ -244,9 +244,10 @@ fn main() {
             app.state::<AppState>().audio.lock().unwrap().stop();
             voice::cancel();
             app.state::<quick_share::QuickShare>().stop();
-            ble::stop();
             lora::stop();
+            // It says goodbye on the Bluetooth links, so they go after it.
             terralink_core::stop_node();
+            ble::stop();
         }
     });
 }
