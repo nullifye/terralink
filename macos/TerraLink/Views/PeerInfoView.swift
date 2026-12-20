@@ -233,7 +233,7 @@ struct PeerInfoView: View {
     private var history: some View {
         let any = details.map { $0.messagesSent + $0.messagesReceived + $0.calls > 0 } ?? false
         return InfoSection("History", footer: "Deleting the chat removes its messages and calls from this device only.") {
-            InfoRow("First contact", details?.firstContactEpoch.map(PeerTelemetry.dateTime) ?? "No messages yet")
+            InfoRow("First contact", details?.firstContactEpoch.map { PeerTelemetry.dateTime($0) } ?? "No messages yet")
             InfoRow("Messages", details.map { "\($0.messagesSent) sent · \($0.messagesReceived) received" } ?? "—")
             InfoRow("Calls", details.map { "\($0.calls)" } ?? "—")
             InfoRow("Encounters", details.map { $0.connectionCount == 0 ? "—" : "\($0.connectionCount)" } ?? "—")

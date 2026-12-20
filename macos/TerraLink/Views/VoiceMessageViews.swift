@@ -190,10 +190,10 @@ struct MessageInfoView: View {
     @ViewBuilder
     private func rows(_ i: MessageInfo) -> some View {
         InfoSection("Times") {
-            InfoRow("Sent", PeerTelemetry.dateTime(i.sentAt))
-            if let t = i.receivedAt { InfoRow("Received", PeerTelemetry.dateTime(t)) }
-            if let t = i.deliveredAt { InfoRow("Delivered", PeerTelemetry.dateTime(t)) }
-            if let t = i.readAt { InfoRow("Read", PeerTelemetry.dateTime(t)) }
+            InfoRow("Sent", PeerTelemetry.dateTime(i.sentAt, seconds: true))
+            if let t = i.receivedAt { InfoRow("Received", PeerTelemetry.dateTime(t, seconds: true)) }
+            if let t = i.deliveredAt { InfoRow("Delivered", PeerTelemetry.dateTime(t, seconds: true)) }
+            if let t = i.readAt { InfoRow("Read", PeerTelemetry.dateTime(t, seconds: true)) }
         }
         let route = routeRows(i)
         if !route.isEmpty {
@@ -210,8 +210,8 @@ struct MessageInfoView: View {
 
     /// What a member did with an own group message, and when.
     private static func state(_ m: MemberReceipt) -> String {
-        if let t = m.readAt { return "Read \(PeerTelemetry.dateTime(t))" }
-        if let t = m.deliveredAt { return "Delivered \(PeerTelemetry.dateTime(t))" }
+        if let t = m.readAt { return "Read \(PeerTelemetry.dateTime(t, seconds: true))" }
+        if let t = m.deliveredAt { return "Delivered \(PeerTelemetry.dateTime(t, seconds: true))" }
         return m.needsUpdate ? "Needs TerraLink 1.3.0" : "Not confirmed yet"
     }
 

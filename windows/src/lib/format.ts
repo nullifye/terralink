@@ -6,8 +6,12 @@ const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-di
 // DD/MM/YYYY in any language; the time stays as Windows shows it.
 const date = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
 
+const timeSeconds = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+
 export const formatTime = (epoch: number) => time.format(new Date(epoch * 1000))
 export const formatDateTime = (epoch: number) => `${date.format(new Date(epoch * 1000))}, ${formatTime(epoch)}`
+/** With seconds, for Message info. */
+export const formatDateTimeSeconds = (epoch: number) => `${date.format(new Date(epoch * 1000))}, ${timeSeconds.format(new Date(epoch * 1000))}`
 
 /** Who has an own group message, in words. */
 export function receiptsLabel(r: GroupReceipts): string {

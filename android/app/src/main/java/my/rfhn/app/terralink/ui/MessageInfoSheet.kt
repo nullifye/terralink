@@ -51,7 +51,7 @@ private fun infoRows(i: MessageInfo): List<Pair<String, String>> = buildList {
 
 /** What a member did with an own group message, and when. */
 private fun memberState(r: MemberReceipt): String {
-    val time = (r.readAt ?: r.deliveredAt)?.let(PeerTelemetry::dateTime)
+    val time = (r.readAt ?: r.deliveredAt)?.let(::infoTime)
     return when {
         r.readAt != null -> "Read $time"
         r.deliveredAt != null -> "Delivered $time"

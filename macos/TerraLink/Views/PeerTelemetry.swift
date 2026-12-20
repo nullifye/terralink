@@ -41,11 +41,13 @@ enum PeerTelemetry {
         TerraLink.relativeTime(epoch: epoch, nowEpoch: UInt64(max(0, now.timeIntervalSince1970))) ?? dateTime(epoch)
     }
 
-    static func dateTime(_ epoch: UInt64) -> String { dateTime(Date(timeIntervalSince1970: TimeInterval(epoch))) }
+    static func dateTime(_ epoch: UInt64, seconds: Bool = false) -> String {
+        dateTime(Date(timeIntervalSince1970: TimeInterval(epoch)), seconds: seconds)
+    }
 
     /// "20/12/2026, 9:05 PM": DD/MM/YYYY in any language, with the time as this Mac shows it.
-    static func dateTime(_ date: Date) -> String {
-        "\(day.string(from: date)), \(DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short))"
+    static func dateTime(_ date: Date, seconds: Bool = false) -> String {
+        "\(day.string(from: date)), \(DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: seconds ? .medium : .short))"
     }
 
     private static let day: DateFormatter = {

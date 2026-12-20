@@ -3,7 +3,7 @@
 <script lang="ts">
   import { call } from '../lib/api'
   import { app } from '../lib/app.svelte'
-  import { formatDateTime } from '../lib/format'
+  import { formatDateTimeSeconds } from '../lib/format'
   import type { MemberReceipt, MessageInfo } from '../lib/types'
   import Dialog from './Dialog.svelte'
   let { messageId }: { messageId: string } = $props()
@@ -21,10 +21,10 @@
   const rows = $derived.by((): [string, string][] => {
     const i = info
     if (!i) return []
-    const out: [string, string][] = [['Sent', formatDateTime(i.sentAt)]]
-    if (i.receivedAt != null) out.push(['Received', formatDateTime(i.receivedAt)])
-    if (i.deliveredAt != null) out.push(['Delivered', formatDateTime(i.deliveredAt)])
-    if (i.readAt != null) out.push(['Read', formatDateTime(i.readAt)])
+    const out: [string, string][] = [['Sent', formatDateTimeSeconds(i.sentAt)]]
+    if (i.receivedAt != null) out.push(['Received', formatDateTimeSeconds(i.receivedAt)])
+    if (i.deliveredAt != null) out.push(['Delivered', formatDateTimeSeconds(i.deliveredAt)])
+    if (i.readAt != null) out.push(['Read', formatDateTimeSeconds(i.readAt)])
     if (i.hops > 0) out.push(['Hops', i.hops === 1 && !i.isOutgoing ? 'Direct' : `${i.hops}`])
     if (i.arrival) out.push(['Arrived', i.arrival])
     if (i.signal) out.push(['Signal', i.signal])
@@ -36,8 +36,8 @@
 
   /** What a member did with an own group message, and when. */
   function memberState(m: MemberReceipt): string {
-    if (m.readAt != null) return `Read ${formatDateTime(m.readAt)}`
-    if (m.deliveredAt != null) return `Delivered ${formatDateTime(m.deliveredAt)}`
+    if (m.readAt != null) return `Read ${formatDateTimeSeconds(m.readAt)}`
+    if (m.deliveredAt != null) return `Delivered ${formatDateTimeSeconds(m.deliveredAt)}`
     return m.needsUpdate ? 'Needs TerraLink 1.3.0' : 'Not confirmed yet'
   }
 
