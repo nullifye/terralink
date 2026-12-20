@@ -173,9 +173,11 @@ mod imp {
         app: AppHandle,
         radio: Option<Radio>,
         watcher: Option<BluetoothLEAdvertisementWatcher>,
-        /// The service. It stays while nothing is advertised, as links run on it.
+        /// The beacon's service.
         provider: Option<GattServiceProvider>,
-        /// What links go through. Empty: this PC can't take any.
+        /// The links' own service. It runs for as long as Bluetooth is on.
+        link_service: Option<Service>,
+        /// What links go through on the beacon's service, for PCs where their own doesn't work.
         characteristics: Vec<GattLocalCharacteristic>,
         /// The payload on air (None = not advertising).
         advertised: Option<Vec<u8>>,
@@ -214,7 +216,10 @@ mod imp {
             b.quiet[1] = change(b.quiet[1]);
         }
         if b.quiet[0] > 0 {
-            // Open links go on.
+            // This also ends links on the beacon's service, but not those on their own.
+            if b.advertised.is_some() {
+                crate::ble_links::log("beacon paused for Quick Share".into());
+            }
             if let Some(p) = &b.provider {
                 let _ = p.StopAdvertising();
             }
@@ -260,6 +265,7 @@ mod imp {
                     radio: None,
                     watcher: None,
                     provider: None,
+                    link_service: None,
                     characteristics: Vec::new(),
                     advertised: None,
                     wanted: None,
@@ -319,6 +325,9 @@ mod imp {
             if let Some(p) = b.provider.take() {
                 let _ = p.StopAdvertising();
             }
+            if let Some((p, _)) = b.link_service.take() {
+                let _ = p.StopAdvertising();
+            }
             b.advertised = None;
         }
     }
@@ -334,6 +343,7 @@ mod imp {
             // The radio took the watcher, the advert and the links with it.
             b.watcher = None;
             b.provider = None;
+            b.link_service = None;
             b.characteristics.clear();
             b.advertised = None;
             b.state.scanning = false;
@@ -393,6 +403,11 @@ mod imp {
         if b.state.listen_only || b.quiet[0] > 0 {
             return;
         }
+        if b.link_service.is_none() && b.wanted.is_some() {
+            b.link_service = crate::ble_links::publish()
+                .inspect_err(|e| crate::ble_links::log(format!("no service of their own for links: {e}")))
+                .ok();
+        }
         if b.provider.is_none() && b.wanted.is_some() {
             match service() {
                 Ok(Some((provider, characteristics))) => {
@@ -409,7 +424,7 @@ mod imp {
                 return emit_state(b);
             }
         }
-        let links = !b.characteristics.is_empty();
+        let links = b.link_service.is_some() || !b.characteristics.is_empty();
         let payload = b.wanted.as_ref().and_then(|(ip, port, id)| encode(ip.as_deref(), *port, id, links));
         if payload == b.advertised {
             return;
@@ -443,7 +458,7 @@ mod imp {
         emit_state(b);
     }
 
-    type Service = (GattServiceProvider, Vec<GattLocalCharacteristic>);
+    pub type Service = (GattServiceProvider, Vec<GattLocalCharacteristic>);
 
     /// The beacon's service, with what links need. None if Windows refuses it.
     fn service() -> windows::core::Result<Option<Service>> {

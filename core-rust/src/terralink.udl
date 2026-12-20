@@ -20,7 +20,8 @@ namespace terralink_core {
     // ---- Bluetooth links (BLE L2CAP, run by the platform) ------------------
     // The platform moves raw stream bytes; the core frames, identifies and routes.
     void set_link_delegate(LinkDelegate delegate);
-    // The characteristics of a Bluetooth link to a PC (see LinkPackets).
+    // The service and characteristics of a Bluetooth link to a PC (see LinkPackets).
+    string link_service_uuid();
     string link_write_uuid();
     string link_answer_uuid();
     // Link ids must not be reused while the app runs. The core sends its hello at once.

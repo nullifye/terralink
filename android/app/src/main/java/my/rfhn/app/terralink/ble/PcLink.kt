@@ -17,6 +17,7 @@ import android.util.Log
 import uniffi.terralink_core.LinkPacket
 import uniffi.terralink_core.LinkPackets
 import uniffi.terralink_core.linkAnswerUuid
+import uniffi.terralink_core.linkServiceUuid
 import uniffi.terralink_core.linkWriteUuid
 import java.io.IOException
 import java.util.UUID
@@ -147,7 +148,9 @@ class PcLink private constructor() : BleLinks.Pipe {
             }
         }
         if (!g.discoverServices() || !succeeded(Kind.SERVICES, ANSWER_MS)) return false
-        val service = g.getService(BleBeacon.SERVICE.uuid)
+        // Their own service stays while Quick Share pauses the PC's beacon; not every PC may have it.
+        val own = g.getService(UUID.fromString(linkServiceUuid()))
+        val service = own ?: g.getService(BleBeacon.SERVICE.uuid)
         val from = service?.getCharacteristic(answer)
         val d = from?.getDescriptor(CCCD)
         out = service?.getCharacteristic(UUID.fromString(linkWriteUuid()))
@@ -166,7 +169,7 @@ class PcLink private constructor() : BleLinks.Pipe {
             g.writeDescriptor(d)
         }
         if (!asked || !succeeded(Kind.DESCRIPTOR, ANSWER_MS)) return false
-        Log.i(TAG, "PC link: packets of $maxPacket")
+        Log.i(TAG, "PC link: packets of $maxPacket, ${if (own != null) "its own" else "the beacon's"} service")
         opened = send(packets.opening(maxPacket.toUInt()))
         return opened
     }
@@ -201,7 +204,10 @@ class PcLink private constructor() : BleLinks.Pipe {
                 p.bytes
             }
             is LinkPacket.Open -> ByteArray(0)
-            is LinkPacket.Close -> null
+            is LinkPacket.Close -> {
+                Log.i(TAG, "PC link: the PC closed it")
+                null
+            }
             is LinkPacket.Broken -> {
                 Log.w(TAG, "PC link: a packet went missing")
                 null
@@ -219,7 +225,11 @@ class PcLink private constructor() : BleLinks.Pipe {
     override fun write(data: ByteArray) {
         for (p in packets.cut(data, maxPacket.toUInt())) {
             val t = SystemClock.elapsedRealtime()
-            if (closing.get() || !send(p)) throw IOException("the PC didn't confirm a packet")
+            if (closing.get()) throw IOException("closed")
+            if (!send(p)) {
+                Log.i(TAG, "PC link: not sent, ${if (gone) "the connection ended" else "the PC didn't confirm"}")
+                throw IOException("the PC didn't confirm a packet")
+            }
             val took = SystemClock.elapsedRealtime() - t
             moved(p.size)
             count++

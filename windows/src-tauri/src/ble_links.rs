@@ -52,7 +52,7 @@ impl Queue {
 }
 
 #[cfg(windows)]
-pub use imp::{close_all, finish, log, serve, start};
+pub use imp::{close_all, finish, log, publish, serve, start};
 
 #[cfg(windows)]
 mod imp {
@@ -68,7 +68,8 @@ mod imp {
     use windows::core::{Result, GUID};
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
         GattCharacteristicProperties, GattCommunicationStatus, GattLocalCharacteristic, GattLocalCharacteristicParameters,
-        GattProtectionLevel, GattServiceProvider, GattSession, GattSessionStatus, GattSessionStatusChangedEventArgs,
+        GattProtectionLevel, GattServiceProvider, GattServiceProviderAdvertisementStatusChangedEventArgs,
+        GattServiceProviderAdvertisingParameters, GattSession, GattSessionStatus, GattSessionStatusChangedEventArgs,
         GattSubscribedClient, GattWriteOption, GattWriteRequestedEventArgs,
     };
     use windows::Foundation::TypedEventHandler;
@@ -224,7 +225,30 @@ mod imp {
         }
     }
 
-    /// Adds the two characteristics to the beacon's service, before it is announced.
+    /// The links' own service. It is never announced: devices find this PC by its beacon, and the
+    /// service once they are connected. The beacon stops at times, such as for Quick Share, and
+    /// Windows then takes its service away from connected devices too.
+    pub fn publish() -> Result<(GattServiceProvider, Vec<GattLocalCharacteristic>)> {
+        let r = GattServiceProvider::CreateAsync(guid(&terralink_core::link_service_uuid()))?.get()?;
+        log(format!("links' own service: {:?}", r.Error()?));
+        let provider = r.ServiceProvider()?;
+        provider.AdvertisementStatusChanged(
+            &TypedEventHandler::<_, GattServiceProviderAdvertisementStatusChangedEventArgs>::new(move |_, args| {
+                if let Some(a) = args.as_ref() {
+                    log(format!("links' own service: {:?}, {:?}", a.Status()?, a.Error()?));
+                }
+                Ok(())
+            }),
+        )?;
+        let characteristics = serve(&provider)?;
+        let params = GattServiceProviderAdvertisingParameters::new()?;
+        params.SetIsDiscoverable(false)?;
+        params.SetIsConnectable(false)?;
+        provider.StartAdvertisingWithParameters(&params)?;
+        Ok((provider, characteristics))
+    }
+
+    /// Adds the two characteristics to a service, before it starts.
     pub fn serve(provider: &GattServiceProvider) -> Result<Vec<GattLocalCharacteristic>> {
         let service = provider.Service()?;
         let add = |id: String, p: GattCharacteristicProperties| -> Result<GattLocalCharacteristic> {

@@ -18,9 +18,15 @@ const NUMBERS: u8 = 0x80;
 const MIN_PACKET: usize = 20;
 const MAX_PACKET: usize = 512;
 
-/// The service that devices announce, as before, with these two in a PC's.
+const SERVICE: &str = "44600000-7465-7272-616c-696e6b000000";
 const WRITE: &str = "44600001-7465-7272-616c-696e6b000000";
 const ANSWER: &str = "44600002-7465-7272-616c-696e6b000000";
+
+/// The service with the two characteristics. A PC never announces it: devices find the PC by its
+/// beacon. The beacon's own service has the same two, for PCs where this one doesn't work.
+pub fn link_service_uuid() -> String {
+    SERVICE.into()
+}
 
 /// The characteristic to write to.
 pub fn link_write_uuid() -> String {
