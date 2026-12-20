@@ -128,7 +128,7 @@ pub fn payload_from_local_name(name: &str) -> Option<Vec<u8>> {
 
 pub use imp::{start, state, stop, update};
 #[cfg(windows)]
-pub use imp::{quiet, Quiet};
+pub use imp::{beacon, quiet, quiets, share, Quiet};
 
 #[cfg(not(windows))]
 mod imp {
@@ -147,6 +147,7 @@ mod imp {
 mod imp {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
@@ -156,8 +157,8 @@ mod imp {
         BluetoothLEAdvertisementWatcherStoppedEventArgs, BluetoothLEScanningMode,
     };
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
-        GattLocalCharacteristic, GattServiceProvider, GattServiceProviderAdvertisementStatusChangedEventArgs,
-        GattServiceProviderAdvertisingParameters,
+        GattLocalCharacteristic, GattServiceProvider, GattServiceProviderAdvertisementStatus,
+        GattServiceProviderAdvertisementStatusChangedEventArgs, GattServiceProviderAdvertisingParameters,
     };
     use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError};
     use windows::Devices::Radios::{Radio, RadioState};
@@ -210,6 +211,28 @@ mod imp {
         }
     }
 
+    /// How many `Quiet` there are.
+    pub fn quiets() -> u32 {
+        BEACON.lock().unwrap().as_ref().map_or(0, |b| b.quiet[0])
+    }
+
+    /// Quick Share announces this PC too, so Windows may refuse the beacon. That says nothing about
+    /// the adapter then.
+    pub fn share(on: bool) {
+        SHARED.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether the beacon is really on air. None if it isn't meant to be.
+    pub fn beacon() -> Option<bool> {
+        let g = BEACON.lock().unwrap();
+        let b = g.as_ref()?;
+        if !b.state.on || b.state.listen_only || b.quiet[0] > 0 || b.wanted.is_none() {
+            return None;
+        }
+        let status = b.provider.as_ref()?.AdvertisementStatus();
+        Some(b.advertised.is_some() && status == Ok(GattServiceProviderAdvertisementStatus::Started))
+    }
+
     fn count(listening: bool, change: fn(u32) -> u32) {
         let mut g = BEACON.lock().unwrap();
         let Some(b) = g.as_mut() else { return };
@@ -240,6 +263,7 @@ mod imp {
 
     static BEACON: Mutex<Option<Beacon>> = Mutex::new(None);
     static STARTED: OnceLock<()> = OnceLock::new();
+    static SHARED: AtomicBool = AtomicBool::new(false);
     /// The address `update` was last given.
     static ADDRESS: Mutex<Option<String>> = Mutex::new(None);
 
@@ -454,6 +478,9 @@ mod imp {
             Ok(()) => {
                 b.advertised = Some(payload);
                 b.state.advertising = true;
+            }
+            Err(e) if SHARED.load(Ordering::SeqCst) => {
+                crate::ble_links::log(format!("no beacon beside Quick Share: {e}"));
             }
             Err(e) => {
                 // Older Windows (before 10 2004) has no service data on a provider. Nobody can find

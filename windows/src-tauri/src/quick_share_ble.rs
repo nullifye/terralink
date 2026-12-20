@@ -315,6 +315,7 @@ type Open = Arc<Mutex<HashMap<String, Sender<Vec<u8>>>>>;
 /// Announces this PC and takes connections, until dropped.
 pub struct Host {
     provider: GattServiceProvider,
+    params: GattServiceProviderAdvertisingParameters,
     open: Open,
     _characteristics: Vec<GattLocalCharacteristic>,
 }
@@ -437,11 +438,28 @@ impl Host {
                 _ => thread::sleep(Duration::from_millis(50)),
             }
         }
-        Ok(Ok(Self { provider, open, _characteristics: vec![full, from, to] }))
+        Ok(Ok(Self { provider, params, open, _characteristics: vec![full, from, to] }))
     }
 }
 
 impl Host {
+    /// On air again after `hide`, or after Windows stopped it.
+    pub fn show(&self) -> Result<()> {
+        if self.on_air() {
+            return Ok(());
+        }
+        self.provider.StartAdvertisingWithParameters(&self.params)
+    }
+
+    pub fn on_air(&self) -> bool {
+        self.provider.AdvertisementStatus() == Ok(GattServiceProviderAdvertisementStatus::Started)
+    }
+
+    /// A device is connected and says something.
+    pub fn busy(&self) -> bool {
+        !lock(&self.open).is_empty()
+    }
+
     /// Nobody new can connect, but open connections go on.
     pub fn hide(&self) {
         let _ = self.provider.StopAdvertising();

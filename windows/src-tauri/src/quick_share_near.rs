@@ -17,6 +17,48 @@ const WEAKEST: i16 = -88;
 /// What phones are called that give no name over Bluetooth, only "Android-" and a random number.
 const NAMELESS: &str = "Android phone";
 
+/// Who announces this PC while it receives: Quick Share, or TerraLink's own beacon, without which no
+/// phone or Mac finds it to exchange messages. Not every adapter can do both at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Turn {
+    /// Both at once.
+    Together,
+    QuickShare,
+    Beacon,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Turn {
+    /// The beacon's turn is longer than the 5.1 s in which a phone listens once.
+    fn lasts(self) -> Duration {
+        Duration::from_secs(match self {
+            Turn::Together => 3,
+            Turn::QuickShare => 10,
+            Turn::Beacon => 6,
+        })
+    }
+
+    /// `quick_share` and `beacon`: which of them are on air. `beacon` is None if it isn't meant to
+    /// be. `busy`: Quick Share is talking to a device or uses the radio. `refused` counts for `Together`, because
+    /// Windows may say no at first and start a moment later.
+    fn next(self, quick_share: bool, beacon: Option<bool>, busy: bool, refused: &mut u32) -> Turn {
+        match self {
+            Turn::Together if quick_share && beacon != Some(false) => {
+                *refused = 0;
+                Turn::Together
+            }
+            Turn::Together => {
+                *refused += 1;
+                if *refused < 2 { Turn::Together } else { Turn::QuickShare }
+            }
+            Turn::QuickShare if busy => Turn::QuickShare,
+            Turn::QuickShare => Turn::Beacon,
+            Turn::Beacon => Turn::QuickShare,
+        }
+    }
+}
+
 /// The devices that Bluetooth hears. `A` is where one was heard, which changes now and then.
 struct Tracker<A> {
     devices: HashMap<String, Heard<A>>,
@@ -168,7 +210,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{nameless, News, Tracker};
+    use super::{nameless, News, Tracker, Turn};
     use crate::quick_share::QuickShare;
     use crate::quick_share_ble as ble;
     use crate::quick_share_wifi::{self as wifi, Wifi};
@@ -176,7 +218,7 @@ mod imp {
     use std::fs::File;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -376,10 +418,15 @@ mod imp {
     /// Lets other devices find this PC by Bluetooth, until dropped. That also ends a transfer that
     /// is still on Bluetooth.
     pub struct Host {
-        host: ble::Host,
-        /// Not every adapter can send TerraLink's own signal too. It's back when receiving ends.
-        _beacon: crate::ble::Quiet,
+        host: Arc<ble::Host>,
+        /// Ends the turns.
+        turns: Mutex<Option<(Sender<()>, thread::JoinHandle<()>)>>,
+        /// No beacon from `hide` until the transfer is over.
+        hidden: Mutex<Option<crate::ble::Quiet>>,
     }
+
+    /// Whether this PC has shown that it can't announce both at once. It isn't tried again then.
+    static APART: AtomicBool = AtomicBool::new(false);
 
     impl Host {
         /// Takes some seconds. None if it doesn't work on this PC, or Bluetooth is off.
@@ -395,7 +442,13 @@ mod imp {
             // First, or Windows refuses for as long as both want to announce: 11 s were lost that way.
             let beacon = crate::ble::quiet(false);
             match ble::Host::start(advert, connected, log) {
-                Ok(host) => Some(Self { host, _beacon: beacon }),
+                Ok(host) => {
+                    let host = Arc::new(host);
+                    let (stop, stopped) = channel();
+                    let of = host.clone();
+                    let turns = thread::spawn(move || take_turns(&of, beacon, &stopped));
+                    Some(Self { host, turns: Mutex::new(Some((stop, turns))), hidden: Mutex::new(None) })
+                }
                 Err(e) => {
                     log(e);
                     None
@@ -405,8 +458,68 @@ mod imp {
 
         /// Nobody new finds this PC, but a transfer goes on.
         pub fn hide(&self) {
+            let quiet = crate::ble::quiet(false);
+            self.end_turns();
+            lock(&self.hidden).get_or_insert(quiet);
             self.host.hide();
         }
+
+        fn end_turns(&self) {
+            if let Some((stop, turns)) = lock(&self.turns).take() {
+                drop(stop);
+                let _ = turns.join();
+            }
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            // Off air before the beacon is back, or Windows may refuse that.
+            self.hide();
+        }
+    }
+
+    /// Until `stopped`: TerraLink's beacon beside Quick Share's announcement or, where Windows
+    /// refuses one of them, in turns with it.
+    fn take_turns(host: &ble::Host, quiet: crate::ble::Quiet, stopped: &Receiver<()>) {
+        let say = |s: &str| {
+            log(s.into());
+            crate::ble_links::log(s.into());
+        };
+        let (mut quiet, mut refused) = (Some(quiet), 0);
+        let mut turn = if APART.load(Ordering::SeqCst) { Turn::QuickShare } else { Turn::Together };
+        crate::ble::share(true);
+        if turn == Turn::Together {
+            say("beacon and Quick Share: trying both");
+        }
+        loop {
+            match turn {
+                Turn::Together => quiet = None,
+                Turn::QuickShare => {
+                    quiet.get_or_insert_with(|| crate::ble::quiet(false));
+                    if let Err(e) = host.show() {
+                        log(format!("not announced again: {e}"));
+                    }
+                }
+                Turn::Beacon => {
+                    host.hide();
+                    quiet = None;
+                }
+            }
+            if !matches!(stopped.recv_timeout(turn.lasts()), Err(RecvTimeoutError::Timeout)) {
+                break;
+            }
+            let (on_air, beacon) = (host.on_air(), crate::ble::beacon());
+            let next = turn.next(on_air, beacon, host.busy() || crate::ble::quiets() > 1, &mut refused);
+            if turn == Turn::Together && next != turn {
+                say(&format!("beacon and Quick Share take turns: beacon {beacon:?}, Quick Share {on_air}"));
+                APART.store(true, Ordering::SeqCst);
+            } else if turn == Turn::Beacon && beacon == Some(false) {
+                crate::ble_links::log("no beacon in its turn".into());
+            }
+            turn = next;
+        }
+        crate::ble::share(false);
     }
 }
 
@@ -420,6 +533,26 @@ mod tests {
 
     fn header(version: u32) -> NearbyBluetooth {
         NearbyBluetooth::Ask { psm: 0, version }
+    }
+
+    #[test]
+    fn announces_both_where_windows_can() {
+        let mut refused = 0;
+        // "No" at first doesn't count, nor does a beacon that isn't meant to be on air.
+        for (beacon, quick_share) in [(Some(false), true), (Some(true), true), (Some(true), false), (None, true)] {
+            assert_eq!(Turn::Together.next(quick_share, beacon, false, &mut refused), Turn::Together);
+        }
+        assert_eq!(Turn::Together.next(true, Some(false), false, &mut refused), Turn::Together);
+        assert_eq!(Turn::Together.next(true, Some(false), false, &mut refused), Turn::QuickShare);
+    }
+
+    #[test]
+    fn takes_turns_where_it_cannot() {
+        let mut refused = 2;
+        assert_eq!(Turn::QuickShare.next(true, None, false, &mut refused), Turn::Beacon);
+        assert_eq!(Turn::Beacon.next(false, Some(true), false, &mut refused), Turn::QuickShare);
+        // Going off air would end a connection.
+        assert_eq!(Turn::QuickShare.next(true, None, true, &mut refused), Turn::QuickShare);
     }
 
     #[test]
