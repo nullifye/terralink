@@ -659,7 +659,7 @@ struct MessageBubble: View {
     let message: ChatMessage
     let showSender: Bool
     var highlighted = false
-    /// Delivery marks; group messages have none (they are flooded without confirmations).
+    /// The mark of a direct message; own group messages show `GroupMark` instead.
     var showStatus = true
     /// Info, Delete and Cancel sending in the context menu, when set.
     var onAction: ((MessageAction) -> Void)?
@@ -689,7 +689,9 @@ struct MessageBubble: View {
                     Text("·")
                     Text(message.hops <= 1 ? "Direct" : "\(message.hops) hops")
                 }
-                if message.isOutgoing && showStatus {
+                if message.isOutgoing, let r = message.receipts {
+                    GroupMark(receipts: r)
+                } else if message.isOutgoing && showStatus {
                     StatusMark(status: message.status)
                 }
             }
@@ -842,6 +844,37 @@ struct StatusMark: View {
                 .help("In a mailbox — another device keeps it until the recipient is back")
                 .accessibilityLabel("In a mailbox")
         }
+    }
+}
+
+/// An own group message: / and how many members have it, // when all do, /// when all read it.
+struct GroupMark: View {
+    let receipts: GroupReceipts
+
+    var body: some View {
+        let label = receipts.label
+        if receipts.read >= receipts.members {
+            Slashes(count: 3, color: .accentColor).help(label).accessibilityLabel(label)
+        } else if receipts.delivered >= receipts.members {
+            Slashes(count: 2, color: .green).help(label).accessibilityLabel(label)
+        } else {
+            HStack(spacing: 4) {
+                Slashes(count: 1, color: .secondary)
+                Text("\(receipts.delivered) of \(receipts.members)")
+            }
+            .help(label)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+        }
+    }
+}
+
+extension GroupReceipts {
+    /// Who has the message, in words.
+    var label: String {
+        if read >= members { return "Read by everyone" }
+        if delivered >= members { return "Delivered to everyone" }
+        return "\(delivered) of \(members) members have it"
     }
 }
 
@@ -1055,7 +1088,7 @@ struct LoraBanner: View {
     }
 }
 
-/// Under a group chat's header: group messages aren't confirmed, or this device has left.
+/// Under a group chat's header: those who are away get the messages later, or this device has left.
 struct GroupBanner: View {
     let left: Bool
 
@@ -1063,7 +1096,7 @@ struct GroupBanner: View {
         HStack(spacing: 8) {
             Image(systemName: left ? "person.crop.circle.badge.xmark" : "info.circle").foregroundColor(.secondary)
             Text(left ? "You're no longer in this group. Its history stays here, read-only."
-                      : "Group messages aren't confirmed; members who are away may get them up to a day later.")
+                      : "Members who are away may get messages up to a day later.")
                 .font(.callout)
             Spacer()
         }

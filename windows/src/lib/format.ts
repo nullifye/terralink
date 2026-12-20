@@ -1,12 +1,19 @@
 // Small display helpers. Wording about peers comes from the core (PeerInfo.status); these only
 // pick colours and format times the Windows way.
-import type { BatteryLevel, Message, PeerInfo, RouteKind, VoiceInfo } from './types'
+import type { BatteryLevel, GroupReceipts, Message, PeerInfo, RouteKind, VoiceInfo } from './types'
 
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
 export const formatTime = (epoch: number) => time.format(new Date(epoch * 1000))
 export const formatDateTime = (epoch: number) => dateTime.format(new Date(epoch * 1000))
+
+/** Who has an own group message, in words. */
+export function receiptsLabel(r: GroupReceipts): string {
+  if (r.read >= r.members) return 'Read by everyone'
+  if (r.delivered >= r.members) return 'Delivered to everyone'
+  return `${r.delivered} of ${r.members} members have it`
+}
 
 /** True when another device brought `m` so late that it belongs before `last`. */
 export const isLate = (m: Message, last?: Message) => !m.isOutgoing && !!last && m.timestampEpoch + 120 < last.timestampEpoch

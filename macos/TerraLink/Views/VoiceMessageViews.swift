@@ -176,6 +176,15 @@ struct MessageInfoView: View {
             info = model.messageInfo(messageId)
             loaded = true
         }
+        // More members can confirm while it is open.
+        .onChange(of: receipts) { _ in info = model.messageInfo(messageId) }
+    }
+
+    private var receipts: GroupReceipts? {
+        for list in model.messages.values {
+            if let m = list.first(where: { $0.messageId == messageId }) { return m.receipts }
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -192,6 +201,18 @@ struct MessageInfoView: View {
                 ForEach(route, id: \.0) { r in InfoRow(r.0, r.1) }
             }
         }
+        if !i.members.isEmpty {
+            InfoSection("Members") {
+                ForEach(i.members, id: \.peerId) { m in InfoRow(m.displayName, Self.state(m)) }
+            }
+        }
+    }
+
+    /// What a member did with an own group message, and when.
+    private static func state(_ m: MemberReceipt) -> String {
+        if let t = m.readAt { return "Read \(PeerTelemetry.dateTime(t))" }
+        if let t = m.deliveredAt { return "Delivered \(PeerTelemetry.dateTime(t))" }
+        return m.needsUpdate ? "Needs TerraLink 1.3.0" : "Not confirmed yet"
     }
 
     private func routeRows(_ i: MessageInfo) -> [(String, String)] {

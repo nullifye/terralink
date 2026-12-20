@@ -66,7 +66,10 @@ final class CoreEventBridge: NodeEventHandler {
         DispatchQueue.main.async { self.model?.messageReceived(message) }
     }
     func onMessageStatus(messageId: String, status: DeliveryStatus) {
-        DispatchQueue.main.async { self.model?.messageStatus(messageId, status) }
+        DispatchQueue.main.async { self.model?.changeMessage(messageId) { $0.status = status } }
+    }
+    func onGroupReceipts(messageId: String, receipts: GroupReceipts) {
+        DispatchQueue.main.async { self.model?.changeMessage(messageId) { $0.receipts = receipts } }
     }
     func onCallStateChanged(peerId: String, state: CallState, mode: CallMode, groupId: String?) {
         DispatchQueue.main.async { self.model?.callStateChanged(peerId, state, mode, groupId) }
@@ -937,10 +940,10 @@ final class AppModel: ObservableObject {
         markSeen(sel)
     }
 
-    fileprivate func messageStatus(_ id: String, _ status: DeliveryStatus) {
+    fileprivate func changeMessage(_ id: String, _ change: (inout ChatMessage) -> Void) {
         for (key, var list) in messages {
             if let i = list.firstIndex(where: { $0.messageId == id }) {
-                list[i].status = status
+                change(&list[i])
                 messages[key] = list
                 return
             }

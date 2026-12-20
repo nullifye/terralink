@@ -119,6 +119,25 @@ export interface Message {
   location: SharedLocation | null
   /** A voice message (`text` is then empty); its audio comes from `voice_clip`. */
   voice: VoiceInfo | null
+  /** Who has an own group message; null for other messages, and those sent before 1.3.0. */
+  receipts: GroupReceipts | null
+}
+
+/** How many of the members a group message was sent to have it, and how many read it. */
+export interface GroupReceipts {
+  members: number
+  delivered: number
+  read: number
+}
+
+/** One member in the Message Info of an own group message (times in epoch seconds). */
+export interface MemberReceipt {
+  peerId: string
+  displayName: string
+  deliveredAt: number | null
+  readAt: number | null
+  /** Runs a version older than 1.3.0, which doesn't confirm group messages. */
+  needsUpdate: boolean
 }
 
 /** What a ping found; `rttMs` null = no reply in time. */
@@ -146,6 +165,8 @@ export interface MessageInfo {
   attempts: number
   fromMailbox: boolean
   mailboxHolders: number
+  /** Own group messages: every member it was sent to, those who read it first. */
+  members: MemberReceipt[]
 }
 
 /** Mail this PC keeps for others. */

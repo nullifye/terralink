@@ -5,7 +5,7 @@ use crate::AppState;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use terralink_core::{
-    split_location, AlertKind, AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, LoudAlert, NodeEventHandler, PeerInfo,
+    split_location, AlertKind, AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, GroupReceipts, LoudAlert, NodeEventHandler, PeerInfo,
     SharedLocation,
 };
 
@@ -35,6 +35,13 @@ pub fn ui_messages(list: Vec<ChatMessage>) -> Vec<UiMessage> {
 struct StatusEvent {
     message_id: String,
     status: DeliveryStatus,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ReceiptsEvent {
+    message_id: String,
+    receipts: GroupReceipts,
 }
 
 #[derive(Serialize, Clone)]
@@ -95,6 +102,10 @@ impl NodeEventHandler for Bridge {
 
     fn on_message_status(&self, message_id: String, status: DeliveryStatus) {
         let _ = self.app.emit("status", StatusEvent { message_id, status });
+    }
+
+    fn on_group_receipts(&self, message_id: String, receipts: GroupReceipts) {
+        let _ = self.app.emit("group-receipts", ReceiptsEvent { message_id, receipts });
     }
 
     fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode, group_id: Option<String>) {

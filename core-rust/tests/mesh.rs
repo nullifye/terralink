@@ -8,7 +8,7 @@ use std::{
 };
 use terralink_core::{
     meshtastic::{encode_from_radio as fake_radio, BROADCAST},
-    ActiveSos, AlertKind, AlertState, CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, GroupInfo, LinkDelegate, LinkKind, LoudAlert, Node,
+    ActiveSos, AlertKind, AlertState, CallMode, CallOutcome, CallState, ChatMessage, DeliveryStatus, GroupInfo, GroupReceipts, LinkDelegate, LinkKind, LoudAlert, Node,
     NodeConfig, NodeEventHandler, PeerInfo, RadioDelegate, SharedLocation, SoundMode, TerraLinkError, FRAME_SAMPLES,
 };
 
@@ -17,6 +17,7 @@ struct Recorder {
     peers: Mutex<Vec<PeerInfo>>,
     messages: Mutex<Vec<ChatMessage>>,
     statuses: Mutex<Vec<(String, DeliveryStatus)>>,
+    receipts: Mutex<Vec<(String, GroupReceipts)>>,
     calls: Mutex<Vec<(String, CallState)>>,
     /// The group of each call state change, in step with `calls`.
     call_groups: Mutex<Vec<Option<String>>>,
@@ -53,6 +54,9 @@ impl NodeEventHandler for Recorder {
     }
     fn on_message_status(&self, id: String, status: DeliveryStatus) {
         self.statuses.lock().unwrap().push((id, status));
+    }
+    fn on_group_receipts(&self, id: String, receipts: GroupReceipts) {
+        self.receipts.lock().unwrap().push((id, receipts));
     }
     fn on_call_state_changed(&self, peer: String, state: CallState, _mode: CallMode, group_id: Option<String>) {
         self.calls.lock().unwrap().push((peer, state));
@@ -2215,4 +2219,147 @@ fn two_gateways_share_one_lora_mesh() {
         let id = v[0].0.send_broadcast_message(&format!("Anyone there {broken}")).unwrap();
         wait_until("it arrives anyway", Duration::from_secs(10), || v[3].1.got(&id));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Receipts for group messages (1.3.0)
+// ---------------------------------------------------------------------------
+
+/// (members, delivered, read) of an own group message, as its chat shows it.
+fn receipts_of(n: &Node, gid: &str, id: &str) -> Option<(u32, u32, u32)> {
+    n.group_history(gid, None, 50).into_iter().find(|m| m.message_id == id)?.receipts.map(|r| (r.members, r.delivered, r.read))
+}
+
+fn new_node(name: &str, app: &str) -> (Arc<Node>, Arc<Recorder>) {
+    let (n, r) = start_in(name, &temp_dir(name), 0, app);
+    (Arc::new(n), r)
+}
+
+#[test]
+fn group_messages_show_who_has_and_who_read_them() {
+    // A — B — C on 1.3.0, and an older D beside A.
+    let mut v = chain(&["RcptAlpha", "RcptBravo", "RcptCharlie"], "1.3.0");
+    let old = new_node("RcptDelta", "1.2.1");
+    old.0.register_external_peer("127.0.0.1", v[0].0.port()).unwrap();
+    wait_hops(&v[0].0, old.0.peer_id(), 1);
+    wait_hops(&v[0].0, v[2].0.peer_id(), 2);
+    v.push(old);
+    let gid = make_group(&v);
+    let ((a, ra), (b, rb), (c, rc), (d, rd)) = (&v[0], &v[1], &v[2], &v[3]);
+
+    // An older sender gets no receipts.
+    let from_old = d.send_group_message(&gid, "from an older version").unwrap();
+    wait_until("all have it", Duration::from_secs(15), || [ra, rb, rc].iter().all(|r| r.got(&from_old)));
+    thread::sleep(Duration::from_secs(6));
+    assert!(rd.receipts.lock().unwrap().is_empty());
+    // (This D would confirm, having the new code; a real one can't.)
+    d.stop();
+    wait_until("A loses D", Duration::from_secs(20), || hops_to(a, d.peer_id()).is_none());
+
+    let id = a.send_group_message(&gid, "who has this?").unwrap();
+    assert_eq!(receipts_of(a, &gid, &id), Some((3, 0, 0)), "nobody yet");
+    let shown = ra.messages.lock().unwrap().iter().find(|m| m.message_id == id).cloned().unwrap();
+    assert_eq!(shown.receipts, Some(GroupReceipts { members: 3, delivered: 0, read: 0 }));
+    wait_until("B and C confirm", Duration::from_secs(20), || receipts_of(a, &gid, &id) == Some((3, 2, 0)));
+
+    // Info names everyone.
+    let info = a.message_info(&id).unwrap();
+    let member = |i: &terralink_core::MessageInfo, n: &Node| i.members.iter().find(|m| m.peer_id == n.peer_id()).cloned().unwrap();
+    assert_eq!(info.members.len(), 3);
+    let (mb, md) = (member(&info, b), member(&info, d));
+    assert!(mb.delivered_at.is_some() && mb.read_at.is_none() && !mb.needs_update);
+    assert_eq!(mb.display_name, "RcptBravo");
+    assert!(md.delivered_at.is_none() && md.needs_update);
+
+    // C reads it. B does too, but doesn't tell.
+    b.set_read_receipts(false);
+    b.mark_group_read(&gid);
+    c.mark_group_read(&gid);
+    wait_until("C read it", Duration::from_secs(20), || receipts_of(a, &gid, &id) == Some((3, 2, 1)));
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(receipts_of(a, &gid, &id), Some((3, 2, 1)));
+    let info = a.message_info(&id).unwrap();
+    assert_eq!(info.members[0].peer_id, c.peer_id(), "those who read it come first");
+    // The app heard of each step once, the last one being what the chat shows.
+    let told: Vec<(u32, u32)> =
+        ra.receipts.lock().unwrap().iter().filter(|(m, _)| *m == id).map(|(_, r)| (r.delivered, r.read)).collect();
+    assert_eq!(told, [(1, 0), (2, 0), (2, 1)]);
+
+    // Only the sender learns any of it, and only for own messages.
+    for (n, r) in [(b, rb), (c, rc)] {
+        assert_eq!(receipts_of(n, &gid, &id), None);
+        assert!(r.receipts.lock().unwrap().is_empty());
+        assert!(n.message_info(&id).unwrap().members.is_empty());
+    }
+
+    // A voice message counts the same way.
+    let clip = c.send_group_voice_message(&gid, &speech(3.0)).unwrap().message_id;
+    assert_eq!(receipts_of(c, &gid, &clip), Some((3, 0, 0)));
+    wait_until("A and B have the clip", Duration::from_secs(20), || receipts_of(c, &gid, &clip) == Some((3, 2, 0)));
+}
+
+#[test]
+fn a_member_who_was_away_confirms_later() {
+    let (adir, cdir) = (temp_dir("AwayAlpha"), temp_dir("AwayCharlie"));
+    let at = |name: &str, dir: &str| {
+        let (n, r) = start_in(name, dir, 0, "1.3.0");
+        (Arc::new(n), r)
+    };
+    let (a, b, c) = (at("AwayAlpha", &adir), new_node("AwayBravo", "1.3.0"), at("AwayCharlie", &cdir));
+    for n in [&a, &c] {
+        n.0.register_external_peer("127.0.0.1", b.0.port()).unwrap();
+    }
+    wait_hops(&a.0, c.0.peer_id(), 2);
+    let gid = make_group(&[a.clone(), b.clone(), c.clone()]);
+
+    // C is off when A writes, and gets the message from B, who carried it.
+    c.0.stop();
+    wait_until("A loses C", Duration::from_secs(20), || hops_to(&a.0, c.0.peer_id()).is_none());
+    let id = a.0.send_group_message(&gid, "see you at the bridge").unwrap();
+    wait_until("B confirms", Duration::from_secs(20), || receipts_of(&a.0, &gid, &id) == Some((2, 1, 0)));
+    let (c, rc) = at("AwayCharlie", &cdir);
+    c.register_external_peer("127.0.0.1", b.0.port()).unwrap();
+    wait_until("C gets it", Duration::from_secs(30), || rc.got(&id));
+    wait_until("C confirms", Duration::from_secs(30), || receipts_of(&a.0, &gid, &id) == Some((2, 2, 0)));
+
+    // A goes off right after writing: the receipts wait for it, on disk too.
+    let id = a.0.send_group_message(&gid, "battery is low").unwrap();
+    wait_until("both have it", Duration::from_secs(10), || rc.got(&id) && b.1.got(&id));
+    a.0.stop();
+    c.mark_group_read(&gid);
+    let cport = c.port();
+    c.stop();
+    thread::sleep(Duration::from_secs(2));
+    let (c, _rc) = {
+        let (n, r) = start_in("AwayCharlie", &cdir, cport, "1.3.0");
+        (Arc::new(n), r)
+    };
+    c.register_external_peer("127.0.0.1", b.0.port()).unwrap();
+    let (a, _) = at("AwayAlpha", &adir);
+    a.register_external_peer("127.0.0.1", b.0.port()).unwrap();
+    wait_until("B has it and C read it", Duration::from_secs(40), || receipts_of(&a, &gid, &id) == Some((2, 2, 1)));
+}
+
+#[test]
+fn group_receipts_stay_off_lora() {
+    let mesh = FakeMesh::new(0);
+    let (x, rx) = new_node("RcptLoraX", "1.3.0");
+    let (y, ry) = new_node("RcptLoraY", "1.3.0");
+    mesh.attach(&x, 1);
+    mesh.attach(&y, 1);
+    wait_until("X and Y meet on LoRa", Duration::from_secs(20), || {
+        peer_kind(&x, y.peer_id()) == Some((1, LinkKind::Lora)) && peer_kind(&y, x.peer_id()) == Some((1, LinkKind::Lora))
+    });
+    trust(&x, &[&y]);
+    let gid = x.create_group("Far", &[y.peer_id().to_string()]).unwrap().group_id;
+    wait_until("Y joins", Duration::from_secs(40), || member_count(&ry, &gid) == 2);
+    let id = x.send_group_message(&gid, "over the hill").unwrap();
+    wait_until("Y has it", Duration::from_secs(40), || ry.got(&id));
+    y.mark_group_read(&gid);
+    thread::sleep(Duration::from_secs(8));
+    assert_eq!(receipts_of(&x, &gid, &id), Some((1, 0, 0)));
+    assert!(rx.receipts.lock().unwrap().is_empty());
+    // They meet on Wi-Fi: now it can be said.
+    y.register_external_peer("127.0.0.1", x.port()).unwrap();
+    wait_until("X hears that Y read it", Duration::from_secs(30), || receipts_of(&x, &gid, &id) == Some((1, 1, 1)));
 }

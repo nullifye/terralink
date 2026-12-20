@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, Node, NodeConfig, NodeEventHandler, PeerInfo, SoundMode,
+    CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, GroupReceipts, Node, NodeConfig, NodeEventHandler, PeerInfo, SoundMode,
     FRAME_SAMPLES, SAMPLE_RATE,
 };
 
@@ -89,6 +89,10 @@ impl NodeEventHandler for CliHandler {
             DeliveryStatus::Held => "✉ held",
         };
         println!("\n[status] {} {mark} {:?}", short(&id), status);
+        prompt();
+    }
+    fn on_group_receipts(&self, id: String, r: GroupReceipts) {
+        println!("\n[group] {}: {} of {} have it, {} read it", short(&id), r.delivered, r.members, r.read);
         prompt();
     }
     fn on_call_participants(&self, participants: Vec<String>) {

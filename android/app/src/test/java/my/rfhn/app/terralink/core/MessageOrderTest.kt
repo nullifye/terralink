@@ -8,7 +8,7 @@ import uniffi.terralink_core.DeliveryStatus
 class MessageOrderTest {
     private fun msg(id: String, at: Int, mine: Boolean = false) = ChatMessage(
         messageId = id, senderId = "a", senderName = "A", recipientId = null, text = id, timestampEpoch = at.toULong(),
-        hops = 1u, isOutgoing = mine, status = DeliveryStatus.DELIVERED, call = null, isRequest = false, groupId = null, voice = null,
+        hops = 1u, isOutgoing = mine, status = DeliveryStatus.DELIVERED, call = null, isRequest = false, groupId = null, voice = null, receipts = null,
     )
 
     private val shown = listOf(msg("x", 1000), msg("y", 2000), msg("z", 3000))

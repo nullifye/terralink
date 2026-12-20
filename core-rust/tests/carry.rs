@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, LoudAlert, Node, NodeConfig, NodeEventHandler, PeerInfo,
+    AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, GroupReceipts, LoudAlert, Node, NodeConfig, NodeEventHandler, PeerInfo,
 };
 
 #[derive(Default)]
@@ -34,6 +34,7 @@ impl NodeEventHandler for Recorder {
         self.messages.lock().unwrap().push(message);
     }
     fn on_message_status(&self, _: String, _: DeliveryStatus) {}
+    fn on_group_receipts(&self, _: String, _: GroupReceipts) {}
     fn on_call_state_changed(&self, _: String, _: CallState, _: CallMode, _: Option<String>) {}
     fn on_remote_ptt(&self, _: String, _: bool) {}
     fn on_call_participants(&self, _: Vec<String>) {}

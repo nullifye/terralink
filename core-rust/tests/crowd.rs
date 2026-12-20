@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, LoudAlert, Node, NodeConfig, NodeEventHandler, PeerInfo,
+    AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, GroupReceipts, LoudAlert, Node, NodeConfig, NodeEventHandler, PeerInfo,
 };
 
 #[derive(Default)]
@@ -30,6 +30,7 @@ impl NodeEventHandler for Inbox {
         self.0.lock().unwrap().push(message.message_id);
     }
     fn on_message_status(&self, _id: String, _status: DeliveryStatus) {}
+    fn on_group_receipts(&self, _id: String, _receipts: GroupReceipts) {}
     fn on_call_state_changed(&self, _peer: String, _state: CallState, _mode: CallMode, _group_id: Option<String>) {}
     fn on_remote_ptt(&self, _peer: String, _talking: bool) {}
     fn on_call_participants(&self, _participants: Vec<String>) {}
@@ -222,4 +223,44 @@ fn a_line_of_groups_five_hops_long() {
     let copies = (traffic(&line).0 - before.0) as f64 / MESSAGES as f64;
     println!("five hops: {:.0} % arrived, {copies} copies per broadcast among {} devices", share * 100.0, line.len());
     assert!(share >= 0.85, "only {:.0} % arrived", share * 100.0);
+}
+
+#[test]
+fn receipts_of_a_group_of_twenty() {
+    const N: usize = 20;
+    let room: Vec<Device> = (0..N).map(|i| device(&format!("Member {i:02}"), "1.3.0")).collect();
+    connect_all(&room);
+    settle_room(&room);
+    let admin = &room[0].node;
+    let ids: Vec<String> = room[1..].iter().map(|d| d.node.peer_id().to_string()).collect();
+    for id in &ids {
+        admin.set_peer_trusted(id, true).unwrap();
+    }
+    let gid = admin.create_group("Everyone", &ids).unwrap().group_id;
+    wait_until("everyone joins", Duration::from_secs(30), || {
+        room.iter().all(|d| d.node.group_info(&gid).is_some_and(|g| g.members.len() == N))
+    });
+    thread::sleep(BEAT * 2);
+
+    let packets = || room.iter().map(|d| d.node.direct_copies()).sum::<u64>();
+    let delivered = |d: &Device, id: &str| {
+        d.node.group_history(&gid, None, 20).iter().find(|m| m.message_id == id).and_then(|m| m.receipts).map_or(0, |r| r.delivered)
+    };
+    // Someone who has no keys with most of the others yet, then again, then five at once.
+    let sender = &room[7];
+    let mut cost = Vec::new();
+    for n in [1, 1, 5] {
+        let before = packets();
+        let sent: Vec<String> = (0..n).map(|i| sender.node.send_group_message(&gid, &format!("Message {i}")).unwrap()).collect();
+        wait_until("every member confirms", Duration::from_secs(20), || {
+            sent.iter().all(|id| delivered(sender, id) == N as u32 - 1)
+        });
+        thread::sleep(Duration::from_millis(500));
+        cost.push(packets() - before);
+    }
+    println!("group of {N}: {} packets for the first message's receipts, {} for the next, {} for five at once", cost[0], cost[1], cost[2]);
+    // One packet per member, and three more for new keys (a handshake), however many messages.
+    let members = N as u64 - 1;
+    assert!(cost[0] <= members * 4 + 4, "{cost:?}");
+    assert!(cost[1] <= members + 2 && cost[2] <= members * 2, "{cost:?}");
 }

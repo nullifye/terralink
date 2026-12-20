@@ -106,7 +106,7 @@ function msg(m: Partial<Message>): Message {
   return {
     messageId: crypto.randomUUID(), senderId: me.peerId, senderName: me.displayName, recipientId: null, text: '',
     timestampEpoch: now(), hops: 0, isOutgoing: true, status: 'sent', call: null, isRequest: false, groupId: null,
-    body: '', location: null, voice: null, ...m,
+    body: '', location: null, voice: null, receipts: null, ...m,
   }
 }
 
@@ -147,10 +147,12 @@ const groups: GroupInfo[] = [
 const relief = groups[0].groupId
 const watch = groups[1].groupId
 history[relief] = [
-  msg({ groupId: relief, timestampEpoch: now() - 3000, body: 'Team: meet at the school hall at 5.' }),
+  msg({ groupId: relief, timestampEpoch: now() - 3000, body: 'Team: meet at the school hall at 5.', receipts: { members: 3, delivered: 3, read: 3 } }),
+  msg({ groupId: relief, timestampEpoch: now() - 2900, body: 'Bring torches.', receipts: { members: 3, delivered: 3, read: 1 } }),
   msg({ groupId: relief, senderId: aina.peerId, senderName: aina.displayName, isOutgoing: false, hops: 1, timestampEpoch: now() - 2700, body: 'Bringing the generator fuel.' }),
   msg({ groupId: relief, timestampEpoch: now() - 2400, call: { mode: 'pushToTalk', outcome: 'completed', durationSecs: 96 } }),
   msg({ groupId: relief, senderId: peers[2].peerId, senderName: 'Siti', isOutgoing: false, hops: 2, timestampEpoch: now() - 300, body: 'Road by the river is closed, take the hill road.' }),
+  msg({ groupId: relief, timestampEpoch: now() - 200, body: 'Thanks, taking the hill road.', receipts: { members: 3, delivered: 1, read: 1 } }),
 ]
 history[watch] = [
   msg({ groupId: watch, senderId: aina.peerId, senderName: aina.displayName, isOutgoing: false, hops: 1, timestampEpoch: now() - 7200, body: 'Night patrol starts at 10.' }),
@@ -303,6 +305,12 @@ export function invoke(cmd: string, a: any): unknown {
         deliveredAt: m.isOutgoing && (m.status === 'delivered' || m.status === 'read') ? m.timestampEpoch + 3 : null,
         readAt: m.status === 'read' ? m.timestampEpoch + 40 : null, hops: m.hops, arrival: m.isOutgoing ? null : 'Wi-Fi, direct',
         signal: null, attempts: m.isOutgoing ? 1 : 0, fromMailbox: false, mailboxHolders: m.status === 'held' ? 1 : 0,
+        members: !m.receipts ? [] : (group(m.groupId!)?.members ?? []).filter((x) => !x.isMe).map((x, i) => ({
+          peerId: x.peerId, displayName: x.displayName,
+          deliveredAt: i < m.receipts!.delivered ? m.timestampEpoch + 4 + i : null,
+          readAt: i < m.receipts!.read ? m.timestampEpoch + 60 + i : null,
+          needsUpdate: i === 2 && i >= m.receipts!.delivered,
+        })),
       }
     }
     case 'ping_peer': {
@@ -368,9 +376,13 @@ export function invoke(cmd: string, a: any): unknown {
       return null
     }
     case 'send_group_message': {
-      const m = msg({ groupId: a.groupId, body: a.text.trim(), text: a.text.trim() })
+      const members = (group(a.groupId)?.members.length ?? 1) - 1
+      const m = msg({ groupId: a.groupId, body: a.text.trim(), text: a.text.trim(), receipts: { members, delivered: 0, read: 0 } })
       ;(history[a.groupId] ??= []).push(m)
       setTimeout(() => emit('message', m), 50)
+      for (let n = 1; n <= members; n++) {
+        setTimeout(() => emit('group-receipts', { messageId: m.messageId, receipts: { members, delivered: n, read: 0 } }), 1500 * n)
+      }
       return m.messageId
     }
     case 'group_history':

@@ -419,7 +419,7 @@ pub fn delete_group(group_id: String) -> Res<()> {
     core::delete_group(group_id).map_err(err)
 }
 
-/// Floods a message to the group (not confirmed). Returns its message id.
+/// Floods a message to the group. Returns its message id.
 #[tauri::command]
 pub fn send_group_message(group_id: String, text: String) -> Res<String> {
     core::send_group_message(group_id, text.trim().to_string()).map_err(err)

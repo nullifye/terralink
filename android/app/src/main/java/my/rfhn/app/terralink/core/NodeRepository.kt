@@ -30,6 +30,7 @@ import uniffi.terralink_core.CallStats
 import uniffi.terralink_core.ChatMessage
 import uniffi.terralink_core.DeliveryStatus
 import uniffi.terralink_core.GroupInfo
+import uniffi.terralink_core.GroupReceipts
 import uniffi.terralink_core.LocalIdentity
 import uniffi.terralink_core.LoudAlert
 import uniffi.terralink_core.MailboxUsage
@@ -889,11 +890,16 @@ object NodeRepository {
             }
         }
 
-        override fun onMessageStatus(messageId: String, status: DeliveryStatus) {
+        override fun onMessageStatus(messageId: String, status: DeliveryStatus) =
+            changeMessage(messageId) { it.copy(status = status) }
+
+        override fun onGroupReceipts(messageId: String, receipts: GroupReceipts) =
+            changeMessage(messageId) { it.copy(receipts = receipts) }
+
+        private fun changeMessage(id: String, change: (ChatMessage) -> ChatMessage) {
             _messages.update { all ->
                 all.mapValues { (_, list) ->
-                    if (list.none { it.messageId == messageId }) list
-                    else list.map { if (it.messageId == messageId) it.copy(status = status) else it }
+                    if (list.none { it.messageId == id }) list else list.map { if (it.messageId == id) change(it) else it }
                 }
             }
         }

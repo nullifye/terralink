@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.ChatMessage
+import uniffi.terralink_core.MemberReceipt
 import uniffi.terralink_core.MessageInfo
 import java.text.DateFormat
 import java.util.Date
@@ -51,6 +52,19 @@ private fun infoRows(i: MessageInfo): List<Pair<String, String>> = buildList {
     if (holders > 0) add((if (holders == 1) "Kept in 1 mailbox" else "Kept in $holders mailboxes") to "")
 }
 
+private val memberTimeFmt: DateFormat = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+
+/** What a member did with an own group message, and when. */
+private fun memberState(r: MemberReceipt): String {
+    val time = (r.readAt ?: r.deliveredAt)?.let { memberTimeFmt.format(Date(it.toLong() * 1000)) }
+    return when {
+        r.readAt != null -> "Read $time"
+        r.deliveredAt != null -> "Delivered $time"
+        r.needsUpdate -> "Needs TerraLink 1.3.0"
+        else -> "Not confirmed yet"
+    }
+}
+
 /** "Info" from a message's menu: when it was sent, received, delivered and read, and how it travelled. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -58,7 +72,7 @@ fun MessageInfoSheet(m: ChatMessage, onDismiss: () -> Unit) {
     var info by remember { mutableStateOf<MessageInfo?>(null) }
     var loaded by remember { mutableStateOf(false) }
     // Reload when the message's status changes while the sheet is open.
-    LaunchedEffect(m.messageId, m.status) {
+    LaunchedEffect(m.messageId, m.status, m.receipts) {
         info = withContext(Dispatchers.IO) { NodeRepository.messageInfo(m.messageId) }
         loaded = true
     }
@@ -71,7 +85,7 @@ fun MessageInfoSheet(m: ChatMessage, onDismiss: () -> Unit) {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Message Info", color = tl.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 if (m.isOutgoing) {
-                    Text(statusLabel(m.status), color = tl.secondary, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
+                    Text(m.receipts?.let(::groupStatusLabel) ?: statusLabel(m.status), color = tl.secondary, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -86,6 +100,15 @@ fun MessageInfoSheet(m: ChatMessage, onDismiss: () -> Unit) {
                     infoRows(i).forEachIndexed { n, (label, value) ->
                         if (n > 0) RowDivider(16.dp)
                         InfoRow(label, value)
+                    }
+                }
+            }
+            if (i != null && i.members.isNotEmpty()) {
+                SectionHeader("Members")
+                GroupCard {
+                    i.members.forEachIndexed { n, r ->
+                        if (n > 0) RowDivider(16.dp)
+                        InfoRow(r.displayName, memberState(r))
                     }
                 }
             }

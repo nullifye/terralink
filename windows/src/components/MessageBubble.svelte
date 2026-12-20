@@ -7,6 +7,7 @@
   import { formatTime } from '../lib/format'
   import { linkify } from '../lib/links'
   import type { Message } from '../lib/types'
+  import GroupMark from './GroupMark.svelte'
   import LocationCard from './LocationCard.svelte'
   import MenuFlyout, { type MenuItem } from './MenuFlyout.svelte'
   import StatusMark from './StatusMark.svelte'
@@ -57,8 +58,8 @@
     {#if showSender}<span class="body-strong">{m.isOutgoing ? 'You' : m.senderName}</span><span>·</span>{/if}
     <span>{formatTime(m.timestampEpoch)}</span>
     {#if !m.isOutgoing}<span>·</span><span>{m.hops <= 1 ? 'Direct' : `${m.hops} hops`}</span>{/if}
-    <!-- Group messages are flooded and never confirmed: "sent" only means sent to the mesh. -->
     {#if m.isOutgoing && !m.groupId}<StatusMark status={m.status} />{/if}
+    {#if m.receipts}<GroupMark receipts={m.receipts} />{/if}
   </div>
   <div class="bubble" class:lit={highlighted} role="article" oncontextmenu={context}>
     {#if m.voice}

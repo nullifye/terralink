@@ -168,7 +168,7 @@
     <p class="foot caption secondary">
       {group.left
         ? 'The history stays here, read-only.'
-        : 'Only the creator adds, removes or renames. Group messages aren’t confirmed; members who are away may get them up to a day later.'}
+        : 'Only the creator adds, removes or renames. Members who are away may get messages up to a day later.'}
     </p>
 
     <div class="card group">

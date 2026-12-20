@@ -26,7 +26,7 @@ windows/     Tauri 2 app for Windows 10/11: Rust shell linking the core directly
 | Ring and SOS | End-to-end encrypted start, state and stop messages between trusted peers, routed like a ping and never queued; the siren and ring tone are generated in `alerts.rs`, so every app sounds the same |
 | Voice messages | Opus 16 kHz mono, 12 kbps, 20 ms frames, up to 60 s (about 90 KB), sent end-to-end encrypted in 16 KB parts that are put back together, acknowledged and retried like a text message |
 | Mailbox | A message for someone who is away is sealed to their identity key (X25519 from their Ed25519 key, XChaCha20-Poly1305) and signed by the sender, then left with up to two reachable devices, which hand it over when the recipient comes back |
-| Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member is added, leaves or is removed |
+| Groups | A 32-byte group key per group, given to members pairwise inside their Noise sessions; messages sealed with XChaCha20-Poly1305 under that key, signed by the sender's Ed25519 key, and flooded like the Emergency Channel. The key changes whenever a member is added, leaves or is removed. From 1.3.0 members confirm messages to their sender with the same encrypted receipts as in direct chats |
 | Carried messages | Signed emergency broadcasts (6 hours) and sealed group messages (24 hours) kept by each device and exchanged when two 1.2.0 devices meet (`carry.rs`): each names the ids it has, and the other asks for what it misses |
 | Transport | Persistent pooled TCP links (length-prefixed frames) for control/chat; BLE L2CAP links with the same frames when no IP path exists; Meshtastic LoRa radios (fragmented, deflated frames) for kilometre range; voice as raw UDP over IP, or as link frames ahead of other traffic over Bluetooth |
 | Discovery | UDP beacon to multicast `239.255.44.60:44600` on every IPv4 interface + subnet broadcast, every 2 s for 30 s after startup, a network change or a new neighbour, then every 5 s (Emergency) or 30 s (Eco); BLE beacon for out-of-band IP/port exchange; manual “connect by address”. A stopping device says goodbye, so it leaves peer lists at once |
@@ -210,8 +210,9 @@ publishes the release, and the apps find it on their next check.
 - **Status marks** on your messages, short to tall from left to right: a clock while queued, `/` sent, `//`
   delivered (green), `///` read (blue), or a red mark when delivery failed. A tray means *In a mailbox*: the
   recipient is away and another device keeps the message for them (see [Mailbox](#mailbox-for-people-who-are-away)).
-- **Read receipts** are sent when you open a chat. They go only to devices on 0.5.3 or later, and you can turn them
-  off in Settings (Privacy); then you don't send any.
+  In groups the marks count members (see [Groups](#groups)).
+- **Read receipts** are sent when you open a chat. They go only to devices on 0.5.3 or later (1.3.0 for groups), and
+  you can turn them off in Settings (Privacy); then you don't send any, in direct chats or groups.
 - **Retry:** long-press (Android) or right-click (Mac, Windows) a failed message and choose *Retry*. It gets a fresh 12
   attempts over 24 hours.
 - **History and search:** a chat opens with its newest 200 messages; *Show earlier messages* loads more. The search
@@ -224,7 +225,8 @@ publishes the release, and the apps find it on their next check.
   conversation on this device. The Emergency Channel has no info page, so there it is in the chat's menu.
 - **Message info:** *Info* in the same menu shows when the message was sent, received, delivered and read, how many
   hops it took, the link it arrived on (for example *Bluetooth via Aisyah's phone* or *Wi-Fi, direct*), the signal
-  of that link for Bluetooth and LoRa, the send attempts, and whether another device kept it and handed it over.
+  of that link for Bluetooth and LoRa, the send attempts, and whether another device kept it and handed it over. For
+  your own group messages it lists who has the message and who read it.
 - **Late messages** go where they belong by the time they were sent, not at the end of the chat.
 
 ## Voice messages
@@ -280,11 +282,19 @@ publishes the release, and the apps find it on their next check.
   gets it when they come back. Adding or removing a member, or a member leaving, switches the group to a new key. Former
   members can't read what follows, and new members can't read what came before. Messages sent with an earlier key are
   still read for 24 hours (10 minutes before 1.2.0).
-- **Delivery:** group messages are flooded through the mesh like the Emergency Channel. There are no delivery marks. From
+- **Delivery:** group messages are flooded through the mesh like the Emergency Channel. From
   1.2.0 a member who was away gets the messages of the last 24 hours from any nearby device that has them (see
   [Carried messages](#carried-messages-from-120)); on older versions they miss them. Relays forward
   them without being able to read them. Only devices on 0.7.0 or later relay group messages; older neighbours are
   skipped, so they never see a frame they don't understand.
+- **Who has it (from 1.3.0):** your own messages show `/` with a count, such as *4 of 6*, until every member has them,
+  then `//`, and `///` when every member has read them. *Info* on a message lists each member: *Read* or *Delivered*
+  with the time, *Not confirmed yet*, or *Needs TerraLink 1.3.0*. The count covers the members at the time of
+  sending. Messages sent before the update have no marks.
+- **How members confirm:** each member's device sends the sender an end-to-end encrypted receipt 1 to 5 seconds after a
+  message arrives, with several messages in one receipt. If the sender is out of reach, it waits for up to 7 days. Receipts
+  never go over LoRa. A member who turned off read receipts still shows as *Delivered*, and one who blocked you as
+  *Not confirmed yet*.
 - **Authenticity:** every group message is signed by its sender's identity key, and only current members' messages are
   shown.
 - **Privacy:** relays see the group's random id, the key number and the sender's PeerID, but not the text or the
@@ -505,7 +515,8 @@ radio and reconnects whenever it is in range.
 **What to expect:**
 - Every TerraLink device heard on the radio's LoRa mesh shows an amber **LoRa** badge; devices behind it show
   *N Hops · LoRa*. Chats over LoRa show *LoRa link: text only, and messages can take a minute.*
-- Text and the Emergency Channel work, with delivery marks. Voice doesn't. Direct messages over LoRa are capped at
+- Text and the Emergency Channel work, with delivery marks in direct chats. Group messages cross LoRa too, but members
+  confirm them only over Wi-Fi or Bluetooth. Voice doesn't work. Direct messages over LoRa are capped at
   1,000 characters.
 - LoRa is slow (about 1 kbit/s on the default preset), and many regions cap airtime, for example at 10 % in Europe.
   TerraLink keeps LoRa traffic small: frames are deflated and split into 200-byte fragments; chat goes first, then

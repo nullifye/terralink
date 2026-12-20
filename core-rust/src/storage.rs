@@ -2,7 +2,7 @@
 //! store-and-forward delivery of direct messages.
 
 use crate::{
-    carry, CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
+    carry, CallMode, CallOutcome, CallRecord, ChatMessage, DeliveryStatus, GroupReceipts, SavedPeerRecord, SoundMode, TerraLinkError, VoiceInfo,
 };
 use rusqlite::{params, Connection};
 use std::{
@@ -143,7 +143,15 @@ fn row_to_carried(r: &rusqlite::Row<'_>) -> rusqlite::Result<CarriedRow> {
 const SELECT_COLS: &str = "message_id, sender_id, sender_name, recipient_id, text, timestamp_epoch, hops, \
      is_outgoing, status, call_mode, call_outcome, call_secs, is_request, group_id, \
      (SELECT duration_ms FROM voice_clips v WHERE v.message_id = messages.message_id), \
-     (SELECT waveform FROM voice_clips v WHERE v.message_id = messages.message_id)";
+     (SELECT waveform FROM voice_clips v WHERE v.message_id = messages.message_id), \
+     (SELECT COUNT(*) FROM group_receipts g WHERE g.message_id = messages.message_id), \
+     (SELECT COUNT(delivered_at) FROM group_receipts g WHERE g.message_id = messages.message_id), \
+     (SELECT COUNT(read_at) FROM group_receipts g WHERE g.message_id = messages.message_id)";
+
+/// Receipts for group messages wait this long for their sender to come into reach.
+const GROUP_OWED_SECS: u64 = 7 * 24 * 3600;
+/// Sent ones are kept this long, to go again if the sender turns out to have lost its keys.
+const GROUP_SENT_SECS: u64 = 30;
 
 /// The statuses a message may move to `status` from: forward only (Pending → Sent → Held →
 /// Delivered → Read), and a delivered message never fails.
@@ -448,9 +456,35 @@ impl MessageStore {
                 message_id TEXT NOT NULL,
                 PRIMARY KEY (peer_id, message_id)
             );
+            -- 1.3.0: who has an own group message: a row per member at the time of sending.
+            CREATE TABLE IF NOT EXISTS group_receipts (
+                message_id   TEXT NOT NULL,
+                peer_id      TEXT NOT NULL,
+                delivered_at INTEGER,
+                read_at      INTEGER,
+                PRIMARY KEY (message_id, peer_id)
+            );
+            -- 1.3.0: receipts this device owes for group messages (read: 0 = delivered, 1 = read;
+            -- sent: when it went out, 0 = still waiting).
+            CREATE TABLE IF NOT EXISTS group_owed (
+                peer_id    TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                read       INTEGER NOT NULL,
+                since      INTEGER NOT NULL,
+                sent       INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (peer_id, message_id)
+            );
             ",
         )
         .map_err(err)?;
+        // v12 migration (1.3.0): the TerraLink version each known peer was last seen with.
+        let has_app: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('known_peers') WHERE name = 'app'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(err)?;
+        if !has_app {
+            conn.execute_batch("ALTER TABLE known_peers ADD COLUMN app TEXT NOT NULL DEFAULT '';").map_err(err)?;
+        }
         // v11 migration (1.2.0): when a device was asked to keep a message.
         let has_at: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('mail_deposits') WHERE name = 'at'")
@@ -494,6 +528,21 @@ impl MessageStore {
 
     /// `insert_arrived` with the clip bytes of a voice message (`msg.voice` set).
     pub fn insert_with_clip(&self, msg: &ChatMessage, arrival: Option<&Arrival>, clip: Option<&[u8]>) -> Result<bool, TerraLinkError> {
+        self.insert(msg, arrival, clip, &[])
+    }
+
+    /// Stores an own group message, with the members whose receipts count.
+    pub fn insert_for_group(&self, msg: &ChatMessage, clip: Option<&[u8]>, members: &[String]) -> Result<bool, TerraLinkError> {
+        self.insert(msg, None, clip, members)
+    }
+
+    fn insert(
+        &self,
+        msg: &ChatMessage,
+        arrival: Option<&Arrival>,
+        clip: Option<&[u8]>,
+        members: &[String],
+    ) -> Result<bool, TerraLinkError> {
         let mut conn = self.conn.lock().map_err(|_| TerraLinkError::StorageFailure)?;
         let tx = conn.transaction().map_err(|_| TerraLinkError::StorageFailure)?;
         let received = (!msg.is_outgoing).then(|| now_secs() as i64);
@@ -534,6 +583,13 @@ impl MessageStore {
                 tx.execute(
                     "INSERT OR REPLACE INTO voice_clips (message_id, data, duration_ms, waveform) VALUES (?1, ?2, ?3, ?4)",
                     params![msg.message_id, data, v.duration_ms as i64, v.waveform],
+                )
+                .map_err(|_| TerraLinkError::StorageFailure)?;
+            }
+            for m in members {
+                tx.execute(
+                    "INSERT OR IGNORE INTO group_receipts (message_id, peer_id) VALUES (?1, ?2)",
+                    params![msg.message_id, m],
                 )
                 .map_err(|_| TerraLinkError::StorageFailure)?;
             }
@@ -601,6 +657,109 @@ impl MessageStore {
         .flatten()
     }
 
+    // ---- receipts for group messages (1.3.0) -----------------------------------
+
+    /// `peer` has an own group message, or read it. Returns the new counts when that was news,
+    /// and None for a repeated receipt or one from someone it wasn't sent to.
+    pub fn group_receipt(&self, message_id: &str, peer: &str, read: bool, now: u64) -> Option<GroupReceipts> {
+        let conn = self.conn.lock().ok()?;
+        let changed = conn
+            .execute(
+                "UPDATE group_receipts SET
+                    delivered_at = COALESCE(delivered_at, ?4),
+                    read_at = CASE WHEN ?3 THEN ?4 ELSE read_at END
+                 WHERE message_id = ?1 AND peer_id = ?2 AND (delivered_at IS NULL OR (?3 AND read_at IS NULL))",
+                params![message_id, peer, read, now as i64],
+            )
+            .ok()?;
+        if changed == 0 {
+            return None;
+        }
+        conn.query_row(
+            "SELECT COUNT(*), COUNT(delivered_at), COUNT(read_at) FROM group_receipts WHERE message_id = ?1",
+            params![message_id],
+            |r| Ok(counts(r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Each member an own group message was sent to: (id, delivered, read, last known version).
+    pub fn group_receipts_of(&self, message_id: &str) -> Vec<(String, Option<u64>, Option<u64>, String)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare(
+            "SELECT g.peer_id, g.delivered_at, g.read_at, COALESCE(k.app, '')
+             FROM group_receipts g LEFT JOIN known_peers k ON k.peer_id = g.peer_id WHERE g.message_id = ?1",
+        ) else {
+            return Vec::new();
+        };
+        let time = |v: Option<i64>| v.map(|v| v.max(0) as u64);
+        st.query_map(params![message_id], |r| Ok((r.get(0)?, time(r.get(1)?), time(r.get(2)?), r.get(3)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// This device owes `peer` a delivery receipt for its group message.
+    pub fn owe_group_ack(&self, peer: &str, message_id: &str, now: u64) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO group_owed (peer_id, message_id, read, since) VALUES (?1, ?2, 0, ?3)",
+                params![peer, message_id, now as i64],
+            );
+        }
+    }
+
+    /// Senders with group receipts waiting for them. Forgets those that waited too long, and
+    /// those sent a while ago.
+    pub fn group_owed_peers(&self, now: u64) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let _ = conn.execute(
+            "DELETE FROM group_owed WHERE since <= ?1 OR (sent > 0 AND sent <= ?2)",
+            params![now.saturating_sub(GROUP_OWED_SECS) as i64, now.saturating_sub(GROUP_SENT_SECS) as i64],
+        );
+        let Ok(mut st) = conn.prepare_cached("SELECT DISTINCT peer_id FROM group_owed WHERE sent = 0") else {
+            return Vec::new();
+        };
+        st.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Up to `limit` messages of `peer` whose delivery (or read) receipt is waiting.
+    pub fn group_owed(&self, peer: &str, read: bool, limit: u32) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut st) = conn.prepare_cached(
+            "SELECT message_id FROM group_owed WHERE peer_id = ?1 AND read = ?2 AND sent = 0 ORDER BY since, rowid LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map(params![peer, read, limit], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// These receipts went out. One that became a read receipt meanwhile still waits.
+    pub fn group_owed_sent(&self, peer: &str, read: bool, ids: &[String], now: u64) {
+        if let Ok(conn) = self.conn.lock() {
+            for id in ids {
+                let _ = conn.execute(
+                    "UPDATE group_owed SET sent = ?4 WHERE peer_id = ?1 AND message_id = ?2 AND read = ?3",
+                    params![peer, id, read, now as i64],
+                );
+            }
+        }
+    }
+
+    /// `peer` couldn't read what was sent to it last: its recent receipts go again.
+    pub fn group_owed_again(&self, peer: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("UPDATE group_owed SET sent = 0 WHERE peer_id = ?1", params![peer]);
+        }
+    }
+
+    /// Nothing is owed to `peer` any more.
+    pub fn group_owed_drop(&self, peer: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM group_owed WHERE peer_id = ?1", params![peer]);
+        }
+    }
+
     // ---- deleting ------------------------------------------------------------
 
     /// Deletes messages matching `cond` (with their clips, deposits and owed receipts).
@@ -616,6 +775,8 @@ impl MessageStore {
             let _ = tx.execute("DELETE FROM voice_clips WHERE message_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM mail_deposits WHERE message_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM owed_acks WHERE message_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM group_receipts WHERE message_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM group_owed WHERE message_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM messages WHERE message_id = ?1", params![id]);
         }
         if tx.commit().is_err() {
@@ -1118,6 +1279,13 @@ impl MessageStore {
         }
     }
 
+    /// The TerraLink version the peer runs now.
+    pub fn set_known_app(&self, peer_id: &str, app: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("UPDATE known_peers SET app = ?2 WHERE peer_id = ?1", params![peer_id, app]);
+        }
+    }
+
     pub fn touch_known_peer(&self, peer_id: &str, now: u64) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
@@ -1401,15 +1569,28 @@ impl MessageStore {
         n.map(|n| n > 0).unwrap_or(false)
     }
 
-    /// Marks a group's incoming messages seen. True when any were unseen.
-    pub fn mark_group_seen(&self, group_id: &str) -> bool {
-        let Ok(conn) = self.conn.lock() else { return false };
-        conn.execute(
-            "UPDATE messages SET seen = 1, read_at = ?2 WHERE is_outgoing = 0 AND seen = 0 AND group_id = ?1",
-            params![group_id, now_secs() as i64],
-        )
-        .map(|n| n > 0)
-        .unwrap_or(false)
+    /// Marks a group's incoming messages seen, and with `receipts` owes their senders read
+    /// receipts. True when any were unseen.
+    pub fn mark_group_seen(&self, group_id: &str, receipts: bool) -> bool {
+        let Ok(mut conn) = self.conn.lock() else { return false };
+        let Ok(tx) = conn.transaction() else { return false };
+        let now = now_secs() as i64;
+        if receipts {
+            let _ = tx.execute(
+                "INSERT INTO group_owed (peer_id, message_id, read, since)
+                 SELECT sender_id, message_id, 1, ?2 FROM messages
+                 WHERE is_outgoing = 0 AND seen = 0 AND group_id = ?1 AND call_mode IS NULL
+                 ON CONFLICT (peer_id, message_id) DO UPDATE SET read = 1, sent = 0",
+                params![group_id, now],
+            );
+        }
+        let n = tx
+            .execute(
+                "UPDATE messages SET seen = 1, read_at = ?2 WHERE is_outgoing = 0 AND seen = 0 AND group_id = ?1",
+                params![group_id, now],
+            )
+            .unwrap_or(0);
+        tx.commit().is_ok() && n > 0
     }
 
     /// A group's messages, oldest first: the last `limit`, or the `limit` before `before_id`.
@@ -1625,6 +1806,8 @@ impl MessageStore {
     pub fn drop_pending_receipts(&self) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute("UPDATE messages SET seen = 1 WHERE is_outgoing = 0 AND seen = 2", []);
+            // In groups they go back to saying "delivered", which may not have gone out yet.
+            let _ = conn.execute("UPDATE group_owed SET read = 0 WHERE read = 1 AND sent = 0", []);
         }
     }
 
@@ -1752,6 +1935,11 @@ fn counts_as_unread(m: &ChatMessage) -> bool {
     !m.is_outgoing && !m.is_request && m.call.is_none_or(|c| c.outcome == CallOutcome::Missed)
 }
 
+/// Counts of a message's receipts; None when it has none to count.
+fn counts(members: i64, delivered: i64, read: i64) -> Option<GroupReceipts> {
+    (members > 0).then_some(GroupReceipts { members: members as u32, delivered: delivered as u32, read: read as u32 })
+}
+
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     Ok(ChatMessage {
         message_id: row.get(0)?,
@@ -1777,6 +1965,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
             (Some(ms), Some(waveform)) => Some(VoiceInfo { duration_ms: ms.clamp(0, u32::MAX as i64) as u32, waveform }),
             _ => None,
         },
+        receipts: counts(row.get(16)?, row.get(17)?, row.get(18)?),
     })
 }
 
@@ -1799,6 +1988,7 @@ mod tests {
             is_request: false,
             group_id: None,
             voice: None,
+            receipts: None,
         }
     }
 
@@ -1875,6 +2065,7 @@ mod tests {
             is_request: false,
             group_id: None,
             voice: None,
+            receipts: None,
         }
     }
 
@@ -1933,7 +2124,7 @@ mod tests {
         let counts = s.unread_counts();
         assert!(counts.iter().any(|c| c.group_id.as_deref() == Some(g.id.as_str()) && c.count == 1));
         assert!(counts.iter().any(|c| c.group_id.is_none() && c.peer_id.is_none() && c.count == 1));
-        s.mark_group_seen(&g.id);
+        s.mark_group_seen(&g.id, false);
         assert!(!s.unread_counts().iter().any(|c| c.group_id.is_some()));
         assert!(s.unread_counts().iter().any(|c| c.peer_id.is_none() && c.count == 1));
     }
@@ -2351,5 +2542,111 @@ mod tests {
         g.forget_keys();
         s.save_group(&g);
         assert_eq!(s.old_group_key(&g.id, 1, now), None, "out of the group");
+    }
+
+    fn to_group(id: &str) -> ChatMessage {
+        ChatMessage { group_id: Some("g1".into()), ..msg(id, None, true, DeliveryStatus::Sent) }
+    }
+
+    #[test]
+    fn group_receipts_count_members_once() {
+        let s = MessageStore::in_memory();
+        let members = ["bob".to_string(), "eve".to_string()];
+        assert!(s.insert_for_group(&to_group("m1"), None, &members).unwrap());
+        s.insert_message(&to_group("old")).unwrap();
+        let shown = |id: &str| s.message(id).unwrap().receipts.map(|r| (r.members, r.delivered, r.read));
+        assert_eq!((shown("m1"), shown("old")), (Some((2, 0, 0)), None));
+
+        let got = |peer: &str, read: bool, at: u64| s.group_receipt("m1", peer, read, at).map(|r| (r.members, r.delivered, r.read));
+        assert_eq!(got("mallory", true, 5), None, "not a member then");
+        assert_eq!(s.group_receipt("old", "bob", false, 5), None);
+        assert_eq!(got("bob", false, 10), Some((2, 1, 0)));
+        assert_eq!(got("bob", false, 11), None, "told before");
+        // A read receipt that overtook the delivery receipt counts for both.
+        assert_eq!(got("eve", true, 12), Some((2, 2, 1)));
+        assert_eq!(got("eve", false, 13), None);
+        assert_eq!(got("eve", true, 13), None);
+        assert_eq!(got("bob", true, 14), Some((2, 2, 2)));
+        assert_eq!(shown("m1"), Some((2, 2, 2)));
+        s.upsert_known_peer("bob", "Bob", "", 0, 1, true);
+        s.set_known_app("bob", "1.2.1");
+        let mut rows = s.group_receipts_of("m1");
+        rows.sort();
+        assert_eq!(
+            rows,
+            [("bob".into(), Some(10), Some(14), "1.2.1".into()), ("eve".into(), Some(12), Some(12), String::new())]
+        );
+        // They go with the message.
+        assert!(s.delete_message("m1"));
+        assert!(s.group_receipts_of("m1").is_empty());
+    }
+
+    #[test]
+    fn a_database_from_before_group_receipts_opens() {
+        let dir = std::env::temp_dir().join(format!("tl-olddb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.to_string_lossy().into_owned();
+        {
+            let s = MessageStore::open(&file).unwrap();
+            s.insert_message(&to_group("before")).unwrap();
+            s.upsert_known_peer("bob", "Bob", "", 0, 1, true);
+            // As 1.2.1 left it.
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE group_receipts; DROP TABLE group_owed; ALTER TABLE known_peers DROP COLUMN app;",
+            )
+            .unwrap();
+        }
+        let s = MessageStore::open(&file).unwrap();
+        assert_eq!(s.group_history("g1", None, 10).pop().unwrap().receipts, None);
+        s.insert_for_group(&to_group("after"), None, &["bob".into()]).unwrap();
+        s.set_known_app("bob", "1.2.1");
+        assert_eq!(s.group_receipts_of("after"), [("bob".into(), None, None, "1.2.1".into())]);
+        assert_eq!(s.group_history("g1", None, 10).len(), 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owed_group_receipts_wait_go_again_and_expire() {
+        let s = MessageStore::in_memory();
+        for id in ["g1", "g2"] {
+            let m = ChatMessage { group_id: Some("team".into()), ..incoming(id, "bob", false, 1, "hi") };
+            s.insert_message(&m).unwrap();
+            s.owe_group_ack("bob", id, 100);
+        }
+        assert_eq!(s.group_owed_peers(100), ["bob"]);
+        assert_eq!(s.group_owed("bob", false, 16), ["g1", "g2"]);
+        assert_eq!(s.group_owed("bob", false, 1), ["g1"]);
+        s.group_owed_sent("bob", false, &["g1".into()], 101);
+        assert_eq!(s.group_owed("bob", false, 16), ["g2"]);
+        // Received once more soon after: not said again. Unless the sender couldn't read it.
+        s.owe_group_ack("bob", "g1", 102);
+        assert_eq!(s.group_owed("bob", false, 16), ["g2"]);
+        s.group_owed_again("bob");
+        assert_eq!(s.group_owed("bob", false, 16).len(), 2);
+
+        // Reading them takes the place of what still waits.
+        s.group_owed_sent("bob", false, &["g1".into()], 103);
+        assert!(s.mark_group_seen("team", true));
+        assert_eq!((s.group_owed("bob", false, 16).len(), s.group_owed("bob", true, 64).len()), (0, 2));
+        s.group_owed_sent("bob", false, &["g1".into()], 104);
+        assert_eq!(s.group_owed("bob", true, 64).len(), 2, "the delivery receipt was on its way meanwhile");
+        // Read receipts turned off: they only say delivered.
+        s.drop_pending_receipts();
+        assert_eq!((s.group_owed("bob", false, 16).len(), s.group_owed("bob", true, 64).len()), (2, 0));
+        assert!(!s.mark_group_seen("team", true), "seen already");
+
+        // Sent ones are forgotten after a while, waiting ones after a week.
+        s.group_owed_sent("bob", false, &["g1".into(), "g2".into()], 200);
+        assert!(s.group_owed_peers(200 + GROUP_SENT_SECS).is_empty());
+        s.group_owed_again("bob");
+        assert!(s.group_owed_peers(201 + GROUP_SENT_SECS).is_empty());
+        s.owe_group_ack("bob", "g1", 1000);
+        assert_eq!(s.group_owed_peers(999 + GROUP_OWED_SECS), ["bob"]);
+        assert!(s.group_owed_peers(1000 + GROUP_OWED_SECS).is_empty());
+        s.owe_group_ack("bob", "g1", 1000);
+        s.delete_group_history("team");
+        assert!(s.group_owed_peers(1000).is_empty());
     }
 }

@@ -229,7 +229,7 @@ fun SettingsScreen(onBack: () -> Unit, onDiagnostics: () -> Unit, onSetupCheck: 
                 "When on, only trusted peers can call you or send messages that alert you. Messages from others " +
                     "arrive silently as requests. Emergency broadcasts still reach you unless the sender is blocked. " +
                     "Long-press a nearby peer to trust or block it. With read receipts off, you don't send them, " +
-                    "and devices on TerraLink 0.5.2 or older never show them. With loud alerts off, Ring and SOS arrive as " +
+                    "in direct chats or groups, and devices on TerraLink 0.5.2 or older never show them. With loud alerts off, Ring and SOS arrive as " +
                     "ordinary notifications.",
             )
 

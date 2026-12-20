@@ -4,7 +4,7 @@
   import { call } from '../lib/api'
   import { app } from '../lib/app.svelte'
   import { formatDateTime } from '../lib/format'
-  import type { MessageInfo } from '../lib/types'
+  import type { MemberReceipt, MessageInfo } from '../lib/types'
   import Dialog from './Dialog.svelte'
   let { messageId }: { messageId: string } = $props()
 
@@ -13,7 +13,8 @@
   $effect(() => {
     const id = messageId
     // Delivery and read times can come in while the dialog is open.
-    void Object.values(app.messages).flat().find((m) => m.messageId === id)?.status
+    const m = Object.values(app.messages).flat().find((m) => m.messageId === id)
+    void [m?.status, m?.receipts]
     call<MessageInfo | null>('message_info', { messageId: id }).then((i) => (info = i))
   })
 
@@ -33,6 +34,13 @@
     return out
   })
 
+  /** What a member did with an own group message, and when. */
+  function memberState(m: MemberReceipt): string {
+    if (m.readAt != null) return `Read ${formatDateTime(m.readAt)}`
+    if (m.deliveredAt != null) return `Delivered ${formatDateTime(m.deliveredAt)}`
+    return m.needsUpdate ? 'Needs TerraLink 1.3.0' : 'Not confirmed yet'
+  }
+
   const close = () => (app.infoMessage = null)
 </script>
 
@@ -45,6 +53,14 @@
         <div class="row"><span>{k}</span><span class="v selectable">{v}</span></div>
       {/each}
     </div>
+    {#if info.members.length}
+      <h3 class="body-strong">Members</h3>
+      <div class="card group">
+        {#each info.members as m (m.peerId)}
+          <div class="row"><span class="name">{m.displayName}</span><span class="v">{memberState(m)}</span></div>
+        {/each}
+      </div>
+    {/if}
   {/if}
   {#snippet footer()}
     <button class="btn accent" onclick={close}>Done</button>
@@ -62,5 +78,7 @@
     padding: 8px 16px;
   }
   .row + .row { border-top: 1px solid var(--divider); }
+  h3 { margin: 16px 0 8px; }
+  .name { overflow-wrap: anywhere; }
   .v { color: var(--text-2); text-align: right; }
 </style>

@@ -24,7 +24,7 @@ use crate::{
     carry::{self, CarriedItem, CarryOp, Wanted},
     lora::{self, Priority, RadioEvent},
     mesh::{
-        clean_avatar, clean_meta, clean_name, understands_groups, understands_v11, understands_v12, understands_v8, valid_peer_id, AlertOp,
+        clean_avatar, clean_meta, clean_name, understands_groups, understands_v11, understands_v12, understands_v13, understands_v8, valid_peer_id, AlertOp,
         BatchedChat, Body,
         BroadcastMsg, CallSignal, ClipPart, DeviceMeta, DirectLink, DirectUpdate, Envelope, GroupControl, GroupEnvelope,
         GroupMsg, Hello, MailInner, MailItem, MailOp, PeerStatus, RelayCall,
@@ -34,8 +34,8 @@ use crate::{
     storage::{Arrival, CarriedRow, Deposit, MessageStore, OutboxItem},
     telemetry::safety_number,
     transport::{self, LinkEvent, LinkManager, LinkTarget, TrafficCounters, MAX_BLE_LINKS},
-    CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, LocalIdentity,
-    LinkDelegate, LinkKind, MailboxUsage, MessageInfo, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics,
+    CallMode, CallOutcome, CallRecord, CallState, CallStats, ChatMessage, DeliveryStatus, GroupInfo, GroupMember, GroupReceipts, LocalIdentity,
+    LinkDelegate, LinkKind, MailboxUsage, MemberReceipt, MessageInfo, NodeConfig, NodeDiagnostics, NodeEventHandler, PeerDetails, PeerDiagnostics,
     PeerInfo, PingResult, PinnedSite, RadioDelegate, RadioStatus, SavedPeerRecord, SharedLocation, SoundMode, TerraLinkError,
     VoiceInfo,
 };
@@ -172,6 +172,9 @@ const SETTING_TRUSTED_ONLY: &str = "trusted_only";
 const SETTING_READ_RECEIPTS: &str = "read_receipts";
 /// Read receipts per message.
 const MAX_RECEIPTS: u32 = 64;
+/// Receipts for group messages leave this long after the message, at a random moment.
+const GROUP_RECEIPTS_EARLIEST: Duration = Duration::from_secs(1);
+const GROUP_RECEIPTS_LATEST: Duration = Duration::from_secs(5);
 /// "0" when this device doesn't keep mail for others (on by default).
 const SETTING_MAILBOX: &str = "mailbox";
 /// This device's profile icon (see `PeerStatus::avatar`).
@@ -412,12 +415,18 @@ pub struct Inner {
     guard: AntiSpamGuard,
     /// Tell senders when their direct messages are read.
     read_receipts: AtomicBool,
+    /// A moment is set at which the waiting receipts for group messages go out.
+    group_receipts_set: AtomicBool,
+    /// Senders such receipts are on their way to.
+    group_receipts_out: Mutex<HashSet<String>>,
     /// Monotonic origin for the anti-spam clock.
     clock: Instant,
     /// Last known-peers write per present peer: (when, name, ip, port). Bounds DB writes.
     known_written: Mutex<HashMap<String, (Instant, String, String, u16)>>,
     /// Battery, charging, sound, volume and avatar last written to `known_peers`, per peer.
     known_status: Mutex<HashMap<String, KnownStatus>>,
+    /// App version last written to `known_peers`, per peer.
+    known_app: Mutex<HashMap<String, String>>,
     /// Neighbour addresses whose TCP port refused a connection, and when.
     refused_at: Mutex<HashMap<SocketAddr, Instant>>,
     /// Outcomes of our TCP connections, per neighbour address.
@@ -626,9 +635,12 @@ impl Node {
             known_keys: Mutex::new(HashSet::new()),
             guard,
             read_receipts: AtomicBool::new(read_receipts),
+            group_receipts_set: AtomicBool::new(false),
+            group_receipts_out: Mutex::new(HashSet::new()),
             clock: Instant::now(),
             known_written: Mutex::new(HashMap::new()),
             known_status: Mutex::new(HashMap::new()),
+            known_app: Mutex::new(HashMap::new()),
             refused_at: Mutex::new(HashMap::new()),
             link_stats: Mutex::new(HashMap::new()),
             ble_drops: Mutex::new(HashMap::new()),
@@ -765,6 +777,13 @@ impl Node {
     #[doc(hidden)]
     pub fn lora_floods(&self) -> u64 {
         self.inner.links.traffic.lora_floods.load(Ordering::Relaxed)
+    }
+
+    /// Packets for one device that this one sent or passed on: direct messages, receipts,
+    /// handshakes. For tests.
+    #[doc(hidden)]
+    pub fn direct_copies(&self) -> u64 {
+        self.inner.links.traffic.direct_copies.load(Ordering::Relaxed)
     }
 
     /// Battery level (0–100, 255 = none). Peers learn about it with the next beacon/announce;
@@ -1225,7 +1244,10 @@ impl Node {
     }
 
     pub fn mark_group_read(&self, group_id: &str) {
-        self.inner.store.mark_group_seen(group_id);
+        let receipts = self.inner.read_receipts.load(Ordering::Relaxed);
+        if self.inner.store.mark_group_seen(group_id, receipts) && receipts {
+            self.inner.group_receipts_soon();
+        }
     }
 }
 
@@ -1429,6 +1451,7 @@ impl Node {
             attempts: if r.is_outgoing { r.attempts } else { 0 },
             from_mailbox: a.from_mailbox,
             mailbox_holders: r.holders,
+            members: self.inner.member_receipts(message_id),
         })
     }
 
@@ -1699,6 +1722,12 @@ impl Inner {
     /// and its battery and ring status whenever they change.
     fn record_known(&self, info: &PeerInfo) {
         self.record_known_sighting(info);
+        let app = &info.app_version;
+        let updated = !app.is_empty()
+            && self.known_app.lock().is_ok_and(|mut m| m.insert(info.peer_id.clone(), app.clone()).as_ref() != Some(app));
+        if updated {
+            self.store.set_known_app(&info.peer_id, app);
+        }
         let status =
             (info.battery_percent, info.battery_charging, info.sound_mode.to_wire(), info.volume_percent, info.avatar);
         if status.0 > 100 && status.2 == 0 && status.4 == 0 {
@@ -2314,6 +2343,9 @@ impl Inner {
                 let t = &self.links.traffic;
                 TrafficCounters::add(if link.radio().is_some() { &t.lora_floods } else { &t.flood_copies }, 1);
             }
+            if matches!(env.body, Body::Secure { .. } | Body::Handshake { .. } | Body::SessionReset) {
+                TrafficCounters::add(&self.links.traffic.direct_copies, 1);
+            }
             self.links.send(link, frame.clone(), prio);
         }
     }
@@ -2500,6 +2532,7 @@ impl Inner {
             },
             Body::SessionReset => {
                 self.crypto.drop_session(&src);
+                self.store.group_owed_again(&src);
                 self.outbox_kick.notify_one();
             }
             Body::Broadcast(b) => self.on_broadcast(src, hops, b, arr),
@@ -2693,6 +2726,7 @@ impl Inner {
             is_request: false,
             group_id: None,
             voice: None,
+            receipts: None,
         };
         self.store.insert_message(&msg)?;
         let id = msg.message_id.clone();
@@ -2726,6 +2760,7 @@ impl Inner {
             is_request: false,
             group_id: None,
             voice: None,
+            receipts: None,
         };
         self.store.insert_message(&msg)?;
         self.originate(
@@ -2765,6 +2800,7 @@ impl Inner {
             is_request: false,
             group_id: None,
             voice: None,
+            receipts: None,
         };
         if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             self.handler.on_message_received(msg);
@@ -2805,6 +2841,8 @@ impl Inner {
                 for id in message_ids.into_iter().take(MAX_RECEIPTS as usize) {
                     if self.store.set_status(&id, DeliveryStatus::Read, Some(&src)) {
                         self.handler.on_message_status(id, DeliveryStatus::Read);
+                    } else {
+                        self.on_group_receipt(&src, id, true);
                     }
                 }
             }
@@ -2861,6 +2899,7 @@ impl Inner {
             is_request: request,
             group_id: None,
             voice: None,
+            receipts: None,
         };
         if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             if request {
@@ -2880,7 +2919,92 @@ impl Inner {
         }
         if self.store.set_status(&message_id, DeliveryStatus::Delivered, Some(src)) {
             self.handler.on_message_status(message_id, DeliveryStatus::Delivered);
+        } else {
+            self.on_group_receipt(src, message_id, false);
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Receipts for group messages (1.3.0)
+    // ---------------------------------------------------------------------
+
+    /// A member has, or read, an own group message. Receipts for anything else change nothing.
+    fn on_group_receipt(&self, src: &str, message_id: String, read: bool) {
+        if let Some(r) = self.store.group_receipt(&message_id, src, read, now_epoch()) {
+            self.handler.on_group_receipts(message_id, r);
+        }
+    }
+
+    fn owe_group_receipt(self: &Arc<Self>, sender: &str, message_id: &str) {
+        self.store.owe_group_ack(sender, message_id, now_epoch());
+        self.group_receipts_soon();
+    }
+
+    /// Senders that can take the group receipts waiting for them now: in reach without crossing
+    /// LoRa, and on 1.3.0 or later. The others stay waiting.
+    fn group_receipts_due(&self) -> Vec<String> {
+        let mut peers = self.store.group_owed_peers(now_epoch());
+        peers.retain(|p| {
+            // Someone this user blocked learns nothing from it.
+            let blocked = self.guard.is_blocked(p);
+            if blocked {
+                self.store.group_owed_drop(p);
+            }
+            !blocked
+        });
+        if peers.is_empty() {
+            return peers;
+        }
+        let Ok(r) = self.routes.lock() else { return Vec::new() };
+        let Ok(busy) = self.group_receipts_out.lock() else { return Vec::new() };
+        peers.retain(|p| !busy.contains(p) && !r.is_slow(p) && r.app_of(p).is_some_and(understands_v13));
+        peers
+    }
+
+    /// Sends the waiting group receipts after a random pause: a whole group has each message at
+    /// the same moment, and a receipt sent a little later can speak for several.
+    fn group_receipts_soon(self: &Arc<Self>) {
+        if self.is_stopped() || self.group_receipts_due().is_empty() || self.group_receipts_set.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spread = (GROUP_RECEIPTS_LATEST - GROUP_RECEIPTS_EARLIEST).as_millis() as u64;
+        let pause = GROUP_RECEIPTS_EARLIEST + Duration::from_millis(u64::from_le_bytes(random_bytes::<8>()) % spread);
+        let me = self.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(pause).await;
+            me.group_receipts_set.store(false, Ordering::Release);
+            for peer in me.group_receipts_due() {
+                if me.group_receipts_out.lock().is_ok_and(|mut out| out.insert(peer.clone())) {
+                    let me = me.clone();
+                    tokio::spawn(async move {
+                        let sent = me.send_group_receipts(&peer).await;
+                        if let Ok(mut out) = me.group_receipts_out.lock() {
+                            out.remove(&peer);
+                        }
+                        if sent {
+                            me.group_receipts_soon(); // what came in meanwhile, or didn't fit
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// One packet of each kind at most. False when the peer couldn't be reached.
+    async fn send_group_receipts(self: &Arc<Self>, peer: &str) -> bool {
+        for read in [true, false] {
+            let message_ids = self.store.group_owed(peer, read, if read { MAX_RECEIPTS } else { MAX_BATCH as u32 });
+            if message_ids.is_empty() {
+                continue;
+            }
+            let ids = message_ids.clone();
+            let payload = if read { SecurePayload::Read { message_ids } } else { SecurePayload::Acks { message_ids } };
+            if self.send_secure(peer, &payload).await.is_err() {
+                return false;
+            }
+            self.store.group_owed_sent(peer, read, &ids, now_epoch());
+        }
+        true
     }
 
     /// Read receipts owed to peers that are reachable now. A peer whose build can't take them
@@ -2916,6 +3040,7 @@ impl Inner {
         }
         self.send_receipts();
         self.send_owed_acks();
+        self.group_receipts_soon();
         for to in self.store.mail_recipients(now_epoch()) {
             self.offer_mail(&to, false);
         }
@@ -3216,6 +3341,7 @@ impl Inner {
             is_request: false,
             group_id: None,
             voice: Some(VoiceInfo { duration_ms: c.duration_ms, waveform: c.waveform }),
+            receipts: None,
         };
         self.store.insert_with_clip(&msg, None, Some(&c.data))?;
         self.handler.on_message_received(msg.clone());
@@ -3265,10 +3391,11 @@ impl Inner {
         if self.is_stopped() {
             return Err(TerraLinkError::NotRunning);
         }
-        let (key, epoch) = {
+        let (key, epoch, members) = {
             let gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             let g = gs.get(group_id).filter(|g| !g.left && g.is_member(&self.id)).ok_or(TerraLinkError::GroupNotFound)?;
-            (g.key, g.epoch)
+            let members: Vec<String> = g.members.iter().map(|m| m.id.clone()).filter(|m| *m != self.id).collect();
+            (g.key, g.epoch, members)
         };
         let c = clip::encode(pcm).ok_or(TerraLinkError::InvalidInput)?;
         let message_id = Uuid::new_v4().to_string();
@@ -3318,8 +3445,9 @@ impl Inner {
             is_request: false,
             group_id: Some(group_id.to_string()),
             voice: Some(VoiceInfo { duration_ms: c.duration_ms, waveform: c.waveform }),
+            receipts: no_receipts_yet(&members),
         };
-        self.store.insert_with_clip(&msg, None, Some(&c.data))?;
+        self.store.insert_for_group(&msg, Some(&c.data), &members)?;
         for env in envelopes {
             self.originate(None, Body::Group(env));
         }
@@ -3416,6 +3544,7 @@ impl Inner {
                 duration_ms,
                 waveform: if waveform.len() == WAVEFORM_BARS { waveform } else { vec![0; WAVEFORM_BARS] },
             }),
+            receipts: None,
         };
         let id = msg.message_id.clone();
         if self.store.insert_with_clip(&msg, Some(&done.arrival), Some(&data)).unwrap_or(false) {
@@ -4380,10 +4509,11 @@ impl Inner {
             return Err(TerraLinkError::NotRunning);
         }
         let text = Self::validate_text(text)?;
-        let (key, epoch) = {
+        let (key, epoch, members) = {
             let gs = self.groups.lock().map_err(|_| TerraLinkError::NetworkFailure)?;
             let g = gs.get(group_id).filter(|g| !g.left && g.is_member(&self.id)).ok_or(TerraLinkError::GroupNotFound)?;
-            (g.key, g.epoch)
+            let members: Vec<String> = g.members.iter().map(|m| m.id.clone()).filter(|m| *m != self.id).collect();
+            (g.key, g.epoch, members)
         };
         let message_id = Uuid::new_v4().to_string();
         let ts = now_epoch();
@@ -4415,8 +4545,9 @@ impl Inner {
             is_request: false,
             group_id: Some(group_id.to_string()),
             voice: None,
+            receipts: no_receipts_yet(&members),
         };
-        self.store.insert_message(&msg)?;
+        self.store.insert_for_group(&msg, None, &members)?;
         self.originate(None, Body::Group(GroupEnvelope { group_id: group_id.to_string(), epoch, nonce, sealed }));
         self.handler.on_message_received(msg);
         Ok(message_id)
@@ -4454,7 +4585,9 @@ impl Inner {
             if cp.message_id != m.message_id || m.text != clip_digest(&cp) {
                 return GroupOutcome::Rubbish;
             }
-            self.on_clip_part(src, hops, cp, Some(env.group_id.clone()), arr);
+            if let Some(id) = self.on_clip_part(src, hops, cp, Some(env.group_id.clone()), arr) {
+                self.owe_group_receipt(src, &id);
+            }
             return GroupOutcome::Done;
         }
         let msg = ChatMessage {
@@ -4471,10 +4604,13 @@ impl Inner {
             is_request: false,
             group_id: Some(env.group_id.clone()),
             voice: None,
+            receipts: None,
         };
+        let id = msg.message_id.clone();
         if self.store.insert_arrived(&msg, Some(arr)).unwrap_or(false) {
             self.handler.on_message_received(msg);
         }
+        self.owe_group_receipt(src, &id);
         GroupOutcome::Done
     }
 
@@ -4961,6 +5097,7 @@ impl Inner {
             is_request: false,
             group_id: group.map(str::to_string),
             voice: None,
+            receipts: None,
         };
         if self.store.insert_message(&msg).unwrap_or(false) {
             self.handler.on_message_received(msg);
@@ -4968,6 +5105,24 @@ impl Inner {
     }
 
     /// A peer's name: as it is reached now, else as remembered, else a short id.
+    /// Who has an own group message: those who read it, then those who have it, by name.
+    fn member_receipts(&self, message_id: &str) -> Vec<MemberReceipt> {
+        let mut out: Vec<MemberReceipt> = self
+            .store
+            .group_receipts_of(message_id)
+            .into_iter()
+            .map(|(peer_id, delivered_at, read_at, app)| MemberReceipt {
+                display_name: self.peer_name(&peer_id),
+                needs_update: delivered_at.is_none() && !app.is_empty() && !understands_v13(&app),
+                peer_id,
+                delivered_at,
+                read_at,
+            })
+            .collect();
+        out.sort_by_cached_key(|m| (m.read_at.is_none(), m.delivered_at.is_none(), m.display_name.to_lowercase()));
+        out
+    }
+
     fn peer_name(&self, peer: &str) -> String {
         if let Some(name) = self.routes.lock().ok().and_then(|r| r.info(peer).map(|p| p.display_name)) {
             return name;
@@ -5969,6 +6124,11 @@ fn diagnostics_report(
     out
 }
 
+/// The counts of a group message that was just sent; None in a group without anyone else.
+fn no_receipts_yet(members: &[String]) -> Option<GroupReceipts> {
+    (!members.is_empty()).then_some(GroupReceipts { members: members.len() as u32, delivered: 0, read: 0 })
+}
+
 /// Splits one peer's queued messages into batches of at most `MAX_BATCH` messages and
 /// `MAX_BATCH_BYTES` of text, keeping their order.
 fn batches(items: Vec<OutboxItem>) -> Vec<Vec<OutboxItem>> {
@@ -6032,6 +6192,7 @@ mod tests {
         fn on_peer_lost(&self, _: String) {}
         fn on_message_received(&self, _: ChatMessage) {}
         fn on_message_status(&self, _: String, _: DeliveryStatus) {}
+        fn on_group_receipts(&self, _: String, _: GroupReceipts) {}
         fn on_call_state_changed(&self, _: String, _: CallState, _: CallMode, _: Option<String>) {}
         fn on_remote_ptt(&self, _: String, _: bool) {}
         fn on_call_participants(&self, _: Vec<String>) {}
@@ -6043,6 +6204,10 @@ mod tests {
     }
 
     fn node(name: &str) -> Node {
+        node_on(name, "1.2.0")
+    }
+
+    fn node_on(name: &str, app: &str) -> Node {
         let dir = std::env::temp_dir().join(format!("tl-node-{name}-{}", Uuid::new_v4()));
         let config = NodeConfig {
             display_name: name.into(),
@@ -6053,7 +6218,7 @@ mod tests {
             device_brand: String::new(),
             device_model: String::new(),
             os_version: String::new(),
-            app_version: "1.2.0".into(),
+            app_version: app.into(),
         };
         Node::start(config, Arc::new(Quiet)).expect("node start")
     }
@@ -6066,6 +6231,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("timed out waiting for: {what}");
+    }
+
+    #[test]
+    fn group_receipts_go_again_when_the_sender_lost_its_keys() {
+        let (a, b) = (node_on("KeyAlpha", "1.3.0"), node_on("KeyBravo", "1.3.0"));
+        b.register_external_peer("127.0.0.1", a.port()).unwrap();
+        until("they meet", || a.inner.routes.lock().unwrap().contains(b.peer_id()));
+        a.set_peer_trusted(b.peer_id(), true).unwrap();
+        let gid = a.create_group("Keys", &[b.peer_id().to_string()]).unwrap().group_id;
+        until("B joins", || b.group_info(&gid).is_some_and(|g| g.members.len() == 2));
+        std::thread::sleep(Duration::from_millis(300));
+        let id = a.send_group_message(&gid, "hello").unwrap();
+        until("B has it", || b.inner.store.message_exists(&id));
+        // As after a crash: A starts anew, and B doesn't know yet.
+        a.inner.crypto.drop_session(b.peer_id());
+        assert!(b.inner.crypto.has_session(a.peer_id()));
+        let delivered = || a.inner.store.message(&id).unwrap().receipts.unwrap().delivered;
+        assert_eq!(delivered(), 0);
+        let started = Instant::now();
+        while delivered() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "the receipt was lost");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// `who`'s broadcast sent at `ts`, as another device would bring it.

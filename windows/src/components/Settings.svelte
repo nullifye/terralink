@@ -156,7 +156,7 @@
     <ToggleSwitch checked={app.readReceipts} disabled={!app.running} showState label="Read receipts" onchange={(v) => app.setReadReceipts(v)} />
   {/snippet}
   {@render card('check', 'Read receipts',
-    'Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.',
+    'Tells the sender when you have read their message, in direct chats and groups. Groups need TerraLink 1.3.0 or later.',
     receiptsControl)}
   {#snippet loudControl()}
     <ToggleSwitch checked={alerts.loud} disabled={!app.running} showState label="Loud alerts from trusted people" onchange={(v) => alerts.setLoud(v)} />

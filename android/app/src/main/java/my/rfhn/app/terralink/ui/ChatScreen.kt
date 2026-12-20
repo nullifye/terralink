@@ -166,7 +166,7 @@ private fun BluetoothBanner(canCall: Boolean, callHint: String) {
     }
 }
 
-/** Shown at the top of every group chat: group messages are flooded, never confirmed. */
+/** Shown at the top of every group chat: those who are away get the messages from another device. */
 @Composable
 private fun GroupBanner() {
     Row(
@@ -175,7 +175,7 @@ private fun GroupBanner() {
     ) {
         Icon(Icons.Filled.Groups, null, tint = tl.secondary, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(8.dp))
-        Text("Group messages aren't confirmed; members who are away may get them up to a day later", color = tl.secondary, fontSize = 12.sp)
+        Text("Members who are away may get messages up to a day later", color = tl.secondary, fontSize = 12.sp)
     }
 }
 
@@ -619,7 +619,7 @@ fun ChatScreen(channel: Channel, onBack: () -> Unit) {
                                 ProfileAvatar(avatar, 34.dp) { InitialAvatar(m.senderName, 34.dp) }
                                 Spacer(Modifier.width(8.dp))
                             }
-                            // Group messages go out to the mesh unconfirmed: no delivery marks.
+                            // Group messages count the members who have them (GroupMark).
                             Box(Modifier.weight(1f)) {
                                 MessageBubble(
                                     m, showSender = emergency || !m.isOutgoing, highlighted = lit, ticks = groupId == null,
@@ -775,6 +775,7 @@ private fun MessageBubble(
                 if (i > 0) Text("·", color = tl.secondary, fontSize = 11.sp)
                 Text(s, color = tl.secondary, fontSize = 11.sp, fontWeight = if (i == 0 && showSender) FontWeight.SemiBold else FontWeight.Normal)
             }
+            if (mine) m.receipts?.let { GroupMark(it) }
             // Without ticks only a failure shows.
             if (mine && (ticks || m.status == DeliveryStatus.FAILED)) StatusMark(m.status)
             if (mine && ticks && m.status == DeliveryStatus.HELD) Text(statusLabel(m.status), color = tl.secondary, fontSize = 11.sp)

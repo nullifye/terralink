@@ -297,6 +297,29 @@ pub struct ChatMessage {
     pub group_id: Option<String>,
     /// A voice message (`text` is then empty); play it with `get_voice_clip`.
     pub voice: Option<VoiceInfo>,
+    /// Who has an own group message. None for other messages, and for those sent before 1.3.0.
+    pub receipts: Option<GroupReceipts>,
+}
+
+/// How many of the members a group message was sent to have it, and how many read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct GroupReceipts {
+    pub members: u32,
+    pub delivered: u32,
+    pub read: u32,
+}
+
+/// One member in the info view of an own group message (times in epoch seconds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct MemberReceipt {
+    pub peer_id: String,
+    pub display_name: String,
+    pub delivered_at: Option<u64>,
+    pub read_at: Option<u64>,
+    /// It runs a version older than 1.3.0, which doesn't confirm group messages.
+    pub needs_update: bool,
 }
 
 /// A voice message's length and loudness outline.
@@ -346,6 +369,8 @@ pub struct MessageInfo {
     pub from_mailbox: bool,
     /// Outgoing: devices keeping it in their mailbox for the recipient.
     pub mailbox_holders: u32,
+    /// Own group messages: every member it was sent to, those who read it first.
+    pub members: Vec<MemberReceipt>,
 }
 
 /// Mail this device keeps for others.
@@ -484,6 +509,8 @@ pub trait NodeEventHandler: Send + Sync {
     fn on_peer_lost(&self, peer_id: String);
     fn on_message_received(&self, message: ChatMessage);
     fn on_message_status(&self, message_id: String, status: DeliveryStatus);
+    /// More members have an own group message, or read it.
+    fn on_group_receipts(&self, message_id: String, receipts: GroupReceipts);
     /// `peer_id` is the other device of a 1:1 call, or the host of a group call (this device's
     /// own id when it hosts); `group_id` is set for a group call.
     fn on_call_state_changed(&self, peer_id: String, state: CallState, mode: CallMode, group_id: Option<String>);
@@ -924,7 +951,7 @@ pub fn delete_group(group_id: String) -> Result<(), TerraLinkError> {
     node()?.delete_group(&group_id)
 }
 
-/// Sends a group message (flooded, not confirmed). Returns its message id.
+/// Sends a group message (flooded; members on 1.3.0 or later confirm it). Returns its message id.
 pub fn send_group_message(group_id: String, text: String) -> Result<String, TerraLinkError> {
     node()?.send_group_message(&group_id, &text)
 }

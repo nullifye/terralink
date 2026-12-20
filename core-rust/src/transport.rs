@@ -126,6 +126,8 @@ pub struct TrafficCounters {
     pub flood_copies: AtomicU64,
     /// Broadcasts and group messages put on a LoRa mesh.
     pub lora_floods: AtomicU64,
+    /// Copies of packets for one device sent: direct messages, receipts, handshakes.
+    pub direct_copies: AtomicU64,
     /// Bytes of routing updates sent.
     pub announce_bytes: AtomicU64,
     /// Frames dropped because a link's queue was full.

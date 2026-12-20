@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terralink_core::{
-    AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, LinkDelegate, LoudAlert, Node, NodeConfig, NodeEventHandler,
+    AlertState, CallMode, CallState, ChatMessage, DeliveryStatus, GroupInfo, GroupReceipts, LinkDelegate, LoudAlert, Node, NodeConfig, NodeEventHandler,
     PeerInfo,
 };
 
@@ -74,6 +74,7 @@ impl NodeEventHandler for Quiet {
     fn on_peer_lost(&self, _peer_id: String) {}
     fn on_message_received(&self, _message: ChatMessage) {}
     fn on_message_status(&self, _id: String, _status: DeliveryStatus) {}
+    fn on_group_receipts(&self, _id: String, _receipts: GroupReceipts) {}
     fn on_call_state_changed(&self, _peer: String, _state: CallState, _mode: CallMode, _group_id: Option<String>) {}
     fn on_remote_ptt(&self, _peer: String, _talking: bool) {}
     fn on_call_participants(&self, _participants: Vec<String>) {}

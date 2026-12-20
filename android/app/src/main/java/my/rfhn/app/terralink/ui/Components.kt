@@ -58,6 +58,7 @@ import my.rfhn.app.terralink.core.Connectivity
 import my.rfhn.app.terralink.core.ConnectivityInfo
 import my.rfhn.app.terralink.core.NodeRepository
 import uniffi.terralink_core.DeliveryStatus
+import uniffi.terralink_core.GroupReceipts
 
 /** "TerraLink ⁰·³·⁰": app name with the version as a small superscript. */
 @Composable
@@ -277,6 +278,26 @@ fun StatusMark(status: DeliveryStatus) {
         DeliveryStatus.FAILED -> Icon(Icons.Filled.Error, "Not delivered", tint = tl.red, modifier = Modifier.size(14.dp))
         DeliveryStatus.HELD -> Icon(Icons.Filled.Inbox, statusLabel(status), tint = tl.secondary, modifier = Modifier.size(14.dp))
     }
+}
+
+/** An own group message: / and how many members have it, // when all do, /// when all read it. */
+@Composable
+fun GroupMark(r: GroupReceipts) {
+    when {
+        r.read >= r.members -> Slashes(3, tl.accent, groupStatusLabel(r))
+        r.delivered >= r.members -> Slashes(2, tl.green, groupStatusLabel(r))
+        else -> {
+            Slashes(1, tl.secondary, "Sent")
+            Text("${r.delivered} of ${r.members}", color = tl.secondary, fontSize = 11.sp)
+        }
+    }
+}
+
+/** Who has an own group message, in words. */
+fun groupStatusLabel(r: GroupReceipts): String = when {
+    r.read >= r.members -> "Read by everyone"
+    r.delivered >= r.members -> "Delivered to everyone"
+    else -> "${r.delivered} of ${r.members} members have it"
 }
 
 /** A delivery status in words. */

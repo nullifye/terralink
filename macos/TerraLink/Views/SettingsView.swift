@@ -98,7 +98,7 @@ struct GeneralSettings: View {
                         .toggleStyle(.switch)
                         .disabled(!model.isRunning)
                 }
-                settingsNote("Tells the sender when you have read their direct message (blue ticks). Works with TerraLink 0.5.3 or later.")
+                settingsNote("Tells the sender when you have read their message, in direct chats and groups. Groups need TerraLink 1.3.0 or later.")
                 settingsRow("Loud Alerts") {
                     Toggle("Loud alerts from trusted people", isOn: Binding(get: { center.loud }, set: { center.setLoud($0) }))
                         .labelsHidden()

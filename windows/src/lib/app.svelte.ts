@@ -3,7 +3,7 @@
 
 import { attention, call, on, windowFocused } from './api'
 import type {
-  ActiveCall, BluetoothState, CallMode, CallStats, Connectivity, Fix, GroupInfo, KnownPeer, LocalIdentity, LoraState,
+  ActiveCall, BluetoothState, CallMode, CallStats, Connectivity, Fix, GroupInfo, GroupReceipts, KnownPeer, LocalIdentity, LoraState,
   MailboxUsage, Message, PeerInfo, PinnedSite, RadioStatus, UnreadCount,
 } from './types'
 import { EMERGENCY, groupIdOf, groupKey } from './types'
@@ -161,7 +161,9 @@ class App {
     await on('peer', (p: PeerInfo) => this.peerUpserted(p))
     await on('peer-lost', (id: string) => this.peerLost(id))
     await on('message', (m: Message) => this.messageReceived(m))
-    await on('status', (s: { messageId: string; status: Message['status'] }) => this.messageStatus(s.messageId, s.status))
+    await on('status', (s: { messageId: string; status: Message['status'] }) => this.changeMessage(s.messageId, (m) => (m.status = s.status)))
+    await on('group-receipts', (r: { messageId: string; receipts: GroupReceipts }) =>
+      this.changeMessage(r.messageId, (m) => (m.receipts = r.receipts)))
     await on('call', (c: ActiveCall) => this.callStateChanged(c))
     await on('ptt', (p: { peerId: string; talking: boolean }) => this.remotePtt(p.peerId, p.talking))
     await on('call-participants', (list: string[]) => (this.participants = list))
@@ -532,11 +534,11 @@ class App {
     attention(emergency)
   }
 
-  private messageStatus(id: string, status: Message['status']) {
+  private changeMessage(id: string, change: (m: Message) => void) {
     for (const list of Object.values(this.messages)) {
       const m = list.find((x) => x.messageId === id)
       if (m) {
-        m.status = status
+        change(m)
         return
       }
     }

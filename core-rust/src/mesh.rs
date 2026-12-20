@@ -626,6 +626,13 @@ pub fn understands_v12(app: &str) -> bool {
     app_at_least(app, V1_2_0)
 }
 
+/// From 1.3.0: delivery and read receipts for group messages (`Acks` and `Read` with their ids).
+const V1_3_0: (u32, u32, u32) = (1, 3, 0);
+
+pub fn understands_v13(app: &str) -> bool {
+    app_at_least(app, V1_3_0)
+}
+
 /// One message inside `SecurePayload::Batch`; the same fields as `SecurePayload::Chat`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BatchedChat {
