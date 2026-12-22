@@ -44,8 +44,8 @@ android {
         applicationId = "my.rfhn.app.terralink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "1.3.0"
+        versionCode = 32
+        versionName = "1.3.1"
         // Preview builds can pretend to be older to exercise the in-app updater:
         // ./gradlew assembleRelease -Pterralink.versionName=0.4.2 -Pterralink.versionCode=6
         (project.findProperty("terralink.versionCode") as String?)?.toIntOrNull()?.let { versionCode = it }

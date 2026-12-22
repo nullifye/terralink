@@ -17,6 +17,7 @@ object BackgroundHealth {
     private const val HIDE_FOR_MS = 7L * 24 * 3600 * 1000
     private const val PREF_HIDDEN_UNTIL = "battery_banner_hidden_until"
     private const val PREF_GUIDE_SHOWN = "oem_guide_shown"
+    private const val PREF_STOP_SEEN = "system_stop_seen"
 
     private val _unrestricted = MutableStateFlow(true)
     /** Battery optimisation is off for TerraLink. */
@@ -29,6 +30,10 @@ object BackgroundHealth {
     private val _guideDue = MutableStateFlow(false)
     /** The battery prompt was just accepted on a phone whose maker has its own switch too. */
     val guideDue: StateFlow<Boolean> = _guideDue.asStateFlow()
+
+    private val _stoppedAt = MutableStateFlow<Long?>(null)
+    /** When the phone's system stopped TerraLink, if that is why the guide is due. */
+    val stoppedAt: StateFlow<Long?> = _stoppedAt.asStateFlow()
 
     private var checked = false
 
@@ -45,6 +50,15 @@ object BackgroundHealth {
             prefs(ctx).edit().putBoolean(PREF_GUIDE_SHOWN, true).apply()
             _guideDue.value = true
         }
+        // The phone's system stopped TerraLink since it was last open: show the guide again.
+        if (OemBrand.current() != null) {
+            val stop = ServiceLog.lastSystemStop(ctx)
+            if (stop != null && stop > prefs(ctx).getLong(PREF_STOP_SEEN, 0)) {
+                prefs(ctx).edit().putLong(PREF_STOP_SEEN, stop).apply()
+                _stoppedAt.value = stop
+                _guideDue.value = true
+            }
+        }
         checked = true
     }
 
@@ -55,6 +69,7 @@ object BackgroundHealth {
 
     fun guideClosed() {
         _guideDue.value = false
+        _stoppedAt.value = null
     }
 
     /** Android's own "let this app run in the background" prompt, or its settings list. */
@@ -111,7 +126,9 @@ enum class OemBrand(val title: String, private val names: List<String>, val step
     ),
     HUAWEI(
         "Huawei and Honor", listOf("huawei", "honor"),
-        listOf("In App launch, switch TerraLink to Manage manually.", "Allow Auto-launch, Secondary launch and Run in background."),
+        listOf("In App launch, switch TerraLink to Manage manually.", "Allow Auto-launch, Secondary launch and Run in background.",
+            "In Recents, pull TerraLink's card down to lock it. Clearing Recents closes apps that aren't locked.",
+        ),
         listOf(
             "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
             "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",

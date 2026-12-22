@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import my.rfhn.app.terralink.core.BackgroundHealth
+import my.rfhn.app.terralink.core.Dates
 import my.rfhn.app.terralink.core.OemBrand
 
 /** Home-screen card shown while Android may pause TerraLink in the background. Closing it hides it for a week. */
@@ -69,7 +70,7 @@ fun BatteryBanner() {
 /** How to stop this phone's maker from closing TerraLink. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun OemGuideSheet(brand: OemBrand, onDismiss: () -> Unit) {
+fun OemGuideSheet(brand: OemBrand, stoppedAt: Long? = null, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -82,7 +83,12 @@ fun OemGuideSheet(brand: OemBrand, onDismiss: () -> Unit) {
                 modifier = Modifier.padding(horizontal = 32.dp),
             )
             Text(
-                "${brand.title} phones can close background apps even when Android allows them. To stop that:",
+                if (stoppedAt != null) {
+                    "This phone closed TerraLink on ${Dates.dateTime(stoppedAt)}. Until you opened it again, it couldn't " +
+                        "send, receive or pass on messages. To stop that:"
+                } else {
+                    "${brand.title} phones can close background apps even when Android allows them. To stop that:"
+                },
                 color = tl.secondary, fontSize = 15.sp, modifier = Modifier.padding(start = 32.dp, end = 32.dp, top = 6.dp, bottom = 12.dp),
             )
             GroupCard {

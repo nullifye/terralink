@@ -76,7 +76,8 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize().background(tl.bg).safeDrawingPadding()) {
                     App()
                     val guideDue by BackgroundHealth.guideDue.collectAsStateWithLifecycle()
-                    if (guideDue) OemBrand.current()?.let { OemGuideSheet(it) { BackgroundHealth.guideClosed() } }
+                    val stoppedAt by BackgroundHealth.stoppedAt.collectAsStateWithLifecycle()
+                    if (guideDue) OemBrand.current()?.let { OemGuideSheet(it, stoppedAt) { BackgroundHealth.guideClosed() } }
                     // During a call the bottom holds the call controls, so errors show at the top instead.
                     val inCall = NodeRepository.call.collectAsStateWithLifecycle().value != null
                     ErrorBanner(

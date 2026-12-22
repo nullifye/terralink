@@ -186,6 +186,8 @@ publishes the release, and the apps find it on their next check.
   it in between and messages can arrive late. Below 15 % battery Emergency works like Eco until 20 % or charging.
 - Both need battery optimisation turned off for TerraLink; the home screen shows a banner when it isn't. Xiaomi, OPPO,
   realme, OnePlus, vivo, Huawei, Honor and Samsung phones have a setting of their own too: Setup Check shows the steps.
+  If such a phone stops TerraLink anyway, the steps show again the next time it's opened. A stopped app can't start
+  itself again, so until then it can't send, receive or pass on messages.
 - Diagnostics lists the service's starts and stops, why Android ended the app, and how much the processor slept.
 
 ## Setup check and diagnostics

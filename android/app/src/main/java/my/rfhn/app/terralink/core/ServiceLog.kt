@@ -81,6 +81,27 @@ object ServiceLog {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * When the phone's own system last force-stopped TerraLink (Honor's iAware, for example), if
+     * that is how the process last ended (Android 11+). Not after an update or a stop by the user.
+     */
+    fun lastSystemStop(ctx: Context): Long? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val am = ctx.getSystemService(ActivityManager::class.java)
+        val last = runCatching { am.getHistoricalProcessExitReasons(ctx.packageName, 0, 1).firstOrNull() }.getOrNull() ?: return null
+        return last.timestamp.takeIf { isSystemStop(last.reason, last.description) }
+    }
+
+    /**
+     * A force stop that system_server asked for itself: "stop my.rfhn.app.terralink due to from
+     * pid 2008 (system) iAware…". A stop from the Settings app names that app instead, and an
+     * update names installPackageLI.
+     */
+    internal fun isSystemStop(reason: Int, description: String?): Boolean {
+        val d = description.orEmpty()
+        return reason == ApplicationExitInfo.REASON_USER_REQUESTED && "(system)" in d && "installPackage" !in d
+    }
+
     @RequiresApi(Build.VERSION_CODES.R)
     private fun reason(e: ApplicationExitInfo): String {
         val label = when (e.reason) {
@@ -96,7 +117,8 @@ object ServiceLog {
             ApplicationExitInfo.REASON_USER_STOPPED -> "phone user stopped"
             else -> "other (${e.reason})"
         }
-        val detail = e.description?.replace('\n', ' ')?.take(80).orEmpty()
+        // Whole, so a maker's own reason (such as Honor's "iAware…") can be read.
+        val detail = e.description?.replace('\n', ' ')?.take(400).orEmpty()
         return if (detail.isEmpty()) label else "$label: $detail"
     }
 
