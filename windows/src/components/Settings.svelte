@@ -11,6 +11,17 @@
   import ToggleSwitch from './ToggleSwitch.svelte'
 
   let name = $state(app.displayName)
+  /** "Open at login": read from Windows, which keeps it. */
+  let atLogin = $state(false)
+  call<boolean>('login_get').then((on) => (atLogin = on)).catch(() => {})
+  async function setAtLogin(on: boolean) {
+    try {
+      atLogin = await call<boolean>('login_set', { on })
+    } catch (e) {
+      app.lastError = String(e)
+      atLogin = await call<boolean>('login_get').catch(() => !on)
+    }
+  }
   let saved = $state(false)
   const changed = $derived(name.trim() !== '' && name.trim() !== app.displayName.trim())
 
@@ -257,6 +268,12 @@
 
   {#snippet btControl()}<span class="secondary caption">{app.bluetooth?.on ? 'On' : 'Off'}</span>{/snippet}
   {@render card('bluetooth', 'Bluetooth beacon', btLine, btControl)}
+
+  <h2 class="body-strong">Startup</h2>
+  {#snippet loginControl()}
+    <ToggleSwitch checked={atLogin} showState label="Open at login" onchange={setAtLogin} />
+  {/snippet}
+  {@render card('laptop', 'Open at login', 'Starts with Windows and waits in the tray, so messages arrive without opening TerraLink.', loginControl)}
 
   <h2 class="body-strong">Updates</h2>
   {#snippet updateControl()}

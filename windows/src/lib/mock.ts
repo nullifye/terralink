@@ -102,6 +102,9 @@ const known: KnownPeer[] = [
   },
 ]
 
+/** "Open at login" in the preview. */
+let loginOn = false
+
 function msg(m: Partial<Message>): Message {
   return {
     messageId: crypto.randomUUID(), senderId: me.peerId, senderName: me.displayName, recipientId: null, text: '',
@@ -541,6 +544,11 @@ export function invoke(cmd: string, a: any): unknown {
       return new Promise((r) => setTimeout(() => r(release), 600))
     case 'update_is_newer':
       return release.newer
+    case 'login_get':
+      return loginOn
+    case 'login_set':
+      loginOn = a.on
+      return loginOn
     case 'update_downloaded':
       return null
     case 'update_download':

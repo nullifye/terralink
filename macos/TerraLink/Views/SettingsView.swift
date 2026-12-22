@@ -122,6 +122,11 @@ struct GeneralSettings: View {
 
                 Divider().padding(.vertical, 4)
 
+                settingsTitle("Startup")
+                OpenAtLoginRows()
+
+                Divider().padding(.vertical, 4)
+
                 settingsTitle("Updates")
                 settingsRow("Version") {
                     Text(updater.currentVersion).font(.system(.body, design: .monospaced))

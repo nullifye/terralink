@@ -14,6 +14,7 @@ mod ble_links;
 mod commands;
 mod events;
 mod location;
+mod login;
 mod lora;
 mod quick_share;
 #[cfg(windows)]
@@ -89,6 +90,9 @@ fn main() {
         return;
     }
     updater::after_update();
+    login::refresh();
+    // Started at login: TerraLink waits in the tray.
+    let background = args.iter().any(|a| a == login::BACKGROUND);
     toast::set_app_id();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -101,6 +105,8 @@ fn main() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             commands::start,
+            login::login_get,
+            login::login_set,
             commands::identity,
             commands::list_peers,
             commands::known_peers,
@@ -225,6 +231,10 @@ fn main() {
             quick_share::add_to_send_menu();
             quick_share::forget_pictures();
             tray(app)?;
+            // The window starts hidden (tauri.conf.json), so a start at login shows nothing.
+            if !background {
+                show_main(app.handle());
+            }
             alert::start(app.handle().clone());
             system::start(app.handle().clone());
             Ok(())

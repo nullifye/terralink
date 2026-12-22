@@ -73,6 +73,8 @@ open TerraLink.xcodeproj        # Run; the pre-build phase calls build_rust.sh
 ./package_dmg.sh                # universal Release app -> dist/TerraLink.dmg
 ```
 
+*Open at login* (Settings) starts TerraLink when you log in to the Mac. It needs macOS 13 or later.
+
 ### Windows
 The Windows app keeps the Mac app's layout (devices sidebar, chat pane, dialogs, call screen) in Windows 11 style:
 Mica window, Fluent controls, light and dark mode and the system accent colour. It is one portable `TerraLink.exe`;
@@ -92,6 +94,7 @@ handler itself; there is no generated binding layer. Windows parts:
 - network changes from `NotifyIpInterfaceChange`;
 - battery from `GetSystemPowerStatus`, sound from the default speaker's volume and mute;
 - toasts with Answer and Decline for calls, a tray icon (closing the window keeps TerraLink running);
+- *Open at login* (Settings) starts TerraLink with Windows, in the tray without its window;
 - location from Windows location services, for *Share my location* in the Emergency Channel;
 - the Bluetooth beacon: Windows scans for TerraLink beacons and advertises its own through a GATT service
   (Windows 10 2004 or later, on adapters with the peripheral role; otherwise it only listens);
